@@ -841,10 +841,16 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         return ngx_http_next_header_filter(r);
     }
     if (ret > 0) {
+        ctx->intervention_triggered = 1;
         if (ctx->intervention_redirect) {
             return ngx_http_modsecurity_finalize_redirect(r, ret);
         }
         return ngx_http_filter_finalize_request(r, &ngx_http_modsecurity_module, ret);
+    }
+    else if (ret < 0) {
+        ctx->intervention_triggered = 1;
+        return ngx_http_filter_finalize_request(r,
+            &ngx_http_modsecurity_module, NGX_HTTP_INTERNAL_SERVER_ERROR);
     }
 
     /*

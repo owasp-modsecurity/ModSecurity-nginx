@@ -322,6 +322,7 @@ ngx_http_modsecurity_ctx_t *
 ngx_http_modsecurity_create_ctx(ngx_http_request_t *r)
 {
     ngx_str_t                          s;
+    u_char                            *id;
     ngx_pool_cleanup_t                *cln;
     ngx_http_modsecurity_ctx_t        *ctx;
     ngx_http_modsecurity_conf_t       *mcf;
@@ -362,7 +363,19 @@ ngx_http_modsecurity_create_ctx(ngx_http_request_t *r)
         if (ngx_http_complex_value(r, mcf->transaction_id, &s) != NGX_OK) {
             return NULL;
         }
-        ctx->modsec_transaction = msc_new_transaction_with_id(mmcf->modsec, mcf->rules_set, (char *) s.data, r->connection->log);
+
+        /*
+         * ngx_http_complex_value() does not NUL-terminate a value that
+         * contains variables, but libmodsecurity takes a C string.
+         */
+        id = ngx_pnalloc(r->pool, s.len + 1);
+        if (id == NULL) {
+            return NULL;
+        }
+        ngx_memcpy(id, s.data, s.len);
+        id[s.len] = '\0';
+
+        ctx->modsec_transaction = msc_new_transaction_with_id(mmcf->modsec, mcf->rules_set, (char *) id, r->connection->log);
 
     } else {
         ctx->modsec_transaction = msc_new_transaction(mmcf->modsec, mcf->rules_set, r->connection->log);

@@ -347,10 +347,17 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
     if (ctx->waiting_more_body == 1)
     {
-        dd("waiting for more data before proceed. / count: %d",
+        /*
+         * While the body is awaited only the post handler resumes the phases,
+         * and it clears this flag first.  Getting here with the flag set means
+         * that nginx gave up reading the body (400, 413, client abort) and has
+         * redirected the request (error_page, post_action).  No more data will
+         * come and nobody would resume the request: go on with what was read.
+         */
+        dd("reading the request body has failed. / count: %d",
             r->main->count);
 
-        return NGX_DONE;
+        ctx->waiting_more_body = 0;
     }
 
     if (ctx->body_requested == 0)

@@ -392,17 +392,18 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
         /**
          * Give back the reference taken by ngx_http_read_client_request_body()
-         * right here, as content handlers (and ngx_http_mirror_module) do,
-         * rather than in the post handler: the access phase does not finalize
-         * the request on NGX_DONE, and nginx does not call the post handler
-         * when it rejects the body while reading it (a malformed or too large
-         * chunk, a short HTTP/2 stream). The request would then be finalized
-         * with a reference nobody owns, and it, its connection and the
-         * transaction would never be freed nor logged.
+         * right here rather than in the post handler: nginx does not call the
+         * post handler when it rejects the body while reading it (a malformed
+         * or too large chunk, a short, long or too large HTTP/2 body), and the
+         * access phase, unlike the content phase, does not finalize the
+         * request on NGX_DONE. The request would then be finalized with a
+         * reference nobody owns, and it, its connection and the transaction
+         * would never be freed nor logged. This is the decrement that
+         * ngx_http_finalize_request(r, NGX_DONE) makes for content handlers
+         * (and ngx_http_mirror_module); calling it here instead would also
+         * reset the handlers of a request whose body is being discarded.
          */
-#if defined(nginx_version) && nginx_version >= 8011
         r->main->count--;
-#endif
 
         if (rc == NGX_AGAIN)
         {

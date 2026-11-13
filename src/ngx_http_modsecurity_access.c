@@ -350,14 +350,18 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         /*
          * While the body is awaited only the post handler resumes the phases,
          * and it clears this flag first.  Getting here with the flag set means
-         * that nginx gave up reading the body (400, 413, client abort) and has
-         * redirected the request (error_page, post_action).  No more data will
-         * come and nobody would resume the request: go on with what was read.
+         * that nginx gave up reading the body and has redirected the request:
+         * through error_page (400, 413, 500) or, after a client abort or
+         * timeout, through post_action.  No more data will come and nobody
+         * would resume the request: inspect what was read, and enforce the
+         * verdict even on an error_page pass, since the redirect target may
+         * hand the partial body to a backend.
          */
         dd("reading the request body has failed. / count: %d",
             r->main->count);
 
         ctx->waiting_more_body = 0;
+        ctx->body_read_failed = 1;
     }
 
     if (ctx->body_requested == 0)
@@ -502,7 +506,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
 
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
-        if (r->error_page) {
+        if (r->error_page && !ctx->body_read_failed) {
             return NGX_DECLINED;
             }
         if (ret > 0) {

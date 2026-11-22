@@ -376,7 +376,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
         r->write_event_handler = ngx_http_core_run_phases;
 
-        ngx_chain_t *chain = r->request_body->bufs;
+        ngx_chain_t *chain = NULL;
 
         /**
          * TODO: Speed up the analysis by sending chunk while they arrive.
@@ -387,7 +387,16 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
          * function.
          */
 
-        if (r->request_body->temp_file != NULL) {
+        if (r->request_body == NULL) {
+            /*
+             * ngx_http_read_client_request_body() returns NGX_OK without
+             * allocating r->request_body while nginx is already discarding
+             * the body (r->discard_body), e.g. when the error_page of a 413
+             * raised on Content-Length is processed. Nothing to inspect.
+             */
+            dd("request body is being discarded, nothing to inspect.");
+
+        } else if (r->request_body->temp_file != NULL) {
             ngx_str_t file_path = r->request_body->temp_file->file.name;
             const char *file_name = ngx_str_to_char(file_path, r->pool);
             if (file_name == (char*)-1) {
@@ -404,6 +413,8 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             already_inspected = 1;
         } else {
             dd("inspection request body in memory.");
+
+            chain = r->request_body->bufs;
         }
 
         while (chain && !already_inspected)

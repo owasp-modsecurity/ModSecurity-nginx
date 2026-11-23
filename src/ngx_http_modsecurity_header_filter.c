@@ -680,6 +680,7 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     ngx_table_elt_t *data = part->elts;
     ngx_uint_t i = 0;
     int ret = 0;
+    ngx_int_t rc;
     ngx_uint_t status;
     char *http_response_ver;
     ngx_pool_t *old_pool;
@@ -844,7 +845,22 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         if (ctx->intervention_redirect) {
             return ngx_http_modsecurity_finalize_redirect(r, ret);
         }
-        return ngx_http_filter_finalize_request(r, &ngx_http_modsecurity_module, ret);
+        rc = ngx_http_filter_finalize_request(r, &ngx_http_modsecurity_module, ret);
+
+        /*
+         * The response has been replaced by the error page and the contexts
+         * of the other modules are gone.  If the page could not be written
+         * at once (HTTP/2 flow control, a full socket, limit_rate) this is
+         * NGX_AGAIN, which the callers of ngx_http_send_header() do not treat
+         * as a failure: they would go on and send the body of the response
+         * which has just been denied.  Return NGX_ERROR instead, as when the
+         * page has been sent, so that the content handler stops.
+         */
+        if (rc == NGX_AGAIN) {
+            return NGX_ERROR;
+        }
+
+        return rc;
     }
 
     /*

@@ -277,6 +277,13 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         dd("Processing intervention with the request headers information filled in");
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
         if (r->error_page) {
+            if (ret > 0) {
+                /*
+                 * A redirect action has set Location; it must not
+                 * leak into the error page.
+                 */
+                ngx_http_clear_location(r);
+            }
             return NGX_DECLINED;
             }
         if (ret > 0) {
@@ -458,6 +465,13 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
         if (r->error_page) {
+            if (ret > 0) {
+                /*
+                 * A redirect action has set Location; it must not
+                 * leak into the error page.
+                 */
+                ngx_http_clear_location(r);
+            }
             return NGX_DECLINED;
             }
         if (ret > 0) {

@@ -1,5 +1,19 @@
 #!/usr/bin/perl
 
+#
+# ModSecurity connector for nginx, http://www.modsecurity.org/
+# Copyright (c) 2026 OWASP Foundation (http://www.owasp.org/)
+#
+# You may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# If any of the files related to licensing are missing or if you have any
+# other questions related to licensing please contact OWASP.
+#
+
+
 # Tests for ModSecurity-nginx connector (error_page for a 413 nginx raises on
 # Content-Length, where the error page takes a further internal redirect).
 
@@ -81,6 +95,37 @@ http {
     }
 
     server {
+        listen       127.0.0.1:8080;
+        server_name  redirect1;
+
+        modsecurity_rules '
+            SecRule REQUEST_HEADERS:X-Redirect "@streq yes" \
+                "id:1,phase:1,redirect:http://example.com/blocked"
+        ';
+
+        error_page 413 /index.html;
+
+        location / {
+        }
+    }
+
+    server {
+        listen       127.0.0.1:8080;
+        server_name  redirect2;
+
+        modsecurity_rules '
+            SecRule REQUEST_HEADERS:X-Redirect "@streq yes" \
+                "id:2,phase:2,redirect:http://example.com/blocked"
+        ';
+
+        error_page 413 /;
+
+        location / {
+            index index.html;
+        }
+    }
+
+    server {
         listen       127.0.0.1:8081;
         server_name  localhost;
 
@@ -97,7 +142,7 @@ EOF
 
 $t->write_file('index.html', 'SEE-THIS');
 $t->run();
-$t->plan(3);
+$t->plan(5);
 
 ###############################################################################
 
@@ -111,14 +156,23 @@ like(http_too_large('index'), qr/^HTTP.*413.*SEE-THIS/s,
 like(http_too_large('recursive'), qr/^HTTP.*413.*SEE-THIS/s,
 	'413 error page, recursive_error_pages');
 
+# a redirect rule matching on the error page pass is not enforced there,
+# and its Location must not be sent with the error page
+
+unlike(http_too_large('redirect1', 'X-Redirect: yes'), qr/^Location:/mi,
+	'413 error page, no Location from a phase 1 redirect');
+unlike(http_too_large('redirect2', 'X-Redirect: yes'), qr/^Location:/mi,
+	'413 error page, no Location from a phase 2 redirect');
+
 ###############################################################################
 
 sub http_too_large {
-	my ($host) = @_;
+	my ($host, $header) = @_;
 
 	return http(
 		'POST /upload HTTP/1.1' . CRLF
 		. "Host: $host" . CRLF
+		. ($header ? $header . CRLF : '')
 		. 'Connection: close' . CRLF
 		. 'Content-Length: 17' . CRLF . CRLF,
 		sleep => 0.2,

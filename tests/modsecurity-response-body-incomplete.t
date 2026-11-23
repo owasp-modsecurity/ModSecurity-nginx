@@ -1,0 +1,196 @@
+#!/usr/bin/perl
+
+#
+# ModSecurity connector for nginx, http://www.modsecurity.org/
+# Copyright (c) 2026 OWASP Foundation (http://www.owasp.org/)
+#
+# You may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# If any of the files related to licensing are missing or if you have any
+# other questions related to licensing please contact OWASP.
+#
+
+
+# Tests for ModSecurity-nginx connector (response body phase for responses
+# which do not reach their regular end).
+
+###############################################################################
+
+use warnings;
+use strict;
+
+use Test::More;
+use IO::Socket::INET;
+use Socket qw/ CRLF SOL_SOCKET SO_RCVBUF pack_sockaddr_in inet_aton /;
+
+BEGIN { use FindBin; chdir($FindBin::Bin); }
+
+use lib 'lib';
+use Test::Nginx;
+
+###############################################################################
+
+select STDERR; $| = 1;
+select STDOUT; $| = 1;
+
+my $t = Test::Nginx->new()->has(qw/http proxy/);
+
+$t->write_file_expand('nginx.conf', <<'EOF');
+
+%%TEST_GLOBALS%%
+
+daemon off;
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen       127.0.0.1:8080;
+        server_name  localhost;
+
+        modsecurity on;
+        modsecurity_rules '
+            SecRuleEngine On
+            SecResponseBodyAccess On
+            SecRule RESPONSE_BODY "@contains BAD BODY" "id:11,phase:4,deny,log,status:403"
+            SecRule REQUEST_METHOD "@streq HEAD" "id:14,phase:4,pass,log"
+            SecRule REQUEST_URI "@rx ." "id:12,phase:5,nolog"
+            SecRule REQUEST_URI "@rx ." "id:13,phase:5,log"
+            SecAuditEngine RelevantOnly
+            SecAuditLogParts AHZ
+            SecAuditLog %%TESTDIR%%/audit.log
+            SecAuditLogType Serial
+            SecAuditLogStorageDir %%TESTDIR%%/
+        ';
+
+        location / {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_http_version 1.1;
+        }
+    }
+}
+EOF
+
+$t->todo_alerts();
+$t->run_daemon(\&http_daemon);
+$t->run()->waitforsocket('127.0.0.1:' . port(8081));
+$t->plan(12);
+
+###############################################################################
+
+# /complete and /large end with the last buffer, /short and /nolastchunk are
+# cut short by the upstream, /hangup by the client
+
+foreach my $uri ('/complete', '/short', '/nolastchunk', '/large', '/hangup') {
+	get($uri, $uri eq '/hangup');
+
+	# the only worker process has finalized the request above
+	# by the time it answers the one sent later
+
+	http_get('/');
+
+	my $log = $t->read_file('audit.log');
+
+	my $n = () = $log =~ /\[id "11"\].*\[uri "$uri"\]/g;
+	is($n, 1, "$uri - response body phase");
+
+	$n = () = $log =~ /\[id "13"\].*\[uri "$uri"\]/g;
+	is($n, 1, "$uri - logging phase");
+}
+
+# the intervention found at log time cannot be applied any more
+
+like($t->read_file('error.log'), qr/intervention could not be applied/,
+	'not applied - warning');
+
+# a response without a body has no response body phase
+
+http_head('/head');
+http_get('/');
+unlike($t->read_file('audit.log'), qr/\[id "14"\]/, 'HEAD - no response body phase');
+
+###############################################################################
+
+# a small receive buffer keeps nginx from sending out a large response
+# which is not being read
+
+sub get {
+	my ($uri, $hangup) = @_;
+
+	my $s = IO::Socket::INET->new(Proto => 'tcp');
+	$s->setsockopt(SOL_SOCKET, SO_RCVBUF, 4096);
+	$s->connect(pack_sockaddr_in(port(8080), inet_aton('127.0.0.1')))
+		or die "Can't connect to nginx: $!\n";
+
+	$s->print("GET $uri HTTP/1.0" . CRLF . "Host: localhost" . CRLF . CRLF);
+
+	my $buf = '';
+	while ($s->sysread($buf, 65536)) {
+		last if $hangup && $buf =~ /BAD BODY/;
+	}
+
+	$s->close();
+}
+
+sub http_daemon {
+	my $server = IO::Socket::INET->new(
+		Proto => 'tcp',
+		LocalHost => '127.0.0.1:' . port(8081),
+		Listen => 5,
+		Reuse => 1
+	)
+		or die "Can't create listening socket: $!\n";
+
+	local $SIG{PIPE} = 'IGNORE';
+
+	my $body = 'BAD BODY';
+
+	while (my $client = $server->accept()) {
+		$client->autoflush(1);
+
+		my $headers = '';
+		my $uri = '';
+
+		while (<$client>) {
+			$headers .= $_;
+			last if (/^\x0d?\x0a?$/);
+		}
+
+		$uri = $1 if $headers =~ /^\S+\s+([^ ]+)\s+HTTP/i;
+
+		print $client "HTTP/1.1 200 OK" . CRLF .
+			"Content-Type: text/plain" . CRLF .
+			"Connection: close" . CRLF;
+
+		if ($uri eq '/complete') {
+			print $client "Content-Length: " . length($body) . CRLF . CRLF .
+				$body;
+
+		} elsif ($uri eq '/short') {
+			print $client "Content-Length: " . (length($body) + 1) . CRLF .
+				CRLF . $body;
+
+		} elsif ($uri eq '/nolastchunk') {
+			print $client "Transfer-Encoding: chunked" . CRLF . CRLF .
+				sprintf("%x", length($body)) . CRLF . $body . CRLF;
+
+		} elsif ($uri eq '/large' || $uri eq '/hangup') {
+			print $client "Content-Length: " . (length($body) + (16 << 20)) .
+				CRLF . CRLF . $body;
+			print $client ' ' x (1 << 20) for (1 .. 16);
+
+		} else {
+			print $client "Content-Length: 0" . CRLF . CRLF;
+		}
+
+		close $client;
+	}
+}
+
+###############################################################################

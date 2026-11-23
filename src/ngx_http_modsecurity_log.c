@@ -95,6 +95,37 @@ ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
         return NGX_ERROR;
     }
 
+    /*
+     * The body filter runs the response body phase when it sees the last
+     * buffer. A response which ends without one (the upstream closed the
+     * connection prematurely, the client went away) never gets there,
+     * although what was received so far has already been passed on to the
+     * client. It is too late to block, but the data still has to be
+     * inspected and logged. A response without a body (HEAD, 204, 304)
+     * has no response body phase, as before.
+     */
+    if (ctx->processed && !ctx->response_body_processed && !r->header_only) {
+        ngx_int_t  ret;
+
+        dd("response body was not processed, calling "
+           "msc_process_response_body for %p", ctx);
+
+        old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
+        msc_process_response_body(ctx->modsec_transaction);
+        ngx_http_modsecurity_pcre_malloc_done(old_pool);
+        ctx->response_body_processed = 1;
+
+        /* a pending intervention would stop the rules of the logging phase */
+        ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction,
+                                                        r, 0);
+        if (ret != 0) {
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "ModSecurity: the response body phase ran after "
+                          "the response was sent, the intervention could "
+                          "not be applied");
+        }
+    }
+
     dd("calling msc_process_logging for %p", ctx);
     old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
     ret = msc_process_logging(ctx->modsec_transaction);

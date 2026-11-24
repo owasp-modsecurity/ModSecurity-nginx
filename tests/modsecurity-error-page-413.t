@@ -142,7 +142,7 @@ EOF
 
 $t->write_file('index.html', 'SEE-THIS');
 $t->run();
-$t->plan(5);
+$t->plan(7);
 
 ###############################################################################
 
@@ -159,9 +159,14 @@ like(http_too_large('recursive'), qr/^HTTP.*413.*SEE-THIS/s,
 # a redirect rule matching on the error page pass is not enforced there,
 # and its Location must not be sent with the error page
 
-unlike(http_too_large('redirect1', 'X-Redirect: yes'), qr/^Location:/mi,
+my $r = http_too_large('redirect1', 'X-Redirect: yes');
+like($r, qr/^HTTP.*413.*SEE-THIS/s, '413 error page, phase 1 redirect rule');
+unlike($r, qr/^Location:/mi,
 	'413 error page, no Location from a phase 1 redirect');
-unlike(http_too_large('redirect2', 'X-Redirect: yes'), qr/^Location:/mi,
+
+$r = http_too_large('redirect2', 'X-Redirect: yes');
+like($r, qr/^HTTP.*413.*SEE-THIS/s, '413 error page, phase 2 redirect rule');
+unlike($r, qr/^Location:/mi,
 	'413 error page, no Location from a phase 2 redirect');
 
 ###############################################################################

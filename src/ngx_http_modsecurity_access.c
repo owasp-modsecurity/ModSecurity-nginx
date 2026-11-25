@@ -23,6 +23,8 @@
 
 #include "ngx_http_modsecurity_common.h"
 
+#define NGX_HTTP_MODSECURITY_FILE_READ_SIZE  65536
+
 void
 ngx_http_modsecurity_request_read(ngx_http_request_t *r)
 {
@@ -76,6 +78,73 @@ ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
     ngx_http_finalize_request(r, status);
 
     return NGX_DONE;
+}
+
+
+/*
+ * Pass the part of the request body that nginx saved to a temporary file to
+ * the library.  The file is read through the descriptor nginx holds: opening
+ * it again by name can fail (no free descriptors, or the file was already
+ * unlinked), and the body would then pass uninspected.
+ *
+ * Returns NGX_OK, NGX_ERROR or the status of an intervention.
+ */
+static ngx_int_t
+ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_buf_t *b)
+{
+    off_t       offset;
+    size_t      size;
+    u_char     *data;
+    ssize_t     n;
+    ngx_int_t   rc;
+
+    data = ngx_palloc(r->pool, NGX_HTTP_MODSECURITY_FILE_READ_SIZE);
+    if (data == NULL) {
+        return NGX_ERROR;
+    }
+
+    rc = NGX_OK;
+
+    for (offset = b->file_pos; offset < b->file_last; offset += n) {
+        size = (size_t) ngx_min(b->file_last - offset,
+                                NGX_HTTP_MODSECURITY_FILE_READ_SIZE);
+
+        n = ngx_read_file(b->file, data, size, offset);
+
+        if (n == NGX_ERROR) {
+            rc = NGX_ERROR;
+            break;
+        }
+
+        if ((size_t) n != size) {
+            ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
+                          ngx_read_file_n " read only %z of %uz from \"%V\"",
+                          n, size, &b->file->name);
+            rc = NGX_ERROR;
+            break;
+        }
+
+        if (msc_append_request_body(ctx->modsec_transaction, data, n) != 1) {
+            /* SecRequestBodyLimitAction ProcessPartial: the limit is reached */
+            break;
+        }
+
+        /*
+         * ModSecurity may perform stream inspection on this buffer,
+         * it may ask for a intervention in consequence of that.
+         */
+        rc = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
+        if (rc > 0) {
+            break;
+        }
+
+        rc = NGX_OK;
+    }
+
+    ngx_pfree(r->pool, data);
+
+    return rc;
 }
 
 
@@ -405,7 +474,6 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
     if (ctx->waiting_more_body == 0)
     {
         int ret = 0;
-        int already_inspected = 0;
 
         dd("request body is ready to be processed");
 
@@ -422,31 +490,34 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
          * function.
          */
 
-        if (r->request_body->temp_file != NULL) {
-            ngx_str_t file_path = r->request_body->temp_file->file.name;
-            const char *file_name = ngx_str_to_char(file_path, r->pool);
-            if (file_name == (char*)-1) {
-                return NGX_HTTP_INTERNAL_SERVER_ERROR;
-            }
-            /*
-             * Request body was saved to a file, probably we don't have a
-             * copy of it in memory.
-             */
-            dd("request body inspection: file -- %s", file_name);
-
-            msc_request_body_from_file(ctx->modsec_transaction, file_name);
-
-            already_inspected = 1;
-        } else {
-            dd("inspection request body in memory.");
-        }
-
-        while (chain && !already_inspected)
+        while (chain)
         {
-            u_char *data = chain->buf->pos;
+            if (chain->buf->in_file) {
+                /*
+                 * This part of the request body was saved to a file: read
+                 * it through the descriptor nginx holds.
+                 */
+                dd("request body inspection: file -- %s",
+                    chain->buf->file->name.data);
 
-            msc_append_request_body(ctx->modsec_transaction, data,
-                chain->buf->last - data);
+                ret = ngx_http_modsecurity_append_request_body_file(r, ctx,
+                    chain->buf);
+                if (ret == NGX_ERROR) {
+                    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+                }
+                if (ret > 0) {
+                    ctx->intervention_triggered = 1;
+                    return ngx_http_modsecurity_access_intervention(r, ret);
+                }
+
+            } else {
+                u_char *data = chain->buf->pos;
+
+                dd("inspection request body in memory.");
+
+                msc_append_request_body(ctx->modsec_transaction, data,
+                    chain->buf->last - data);
+            }
 
             if (chain->buf->last_buf) {
                 break;

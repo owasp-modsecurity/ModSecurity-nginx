@@ -143,7 +143,7 @@ $t->write_file("/http/413.html", $toolarge_txt);
 
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
-$t->plan(24);
+$t->plan(25);
 
 ###############################################################################
 
@@ -219,6 +219,18 @@ unlike(http_get('/custom?leak=1'), qr/BACKEND GOT/,
 like(http_post_split('/limit/403.html', 'body=' . 'x' x 32, 'x' x 32),
 	qr/^HTTP.*403.*$custom_txt/s, 'limit: phase 2 error page, two buffers');
 
+# a chunked body that goes over client_max_body_size while the module is
+# waiting for the rest of it: the custom 413 page must be served, not left
+# waiting for a body nginx no longer reads
+
+TODO: {
+local $TODO = 'error_page re-entry while waiting for the body returns NGX_DONE';
+
+like(http_post_chunked_over('/big'), qr/^HTTP.*413.*$toolarge_txt/s,
+	'too large, chunked: custom error page');
+
+}
+
 ###############################################################################
 
 sub http_method {
@@ -264,6 +276,19 @@ sub http_post_partial {
 	my $request = "POST $url HTTP/1.0\nHost: localhost\n"
 		. "${headers}Content-Length: $len\n\n" . substr($body, 0, 1000);
 	return http($request, sleep => 0.5, body => substr($body, 1000));
+}
+
+# a chunked body whose first chunk is within client_max_body_size, so the
+# module starts waiting for the rest, and whose second chunk goes over it
+
+sub http_post_chunked_over {
+	my ($url) = @_;
+	my $request = "POST $url HTTP/1.1\r\nHost: localhost\r\n"
+		. "Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+		. "3\r\na=b\r\n";
+	my $chunk = 'x' x 300;
+	return http($request, sleep => 0.5,
+		body => sprintf("%x\r\n%s\r\n0\r\n\r\n", length($chunk), $chunk));
 }
 
 # a body sent in two parts, so that nginx reads it into two buffers

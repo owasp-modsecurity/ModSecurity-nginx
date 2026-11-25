@@ -108,6 +108,24 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
     dd("recovering ctx: %p", ctx);
 
+    if (ctx != NULL
+        && ctx->rules_origin != mcf->rules_origin
+        && !ctx->intervention_triggered
+        && !ctx->processed)
+    {
+        /*
+         * An internal redirect (try_files, index, X-Accel-Redirect) brought
+         * the request into a location whose rules differ from the ones the
+         * transaction was created with: start a new transaction with the
+         * rules of this location.  The filters and the log handler find it
+         * first in the pool cleanup list.  The request body was already
+         * read and is inspected again.
+         */
+        dd("rules changed after an internal redirect, new transaction");
+
+        ctx = NULL;
+    }
+
     if (ctx == NULL)
     {
         int ret = 0;
@@ -462,6 +480,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
              */
             ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
             if (ret > 0) {
+                ctx->intervention_triggered = 1;
                 return ngx_http_modsecurity_access_intervention(r, ret);
             }
         }
@@ -485,6 +504,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             return NGX_DECLINED;
             }
         if (ret > 0) {
+            ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
     }

@@ -311,9 +311,6 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
         dd("Processing intervention with the request headers information filled in");
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
-        if (r->error_page) {
-            return NGX_DECLINED;
-            }
         if (ret > 0) {
             ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
@@ -345,6 +342,10 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
+    /*
+     * The request is served again (error_page) after an intervention this
+     * module has raised: nothing more to inspect.
+     */
     if (ctx->intervention_triggered) {
         return NGX_DECLINED;
     }
@@ -411,7 +412,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
         r->write_event_handler = ngx_http_core_run_phases;
 
-        ngx_chain_t *chain = r->request_body->bufs;
+        ngx_chain_t *chain = NULL;
 
         /**
          * TODO: Speed up the analysis by sending chunk while they arrive.
@@ -422,7 +423,16 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
          * function.
          */
 
-        if (r->request_body->temp_file != NULL) {
+        if (r->request_body == NULL) {
+            /*
+             * ngx_http_read_client_request_body() returns NGX_OK without
+             * allocating r->request_body while nginx is already discarding
+             * the body (r->discard_body), e.g. when the error_page of a 413
+             * raised on Content-Length is processed. Nothing to inspect.
+             */
+            dd("request body is being discarded, nothing to inspect.");
+
+        } else if (r->request_body->temp_file != NULL) {
             ngx_str_t file_path = r->request_body->temp_file->file.name;
             const char *file_name = ngx_str_to_char(file_path, r->pool);
             if (file_name == (char*)-1) {
@@ -439,6 +449,8 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             already_inspected = 1;
         } else {
             dd("inspection request body in memory.");
+
+            chain = r->request_body->bufs;
         }
 
         while (chain && !already_inspected)
@@ -462,6 +474,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
              */
             ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
             if (ret > 0) {
+                ctx->intervention_triggered = 1;
                 return ngx_http_modsecurity_access_intervention(r, ret);
             }
         }
@@ -481,10 +494,8 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
 
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
-        if (r->error_page) {
-            return NGX_DECLINED;
-            }
         if (ret > 0) {
+            ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
     }

@@ -99,6 +99,21 @@ http {
             proxy_pass http://backend;
         }
 
+        # a block with a custom error page
+        location /limitpage {
+            modsecurity_rules '
+                SecRequestBodyLimit 16
+                SecRequestBodyLimitAction Reject
+            ';
+            error_page 403 /403.html;
+            proxy_pass http://backend;
+        }
+
+        location /403.html {
+            root %%TESTDIR%%;
+            internal;
+        }
+
         location /redirect {
             modsecurity off;
             proxy_pass http://backend;
@@ -107,10 +122,12 @@ http {
 }
 EOF
 
+$t->write_file('403.html', 'CUSTOM 403');
+
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
-$t->plan(15);
+$t->plan(17);
 
 ###############################################################################
 
@@ -140,6 +157,14 @@ like(http_body('/redirect', 'x' x 20000), qr/GOT 20000 bytes/,
 	'deleted file, pass');
 like(http_body('/redirect', 'x' x 20000 . 'BAD BODY'), qr/^HTTP.*403/,
 	'deleted file, block');
+
+# a block with a custom error page: the request for the error page is not
+# inspected again, and the body is not passed to the library a second time
+
+like(http_body_split('/limitpage', 'x' x 32, 'x' x 32),
+	qr/^HTTP.*403.*CUSTOM 403/s, 'memory, two buffers, block, error page');
+like(http_body('/limitpage', 'x' x 20000), qr/^HTTP.*403.*CUSTOM 403/s,
+	'file, block, error page');
 
 # the end of the body is held back until the worker process is out of file
 # descriptors; a connection with an unfinished body saved to a file takes two
@@ -191,6 +216,15 @@ sub http_body {
 	my ($uri, $body) = @_;
 
 	return http(post($uri, length $body) . $body);
+}
+
+# the body is sent in two parts, so that nginx reads it into two buffers
+
+sub http_body_split {
+	my ($uri, $first, $rest) = @_;
+
+	return http(post($uri, length($first) + length($rest)) . $first,
+		sleep => 0.3, body => $rest);
 }
 
 ###############################################################################

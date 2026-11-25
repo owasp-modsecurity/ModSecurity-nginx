@@ -125,8 +125,15 @@ ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
             break;
         }
 
+        /*
+         * Over SecRequestBodyLimit, the library keeps the part within the
+         * limit and returns 0 under SecRequestBodyLimitAction ProcessPartial:
+         * stop reading.  Under Reject it raises the 403 intervention checked
+         * below, but only when the rule engine is On: in DetectionOnly it
+         * discards the chunk and returns 1, and the file is read to its end
+         * (as the in-memory buffers are all passed).
+         */
         if (msc_append_request_body(ctx->modsec_transaction, data, n) != 1) {
-            /* SecRequestBodyLimitAction ProcessPartial: the limit is reached */
             break;
         }
 
@@ -418,6 +425,15 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
+    if (ctx->request_body_error) {
+        /*
+         * The saved request body could not be read on an earlier pass, and
+         * nginx serves the request again (error_page 500): do not pass it on
+         * with its body partly inspected.
+         */
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
     if (ctx->waiting_more_body == 1)
     {
         dd("waiting for more data before proceed. / count: %d",
@@ -503,6 +519,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
                 ret = ngx_http_modsecurity_append_request_body_file(r, ctx,
                     chain->buf);
                 if (ret == NGX_ERROR) {
+                    ctx->request_body_error = 1;
                     return NGX_HTTP_INTERNAL_SERVER_ERROR;
                 }
                 if (ret > 0) {
@@ -533,6 +550,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
              */
             ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
             if (ret > 0) {
+                ctx->intervention_triggered = 1;
                 return ngx_http_modsecurity_access_intervention(r, ret);
             }
         }
@@ -556,6 +574,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             return NGX_DECLINED;
             }
         if (ret > 0) {
+            ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
     }

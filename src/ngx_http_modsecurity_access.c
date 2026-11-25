@@ -214,7 +214,6 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         dd("Processing intervention with the connection information filled in");
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
         if (ret > 0) {
-            ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
 
@@ -247,8 +246,25 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
                 break;
         }
 
+        ngx_str_t method = r->method_name;
+
+        if (r->error_page && r->request_line.len) {
+            /*
+             * error_page to a URI has changed the method to GET: pass the
+             * method of the request line, as the URI is the one of the
+             * request line too.
+             */
+            u_char *p = ngx_strlchr(r->request_line.data,
+                r->request_line.data + r->request_line.len, ' ');
+
+            if (p != NULL) {
+                method.data = r->request_line.data;
+                method.len = p - r->request_line.data;
+            }
+        }
+
         const char *n_uri = ngx_str_to_char(r->unparsed_uri, r->pool);
-        const char *n_method = ngx_str_to_char(r->method_name, r->pool);
+        const char *n_method = ngx_str_to_char(method, r->pool);
         if (n_uri == (char*)-1 || n_method == (char*)-1) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
@@ -263,7 +279,6 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         dd("Processing intervention with the transaction information filled in (uri, method and version)");
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
         if (ret > 0) {
-            ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
 
@@ -312,9 +327,10 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         dd("Processing intervention with the request headers information filled in");
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
         if (ret > 0) {
-            ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
+
+        ctx->request_headers_processed = 1;
     }
 
 #if 1
@@ -348,6 +364,14 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
      */
     if (ctx->intervention_triggered) {
         return NGX_DECLINED;
+    }
+
+    /*
+     * An internal error stopped phase 1 on an earlier pass, and nginx serves
+     * the request again (error_page 500): do not pass it on uninspected.
+     */
+    if (!ctx->request_headers_processed) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
     if (ctx->waiting_more_body == 1)
@@ -474,7 +498,6 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
              */
             ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
             if (ret > 0) {
-                ctx->intervention_triggered = 1;
                 return ngx_http_modsecurity_access_intervention(r, ret);
             }
         }
@@ -495,7 +518,6 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
         if (ret > 0) {
-            ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
     }

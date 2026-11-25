@@ -838,7 +838,6 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     ngx_http_modsecurity_pcre_malloc_done(old_pool);
     ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
     if (ret > 0) {
-        ctx->intervention_triggered = 1;
         if (ctx->intervention_redirect) {
             return ngx_http_modsecurity_finalize_redirect(r, ret);
         }

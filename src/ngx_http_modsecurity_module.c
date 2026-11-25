@@ -267,6 +267,7 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
 #endif
 
         ctx->intervention_redirect = 1;
+        ctx->intervention_triggered = 1;
 
         return intervention.status;
     }
@@ -293,6 +294,13 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
             return -1;
         }
         dd("intervention -- returning code: %d", intervention.status);
+
+        /*
+         * Every caller enforces a status > 0: when nginx serves the request
+         * again (error_page), there is nothing more to inspect.
+         */
+        ctx->intervention_triggered = 1;
+
         return intervention.status;
     }
     return 0;

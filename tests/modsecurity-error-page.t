@@ -63,6 +63,7 @@ http {
             SecRule REQUEST_HEADERS:X-Attack "@contains attack" "id:1,phase:1,deny,status:403"
             SecRule ARGS|REQUEST_BODY "@contains attack" "id:2,phase:2,deny,status:403"
             SecRule RESPONSE_HEADERS:X-Leak "@contains leak" "id:3,phase:3,deny,status:403"
+            SecRule REQUEST_METHOD "@streq DELETE" "id:4,phase:1,deny,status:403"
         ';
 
         location /direct {
@@ -73,6 +74,16 @@ http {
         location /routed {
             error_page 418 = @backend;
             return 418;
+        }
+
+        # the same, routed to a URI: nginx changes the method to GET
+        location /routed-uri {
+            error_page 418 = /backend-uri;
+            return 418;
+        }
+
+        location /backend-uri {
+            proxy_pass http://127.0.0.1:8081;
         }
 
         # error raised in the preaccess phase, once the client is over the rate
@@ -132,7 +143,7 @@ $t->write_file("/http/413.html", $toolarge_txt);
 
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
-$t->plan(21);
+$t->plan(24);
 
 ###############################################################################
 
@@ -156,7 +167,19 @@ like(http_get_attack_header('/routed'), qr/^HTTP.*403/,
 like(http_post('/routed', 'body=attack'), qr/^HTTP.*403/,
 	'routed: body blocked');
 
-# the same requests once the client has used up its limit_req rate
+# routed to a URI: the rules see the method the client sent, not the GET
+# nginx uses for the error page
+
+like(http_method('DELETE', '/direct'), qr/^HTTP.*403/, 'direct: method blocked');
+like(http_get('/routed-uri?q=1'), qr/BACKEND GOT GET \/backend-uri /,
+	'routed to a URI: clean request proxied');
+like(http_method('DELETE', '/routed-uri'), qr/^HTTP.*403/,
+	'routed to a URI: method blocked');
+
+# the same requests once the client has used up its limit_req rate: the
+# first request of the zone is let through without error_page
+
+http_get('/limited?q=0');
 
 like(http_get('/limited?q=1'), qr/BACKEND GOT GET \/limited\?q=1 /,
 	'limited: clean request proxied');
@@ -197,6 +220,15 @@ like(http_post_split('/limit/403.html', 'body=' . 'x' x 32, 'x' x 32),
 	qr/^HTTP.*403.*$custom_txt/s, 'limit: phase 2 error page, two buffers');
 
 ###############################################################################
+
+sub http_method {
+	my ($method, $url) = @_;
+	return http(<<EOF);
+$method $url HTTP/1.0
+Host: localhost
+
+EOF
+}
 
 sub http_get_attack_header {
 	my ($url) = @_;

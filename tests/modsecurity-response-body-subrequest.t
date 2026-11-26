@@ -17,6 +17,12 @@
 # Tests for ModSecurity module: the response body of a file sent with
 # sendfile must be inspected also when it is sent by a subrequest (SSI), or by
 # the main request after an auth_request subrequest.
+#
+# The bodies are small: the phase 4 deny comes after the last buffer, and
+# only postpone_output keeps the response (headers included) from the client
+# until then, so a denied request gets an empty reply.  A body larger than
+# that reaches the client before the deny; this is how the body filter
+# works, and these tests do not cover it.
 
 ###############################################################################
 
@@ -51,6 +57,8 @@ http {
 
     proxy_cache_path %%TESTDIR%%/cache keys_zone=one:1m;
 
+    log_format cache '$uri $upstream_cache_status';
+
     server {
         listen       127.0.0.1:8080;
         server_name  localhost;
@@ -80,6 +88,16 @@ http {
             return 200;
         }
 
+        # an auth response whose Content-Type is not inspected
+        location /auth-json/ {
+            auth_request /auth-json;
+        }
+
+        location = /auth-json {
+            default_type application/json;
+            return 200;
+        }
+
         # fills the cache without ModSecurity; the same key is then served
         # from the cache file behind auth_request
 
@@ -97,6 +115,7 @@ http {
             proxy_cache one;
             proxy_cache_key body;
             proxy_cache_valid 200 1h;
+            access_log %%TESTDIR%%/cache.log cache;
         }
     }
 
@@ -115,9 +134,11 @@ EOF
 
 mkdir($t->testdir() . '/files');
 mkdir($t->testdir() . '/auth');
+mkdir($t->testdir() . '/auth-json');
 
 $t->write_file('files/body.txt', 'BAD BODY');
 $t->write_file('auth/body.txt', 'BAD BODY');
+$t->write_file('auth-json/body.txt', 'BAD BODY');
 $t->write_file('ssi.html', '<p><!--#include virtual="/files/body.txt" --></p>');
 
 $t->run();
@@ -125,9 +146,11 @@ $t->run();
 # a phase 4 deny comes after the response headers were sent
 
 $t->todo_alerts();
-$t->plan(5);
+$t->plan(12);
 
 ###############################################################################
+
+my $log;
 
 unlike(http_get('/files/body.txt'), qr/BAD BODY/, 'static file');
 unlike(http_get('/ssi.html'), qr/BAD BODY/, 'static file in ssi subrequest');
@@ -137,5 +160,36 @@ unlike(http_get('/auth/body.txt'), qr/BAD BODY/,
 like(http_get('/fill/x'), qr/BAD BODY/, 'cache filled without ModSecurity');
 unlike(http_get('/cached/x'), qr/BAD BODY/,
 	'cached response after auth_request');
+like($t->read_file('cache.log'), qr!^/cached/x HIT$!m,
+	'cached response after auth_request, from the cache');
+
+# the reply is empty for a denied request: the rule must have matched
+
+$log = $t->read_file('error.log');
+
+like($log, qr/\[id "11"\].*\[uri "\/files\/body\.txt"\]/,
+	'static file, rule matched');
+like($log, qr/\[id "11"\].*\[uri "\/ssi\.html"\]/,
+	'static file in ssi subrequest, rule matched');
+like($log, qr/\[id "11"\].*\[uri "\/auth\/body\.txt"\]/,
+	'static file after auth_request, rule matched');
+like($log, qr/\[id "11"\].*\[uri "\/cached\/x"\]/,
+	'cached response after auth_request, rule matched');
+
+# The library decides whether to inspect the body from the response headers
+# it was given.  Here the auth subrequest's response, application/json, is
+# the one it gets: the main request's headers are not passed to it after
+# the auth subrequest (public PR #394 changes that).
+
+TODO: {
+local $TODO = 'needs #394';
+
+unlike(http_get('/auth-json/body.txt'), qr/BAD BODY/,
+	'auth response not inspected');
+like($t->read_file('error.log'),
+	qr/\[id "11"\].*\[uri "\/auth-json\/body\.txt"\]/,
+	'auth response not inspected, rule matched');
+
+}
 
 ###############################################################################

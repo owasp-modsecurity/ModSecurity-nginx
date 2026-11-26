@@ -88,6 +88,26 @@ http {
         }
     }
 
+    # A truncated body may fail to parse.  The phase 2 verdict on it is
+    # enforced, and replaces the configured error page.  The rule is
+    # 200002 from modsecurity.conf-recommended.
+    server {
+        listen       127.0.0.1:8084;
+        server_name  localhost;
+
+        client_max_body_size 1k;
+        error_page 413 /too-large.html;
+
+        modsecurity_rules '
+            SecRule REQBODY_ERROR "!@eq 0" \
+                "id:200002,phase:2,t:none,deny,status:400"
+        ';
+
+        location / {
+            root %%TESTDIR%%;
+        }
+    }
+
     server {
         listen       127.0.0.1:8083;
         server_name  localhost;
@@ -102,9 +122,10 @@ http {
 EOF
 
 $t->write_file('error.html', 'CUSTOM-ERROR-PAGE');
+$t->write_file('too-large.html', 'TOO-LARGE-PAGE');
 $t->run();
 
-$t->plan(10);
+$t->plan(17);
 
 ###############################################################################
 
@@ -130,11 +151,52 @@ like(http_late_body('/benign', [chunk('abc'), 'zz' . CRLF], 8081),
 like(http_late_body('/attack', [chunk('attack'), 'zz' . CRLF], 8081),
 	qr/^HTTP.*403/, 'partial attack body, error_page to backend, denied');
 
-# the same when the body has spilled to a temporary file
+# The same when the body has spilled to a temporary file.  nginx reads a
+# chunked body into a buffer of client_body_buffer_size (16) and writes the
+# data to the file each time the buffer is full.  The padding chunk is 32
+# bytes on the wire, so it fills the buffer twice and all of it goes to the
+# file.  The payload chunk then starts in an empty buffer and is still in
+# memory when the read fails.  It is what the backend would receive, so it
+# must be inspected too.
 
-like(http_late_body('/spilled', chunk('x' x 32) . chunk('attack')
-	. 'zz' . CRLF, 8081),
+my $pad = chunk('x' x 26);
+
+like(http_late_body('/spilled-attack',
+	[$pad, chunk('attack'), 'zz' . CRLF], 8081),
+	qr/^HTTP.*403/, 'partial attack body after temp file, denied');
+like(http_late_body('/spilled-benign',
+	[$pad, chunk('abc'), 'zz' . CRLF], 8081),
+	qr/^HTTP.*200.*BACKEND/s, 'partial body after temp file, to backend');
+
+# the payload in the part written to the file
+
+like(http_late_body('/spilled-file',
+	[chunk('attack' . 'x' x 20), chunk('abc'), 'zz' . CRLF], 8081),
 	qr/^HTTP.*403/, 'partial attack body in temp file, denied');
+
+# A body over client_max_body_size declared by Content-Length is discarded,
+# not read: the error page is served.
+
+like(http('POST /length HTTP/1.1' . CRLF
+	. 'Host: localhost' . CRLF
+	. 'Connection: close' . CRLF
+	. 'Content-Length: 100' . CRLF . CRLF
+	. 'x' x 100),
+	qr/^HTTP.*413.*CUSTOM-ERROR-PAGE/s, 'too large Content-Length, error page');
+
+# A multipart body cut short by a too large chunk lacks its final boundary.
+# The deny of REQBODY_ERROR replaces the 413 page.  A body that parses gets
+# the page.
+
+my $mp = '--XX' . CRLF
+	. 'Content-Disposition: form-data; name="a"' . CRLF . CRLF
+	. 'value' . CRLF;
+
+like(http_late_body('/multipart', [chunk($mp), '800' . CRLF . 'x'], 8084,
+	ctype => 'multipart/form-data; boundary=XX'),
+	qr/^HTTP\S* 400 /, 'truncated multipart, deny replaces error page');
+like(http_late_body('/octets', [chunk('abc'), '800' . CRLF . 'x'], 8084),
+	qr/^HTTP.*413.*TOO-LARGE-PAGE/s, 'too large body, error page');
 
 # with post_action, a client that goes away in the middle of the body must
 # not leave its request parked; "no alerts" catches a connection left open
@@ -150,6 +212,10 @@ like($log, qr!"POST /malformed HTTP/1\.1" 400 !, 'malformed chunk, logged');
 like($log, qr!"POST /large HTTP/1\.1" 413 !, 'too large chunk, logged');
 like($log, qr!"POST /benign HTTP/1\.1" 200 !, 'partial body, logged');
 like($log, qr!"POST /attack HTTP/1\.1" 403 !, 'partial attack body, logged');
+like($log, qr!"POST /spilled-attack HTTP/1\.1" 403 !,
+	'partial attack body after temp file, logged');
+like($log, qr!"POST /multipart HTTP/1\.1" 400 !,
+	'truncated multipart, logged');
 like($log, qr!"POST /aborted HTTP/1\.1" !, 'aborted body, logged');
 
 ###############################################################################
@@ -165,7 +231,8 @@ sub http_late_body {
 	my $s = http(
 		"POST $uri HTTP/1.1" . CRLF
 		. 'Host: localhost' . CRLF
-		. 'Content-Type: application/octet-stream' . CRLF
+		. 'Content-Type: '
+		. ($extra{ctype} // 'application/octet-stream') . CRLF
 		. 'Transfer-Encoding: chunked' . CRLF
 		. 'Expect: 100-continue' . CRLF . CRLF,
 		start => 1, PeerAddr => '127.0.0.1:' . port($port // 8080)

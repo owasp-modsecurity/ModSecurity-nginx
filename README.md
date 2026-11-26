@@ -73,6 +73,21 @@ Turns on or off ModSecurity functionality.
 Note that this configuration directive is no longer related to the SecRule state.
 Instead, it now serves solely as an nginx flag to enable or disable the module.
 
+When nginx fails to read a request body that is already being read (an
+invalid chunk, or a chunked or HTTP/2 body that goes over
+`client_max_body_size`), it redirects the request to the `error_page` target
+without inspecting the body. When the client aborts or times out, only a
+`post_action` target is run. The part of the body that was read is inspected
+only when the target is processed, and only if the target has
+`modsecurity on`.
+A target that can forward the request body (`proxy_pass`, `fastcgi_pass`,
+`grpc_pass`, `uwsgi_pass`, `scgi_pass`) must therefore keep `modsecurity on`.
+Otherwise the partial body reaches the backend without phase 2 inspection.
+On that target, the phase 2 verdict on the partial body is enforced. A body
+that fails to parse because it was cut short (for example, a multipart body
+without its final boundary) can then be denied by a `REQBODY_ERROR` rule, and
+the client gets that deny instead of the configured error page.
+
 modsecurity_rules_file
 ----------------------
 **syntax:** *modsecurity_rules_file &lt;path to rules file&gt;*

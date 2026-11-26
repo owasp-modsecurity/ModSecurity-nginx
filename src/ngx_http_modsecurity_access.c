@@ -431,6 +431,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
     {
         int ret = 0;
         int already_inspected = 0;
+        ngx_chain_t *cl;
 
         dd("request body is ready to be processed");
 
@@ -460,6 +461,26 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             dd("request body inspection: file -- %s", file_name);
 
             msc_request_body_from_file(ctx->modsec_transaction, file_name);
+
+            /*
+             * nginx writes the buffered body to the file only when its
+             * buffer is full, and writes the rest and replaces bufs with a
+             * single buffer in the file only once the whole body has been
+             * read.  After a failed read the part after the last write is
+             * still in memory, and an error_page target that forwards the
+             * body would send it: inspect it after the file.  For a
+             * complete body there is nothing in memory to add.  If writing
+             * the file itself fails part way (500), the bytes written are
+             * also still in bufs, and the rules may see them twice.
+             */
+            for (cl = r->request_body->bufs; cl; cl = cl->next) {
+                if (!ngx_buf_in_memory(cl->buf)) {
+                    continue;
+                }
+
+                msc_append_request_body(ctx->modsec_transaction,
+                    cl->buf->pos, cl->buf->last - cl->buf->pos);
+            }
 
             already_inspected = 1;
         } else {

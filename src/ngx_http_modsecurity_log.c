@@ -102,12 +102,17 @@ ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
      * connection prematurely, the client went away) never gets there,
      * although what was received so far has already been passed on to the
      * client. It is too late to block, but the data still has to be
-     * inspected and logged. A response without a body (HEAD, 204, 304)
-     * has no response body phase, as before, nor has a response replaced
-     * after an intervention.
+     * inspected and logged. As before, there is no response body phase
+     * for a response without a body (HEAD, 204, 304), for a response
+     * replaced after an intervention, for an upgraded connection (101: a
+     * clean close passes the last buffer through the body filter, a
+     * timeout or an error does not), nor when the main request has sent
+     * no response at all (ctx->processed may come from an auth_request
+     * or mirror subrequest).
      */
-    if (ctx->processed && !ctx->response_body_processed && !r->header_only
-        && !ctx->intervention_triggered)
+    if (ctx->processed && !ctx->response_body_processed && r->header_sent
+        && !r->header_only && !ctx->intervention_triggered
+        && r->headers_out.status != NGX_HTTP_SWITCHING_PROTOCOLS)
     {
         ModSecurityIntervention       intervention;
         ngx_http_modsecurity_conf_t  *mcf;

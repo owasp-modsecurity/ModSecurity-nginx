@@ -62,6 +62,7 @@ http {
             SecRule REQUEST_URI "!@rx ^/(?:complete|large)$" "id:11,phase:4,deny,log,status:403,chain"
                 SecRule RESPONSE_BODY "@contains BAD BODY" "t:none"
             SecRule REQUEST_METHOD "@streq HEAD" "id:14,phase:4,pass,log"
+            SecRule REQUEST_URI "@rx ^/(?:ws|authslow)$" "id:16,phase:4,pass,log"
             SecRule REQUEST_URI "@rx ." "id:12,phase:5,nolog"
             SecRule REQUEST_URI "@rx ." "id:13,phase:5,log"
             SecAuditEngine RelevantOnly
@@ -75,13 +76,33 @@ http {
             proxy_pass http://127.0.0.1:8081;
             proxy_http_version 1.1;
         }
+
+        # an upgraded connection that ends with a timeout
+        location /ws {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+            proxy_read_timeout 1s;
+        }
+
+        # the auth subrequest's response reaches the header filter; the
+        # client goes away before the main response
+        location /authslow {
+            auth_request /auth;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location = /auth {
+            return 200;
+        }
     }
 }
 EOF
 
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
-$t->plan(14);
+$t->plan(18);
 
 ###############################################################################
 
@@ -125,6 +146,27 @@ http_head('/head');
 http_get('/');
 like($t->read_file('audit.log'), qr/\[id "13"\].*\[uri "\/head"\]/, 'HEAD - logged');
 unlike($t->read_file('audit.log'), qr/\[id "14"\]/, 'HEAD - no response body phase');
+
+# nor has an upgraded connection that times out
+
+http('GET /ws HTTP/1.1' . CRLF . 'Host: localhost' . CRLF
+	. 'Upgrade: websocket' . CRLF . 'Connection: Upgrade' . CRLF . CRLF);
+http_get('/');
+like($t->read_file('audit.log'), qr/\[id "13"\].*\[uri "\/ws"\]/, 'upgrade - logged');
+unlike($t->read_file('audit.log'), qr/\[id "16"\].*\[uri "\/ws"\]/,
+	'upgrade - no response body phase');
+
+# nor a request that sent no response
+
+my $s = http('GET /authslow HTTP/1.0' . CRLF . 'Host: localhost' . CRLF . CRLF,
+	start => 1);
+select undef, undef, undef, 0.5;
+$s->close();
+http_get('/');
+like($t->read_file('audit.log'), qr/\[id "13"\].*\[uri "\/authslow"\]/,
+	'no response - logged');
+unlike($t->read_file('audit.log'), qr/\[id "16"\].*\[uri "\/authslow"\]/,
+	'no response - no response body phase');
 
 ###############################################################################
 
@@ -174,6 +216,19 @@ sub http_daemon {
 		}
 
 		$uri = $1 if $headers =~ /^\S+\s+([^ ]+)\s+HTTP/i;
+
+		if ($uri eq '/ws') {
+			print $client "HTTP/1.1 101 Switching Protocols" . CRLF .
+				"Upgrade: websocket" . CRLF .
+				"Connection: Upgrade" . CRLF . CRLF;
+			sleep 2;
+			close $client;
+			next;
+		}
+
+		if ($uri eq '/authslow') {
+			sleep 2;
+		}
 
 		print $client "HTTP/1.1 200 OK" . CRLF .
 			"Content-Type: text/plain" . CRLF .

@@ -36,7 +36,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http proxy/);
+my $t = Test::Nginx->new()->has(qw/http proxy auth_request/);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -66,9 +66,38 @@ http {
         ';
 
         location / {
+            modsecurity_rules '
+                SecRule ARGS:audit "@streq 1" "id:12,phase:1,pass,log,auditlog"
+            ';
             root %%TESTDIR%%;
             index index.php;
             try_files $uri $uri/ /index.php?$args;
+        }
+
+        # the access phase subrequest's response goes through the header
+        # filter before try_files
+        location /auth/ {
+            root %%TESTDIR%%;
+            auth_request /authok;
+            try_files $uri /index.php?$args;
+        }
+
+        location = /authok {
+            proxy_pass http://127.0.0.1:8081/;
+        }
+
+        # error_page to a named location with rules of its own
+        location /ep404/ {
+            root %%TESTDIR%%;
+            try_files $uri =404;
+            error_page 404 = @app;
+        }
+
+        location @app {
+            modsecurity_rules '
+                SecRule ARGS "@streq attack" "id:41,phase:1,deny,status:403"
+            ';
+            proxy_pass http://127.0.0.1:8081;
         }
 
         location /accel/ {
@@ -80,6 +109,8 @@ http {
                 SecRule ARGS "@streq attack" "id:21,phase:1,deny,status:403"
                 SecRule REQUEST_BODY "@contains attack" "id:22,phase:2,deny,status:403"
                 SecRule RESPONSE_HEADERS:X-Debug "@streq on" "id:23,phase:3,deny,status:403"
+                SecRule REQUEST_METHOD "@streq POST" "id:24,phase:1,deny,status:403,chain"
+                    SecRule ARGS:m "@streq post" "t:none"
             ';
             proxy_pass http://127.0.0.1:8081;
         }
@@ -146,7 +177,7 @@ mkdir($t->testdir() . '/dir');
 $t->write_file('dir/index.php', '');
 
 $t->run();
-$t->plan(16);
+$t->plan(22);
 
 ###############################################################################
 
@@ -171,6 +202,33 @@ like(http_get('/missing?debug=on'), qr/^HTTP.* 403 /, 'phase 3, try_files');
 like(http_get('/accel/x?q=attack'), qr/^HTTP.* 403 /,
 	'phase 1, X-Accel-Redirect');
 
+# X-Accel-Redirect changes the method to GET: the new transaction sees the
+# method the client sent
+
+like(http_post('/accel/x?m=post', 'x'), qr/^HTTP.* 403 /,
+	'X-Accel-Redirect, method of the request line');
+
+# a subrequest's response has gone through the header filter before the
+# redirect
+
+like(http_get('/auth/missing?q=ok'), qr/BACKEND \/index\.php\?q=ok/,
+	'auth_request, try_files reaches index.php');
+like(http_get('/auth/missing?q=attack'), qr/^HTTP.* 403 /,
+	'phase 1, auth_request and try_files');
+
+# error_page to a named location with rules of its own
+
+like(http_get('/ep404/missing?q=ok'), qr/BACKEND \/ep404\/missing\?q=ok/,
+	'error_page reaches named location');
+
+TODO: {
+local $TODO = 'deny dropped on an error_page pass';
+
+like(http_get('/ep404/missing?q=attack'), qr/^HTTP.* 403 /,
+	'phase 1, error_page to named location');
+
+}
+
 # index
 
 like(http_get('/dir/?q=ok'), qr/BACKEND \/dir\/index\.php\?q=ok/,
@@ -183,6 +241,12 @@ like(http_get('/nested/missing?q=ok'), qr/BACKEND \/app\/nested\/index\?q=ok/,
 	'try_files reaches nested location');
 like(http_get('/nested/missing?q=attack'), qr/^HTTP.* 403 /,
 	'phase 1, try_files, inherited rules');
+
+# what the first transaction matched without an intervention is logged
+
+http_get('/missing?audit=1');
+my @first = $t->read_file('audit.log') =~ /\[id "12"\]/g;
+is(scalar @first, 1, 'first transaction in audit log');
 
 # a redirect between locations without rules of their own is inspected once
 

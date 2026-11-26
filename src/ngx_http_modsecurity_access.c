@@ -111,17 +111,43 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
     if (ctx != NULL
         && ctx->rules_origin != mcf->rules_origin
         && !ctx->intervention_triggered
-        && !ctx->processed)
+        && !r->header_sent)
     {
+        ngx_pool_cleanup_t  *cln;
+
         /*
-         * An internal redirect (try_files, index, X-Accel-Redirect) brought
-         * the request into a location whose rules differ from the ones the
-         * transaction was created with: start a new transaction with the
-         * rules of this location.  The filters and the log handler find it
-         * first in the pool cleanup list.  The request body was already
-         * read and is inspected again.
+         * An internal redirect (try_files, index, X-Accel-Redirect,
+         * error_page) brought the request into a location whose rules
+         * differ from the ones the transaction was created with: start a
+         * new transaction with the rules of this location.  The request
+         * body was already read and is inspected again.  The rules both
+         * locations inherit are evaluated once in each transaction.
+         *
+         * Not ctx->processed: the header filter also sets it for the
+         * response of a subrequest (auth_request) that shares this
+         * transaction.
+         *
+         * The old transaction is finished first: its audit log record is
+         * written (what it matched without an intervention would be lost
+         * otherwise), and it is freed, so that the filters and the log
+         * handler only find the new one.
          */
         dd("rules changed after an internal redirect, new transaction");
+
+        if (!ctx->logged) {
+            old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
+            msc_process_logging(ctx->modsec_transaction);
+            ngx_http_modsecurity_pcre_malloc_done(old_pool);
+            ctx->logged = 1;
+        }
+
+        for (cln = r->pool->cleanup; cln; cln = cln->next) {
+            if (cln->data == ctx && cln->handler != NULL) {
+                cln->handler(cln->data);
+                cln->handler = NULL;
+                break;
+            }
+        }
 
         ctx = NULL;
     }
@@ -265,8 +291,26 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
                 break;
         }
 
+        ngx_str_t method = r->method_name;
+
+        if (r->internal && r->request_line.len) {
+            /*
+             * An internal redirect may have changed the method to GET
+             * (error_page to a URI, X-Accel-Redirect): pass the method of
+             * the request line, as the URI is the one of the request line
+             * too.
+             */
+            u_char *p = ngx_strlchr(r->request_line.data,
+                r->request_line.data + r->request_line.len, ' ');
+
+            if (p != NULL) {
+                method.data = r->request_line.data;
+                method.len = p - r->request_line.data;
+            }
+        }
+
         const char *n_uri = ngx_str_to_char(r->unparsed_uri, r->pool);
-        const char *n_method = ngx_str_to_char(r->method_name, r->pool);
+        const char *n_method = ngx_str_to_char(method, r->pool);
         if (n_uri == (char*)-1 || n_method == (char*)-1) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }

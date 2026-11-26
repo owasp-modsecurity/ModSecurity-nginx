@@ -416,6 +416,18 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
+    if (ctx->request_body_error) {
+        /*
+         * The saved request body could not be read on an earlier pass, and
+         * nginx serves the request again (error_page 500): do not pass it on
+         * with its body partly inspected.  This also applies to a custom
+         * 500 page in a location with ModSecurity on, which is then
+         * replaced by nginx's built-in one.  Checked before the flags below:
+         * intervention_triggered is set too.
+         */
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
     if (ctx->request_body_processed) {
         // should we use r->internal or r->filter_finalize?
         return NGX_DECLINED;
@@ -423,15 +435,6 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
     if (ctx->intervention_triggered) {
         return NGX_DECLINED;
-    }
-
-    if (ctx->request_body_error) {
-        /*
-         * The saved request body could not be read on an earlier pass, and
-         * nginx serves the request again (error_page 500): do not pass it on
-         * with its body partly inspected.
-         */
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
     if (ctx->waiting_more_body == 1)
@@ -519,7 +522,9 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
                 ret = ngx_http_modsecurity_append_request_body_file(r, ctx,
                     chain->buf);
                 if (ret == NGX_ERROR) {
+                    /* the 500 page is not inspected as a response */
                     ctx->request_body_error = 1;
+                    ctx->intervention_triggered = 1;
                     return NGX_HTTP_INTERNAL_SERVER_ERROR;
                 }
                 if (ret > 0) {

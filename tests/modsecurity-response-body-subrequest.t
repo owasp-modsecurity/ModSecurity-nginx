@@ -80,6 +80,19 @@ http {
         location /files/ {
         }
 
+        # included by SSI from a location with ModSecurity off: the main
+        # request's setting governs the response, also for a body in memory
+        # (proxied), as before
+
+        location /off/ {
+            modsecurity off;
+        }
+
+        location /off-proxy/ {
+            modsecurity off;
+            proxy_pass http://127.0.0.1:8081/;
+        }
+
         location /auth/ {
             auth_request /auth;
         }
@@ -135,18 +148,23 @@ EOF
 mkdir($t->testdir() . '/files');
 mkdir($t->testdir() . '/auth');
 mkdir($t->testdir() . '/auth-json');
+mkdir($t->testdir() . '/off');
 
 $t->write_file('files/body.txt', 'BAD BODY');
 $t->write_file('auth/body.txt', 'BAD BODY');
 $t->write_file('auth-json/body.txt', 'BAD BODY');
 $t->write_file('ssi.html', '<p><!--#include virtual="/files/body.txt" --></p>');
+$t->write_file('off/body.txt', 'BAD BODY');
+$t->write_file('ssi-off.html', '<p><!--#include virtual="/off/body.txt" --></p>');
+$t->write_file('ssi-off-proxy.html',
+	'<p><!--#include virtual="/off-proxy/x" --></p>');
 
 $t->run();
 
 # a phase 4 deny comes after the response headers were sent
 
 $t->todo_alerts();
-$t->plan(12);
+$t->plan(16);
 
 ###############################################################################
 
@@ -175,6 +193,20 @@ like($log, qr/\[id "11"\].*\[uri "\/auth\/body\.txt"\]/,
 	'static file after auth_request, rule matched');
 like($log, qr/\[id "11"\].*\[uri "\/cached\/x"\]/,
 	'cached response after auth_request, rule matched');
+
+# the main request's setting governs what its SSI subrequests send
+
+unlike(http_get('/ssi-off-proxy.html'), qr/BAD BODY/,
+	'proxied body in ssi subrequest, modsecurity off there');
+unlike(http_get('/ssi-off.html'), qr/BAD BODY/,
+	'static file in ssi subrequest, modsecurity off there');
+
+$log = $t->read_file('error.log');
+
+like($log, qr/\[id "11"\].*\[uri "\/ssi-off-proxy\.html"\]/,
+	'proxied body in ssi subrequest, modsecurity off there, rule matched');
+like($log, qr/\[id "11"\].*\[uri "\/ssi-off\.html"\]/,
+	'static file in ssi subrequest, modsecurity off there, rule matched');
 
 # The library decides whether to inspect the body from the response headers
 # it was given.  Here the auth subrequest's response, application/json, is

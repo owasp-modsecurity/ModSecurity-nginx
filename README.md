@@ -73,6 +73,13 @@ Turns on or off ModSecurity functionality.
 Note that this configuration directive is no longer related to the SecRule state.
 Instead, it now serves solely as an nginx flag to enable or disable the module.
 
+The setting of the location that handles a request applies to its whole
+response, including the content its subrequests add to it, such as SSI
+includes. A location with `modsecurity off` that is reached only through such a
+subrequest is still inspected as part of the including response. To leave part
+of a response out of the inspection, use the rules of the including location
+(for example `ctl:responseBodyAccess=off`).
+
 modsecurity_rules_file
 ----------------------
 **syntax:** *modsecurity_rules_file &lt;path to rules file&gt;*

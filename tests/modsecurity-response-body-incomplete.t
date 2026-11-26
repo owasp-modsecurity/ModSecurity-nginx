@@ -58,12 +58,14 @@ http {
         modsecurity_rules '
             SecRuleEngine On
             SecResponseBodyAccess On
-            SecRule RESPONSE_BODY "@contains BAD BODY" "id:11,phase:4,deny,log,status:403"
+            SecRule RESPONSE_BODY "@contains BAD BODY" "id:15,phase:4,pass,log"
+            SecRule REQUEST_URI "!@rx ^/(?:complete|large)$" "id:11,phase:4,deny,log,status:403,chain"
+                SecRule RESPONSE_BODY "@contains BAD BODY" "t:none"
             SecRule REQUEST_METHOD "@streq HEAD" "id:14,phase:4,pass,log"
             SecRule REQUEST_URI "@rx ." "id:12,phase:5,nolog"
             SecRule REQUEST_URI "@rx ." "id:13,phase:5,log"
             SecAuditEngine RelevantOnly
-            SecAuditLogParts AHZ
+            SecAuditLogParts AFHZ
             SecAuditLog %%TESTDIR%%/audit.log
             SecAuditLogType Serial
             SecAuditLogStorageDir %%TESTDIR%%/
@@ -77,15 +79,17 @@ http {
 }
 EOF
 
-$t->todo_alerts();
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
-$t->plan(12);
+$t->plan(14);
 
 ###############################################################################
 
 # /complete and /large end with the last buffer, /short and /nolastchunk are
-# cut short by the upstream, /hangup by the client
+# cut short by the upstream, /hangup by the client.  Rule 15 shows the
+# response body phase; rule 11 denies the responses cut short, which can
+# only be logged (for /complete and /large, a deny after the headers would
+# make the body filter finalize the request with an alert)
 
 foreach my $uri ('/complete', '/short', '/nolastchunk', '/large', '/hangup') {
 	get($uri, $uri eq '/hangup');
@@ -97,7 +101,7 @@ foreach my $uri ('/complete', '/short', '/nolastchunk', '/large', '/hangup') {
 
 	my $log = $t->read_file('audit.log');
 
-	my $n = () = $log =~ /\[id "11"\].*\[uri "$uri"\]/g;
+	my $n = () = $log =~ /\[id "15"\].*\[uri "$uri"\]/g;
 	is($n, 1, "$uri - response body phase");
 
 	$n = () = $log =~ /\[id "13"\].*\[uri "$uri"\]/g;
@@ -109,10 +113,17 @@ foreach my $uri ('/complete', '/short', '/nolastchunk', '/large', '/hangup') {
 like($t->read_file('error.log'), qr/intervention could not be applied/,
 	'not applied - warning');
 
+# the status logged is the one sent, not the one of the deny
+
+my ($short) = grep { /\[uri "\/short"\]/ } split /-{3}\w+-{3}Z--/,
+	$t->read_file('audit.log');
+like($short, qr/-{3}\w+-{3}F--\s+HTTP\/1\.\d 200/, 'not applied - status logged');
+
 # a response without a body has no response body phase
 
 http_head('/head');
 http_get('/');
+like($t->read_file('audit.log'), qr/\[id "13"\].*\[uri "\/head"\]/, 'HEAD - logged');
 unlike($t->read_file('audit.log'), qr/\[id "14"\]/, 'HEAD - no response body phase');
 
 ###############################################################################

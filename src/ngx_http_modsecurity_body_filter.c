@@ -1,6 +1,7 @@
 /*
  * ModSecurity connector for nginx, http://www.modsecurity.org/
  * Copyright (c) 2015 Trustwave Holdings, Inc. (http://www.trustwave.com/)
+ * Copyright (c) 2026 OWASP Foundation (http://www.owasp.org/)
  *
  * You may not use this file except in compliance with
  * the License.  You may obtain a copy of the License at
@@ -142,6 +143,8 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         if (worth_to_fail)
         {
             dd("%d header(s) were not inspected by ModSecurity, so exiting", worth_to_fail);
+            /* the log handler must not run the response body phase */
+            ctx->response_body_processed = 1;
             return ngx_http_filter_finalize_request(r,
                 &ngx_http_modsecurity_module, NGX_HTTP_INTERNAL_SERVER_ERROR);
         }
@@ -157,6 +160,8 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         msc_append_response_body(ctx->modsec_transaction, data, chain->buf->last - data);
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
         if (ret > 0) {
+            /* the log handler must not run the response body phase */
+            ctx->response_body_processed = 1;
             return ngx_http_filter_finalize_request(r,
                 &ngx_http_modsecurity_module, ret);
         }

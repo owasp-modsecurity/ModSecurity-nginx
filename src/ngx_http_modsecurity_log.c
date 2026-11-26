@@ -1,6 +1,7 @@
 /*
  * ModSecurity connector for nginx, http://www.modsecurity.org/
  * Copyright (c) 2015 Trustwave Holdings, Inc. (http://www.trustwave.com/)
+ * Copyright (c) 2026 OWASP Foundation (http://www.owasp.org/)
  *
  * You may not use this file except in compliance with
  * the License.  You may obtain a copy of the License at
@@ -102,10 +103,14 @@ ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
      * although what was received so far has already been passed on to the
      * client. It is too late to block, but the data still has to be
      * inspected and logged. A response without a body (HEAD, 204, 304)
-     * has no response body phase, as before.
+     * has no response body phase, as before, nor has a response replaced
+     * after an intervention.
      */
-    if (ctx->processed && !ctx->response_body_processed && !r->header_only) {
-        ngx_int_t  ret;
+    if (ctx->processed && !ctx->response_body_processed && !r->header_only
+        && !ctx->intervention_triggered)
+    {
+        ModSecurityIntervention       intervention;
+        ngx_http_modsecurity_conf_t  *mcf;
 
         dd("response body was not processed, calling "
            "msc_process_response_body for %p", ctx);
@@ -115,14 +120,38 @@ ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
         ctx->response_body_processed = 1;
 
-        /* a pending intervention would stop the rules of the logging phase */
-        ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction,
-                                                        r, 0);
-        if (ret != 0) {
+        /*
+         * A pending intervention would stop the rules of the logging phase:
+         * take it, and log it.  It cannot be applied, so it must not change
+         * the status the transaction logs either, as
+         * ngx_http_modsecurity_process_intervention() would.
+         */
+        intervention.status = 200;
+        intervention.url = NULL;
+        intervention.log = NULL;
+        intervention.disruptive = 0;
+
+        if (msc_intervention(ctx->modsec_transaction, &intervention) > 0) {
+            mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
+
+            if (mcf != NULL && mcf->use_error_log) {
+                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "%s",
+                              intervention.log ? intervention.log
+                              : "(no log message was specified)");
+            }
+
             ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                           "ModSecurity: the response body phase ran after "
                           "the response was sent, the intervention could "
                           "not be applied");
+        }
+
+        if (intervention.log != NULL) {
+            free(intervention.log);
+        }
+
+        if (intervention.url != NULL) {
+            free(intervention.url);
         }
     }
 

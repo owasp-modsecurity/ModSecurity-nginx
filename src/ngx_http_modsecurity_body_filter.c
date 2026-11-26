@@ -1,6 +1,7 @@
 /*
  * ModSecurity connector for nginx, http://www.modsecurity.org/
  * Copyright (c) 2015 Trustwave Holdings, Inc. (http://www.trustwave.com/)
+ * Copyright (c) 2026 OWASP Foundation (http://www.owasp.org/)
  *
  * You may not use this file except in compliance with
  * the License.  You may obtain a copy of the License at
@@ -56,6 +57,19 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
     if (ctx == NULL) {
         return ngx_http_next_body_filter(r, in);
+    }
+
+    if (ctx->response_replaced) {
+        /*
+         * The header filter has replaced this response with an error page:
+         * drop its body, and let the pending part of the page be sent.
+         */
+        for (chain = in; chain; chain = chain->next) {
+            chain->buf->pos = chain->buf->last;
+            chain->buf->file_pos = chain->buf->file_last;
+        }
+
+        return ngx_http_next_body_filter(r, NULL);
     }
 
     if (ctx->intervention_triggered) {

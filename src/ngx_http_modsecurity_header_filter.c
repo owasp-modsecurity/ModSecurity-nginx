@@ -845,18 +845,29 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         if (ctx->intervention_redirect) {
             return ngx_http_modsecurity_finalize_redirect(r, ret);
         }
+
+        /* the error page is not inspected */
+        ctx->intervention_triggered = 1;
+
         rc = ngx_http_filter_finalize_request(r, &ngx_http_modsecurity_module, ret);
 
         /*
-         * The response has been replaced by the error page and the contexts
+         * The response has been replaced by the error page, and the contexts
          * of the other modules are gone.  If the page could not be written
-         * at once (HTTP/2 flow control, a full socket, limit_rate) this is
-         * NGX_AGAIN, which the callers of ngx_http_send_header() do not treat
-         * as a failure: they would go on and send the body of the response
-         * which has just been denied.  Return NGX_ERROR instead, as when the
-         * page has been sent, so that the content handler stops.
+         * at once (HTTP/2 flow control, a full socket, limit_rate), this is
+         * NGX_AGAIN, and the content handler goes on after
+         * ngx_http_send_header(): the body filter drops the body of the
+         * denied response, and the rest of the page is sent later.
+         *
+         * An upstream handler would go on with its own context, now NULL
+         * (fastcgi, grpc: the worker crashes).  Stop it with NGX_ERROR,
+         * which drops the rest of the page; nginx closes the connection at
+         * the end of an upstream response after the page anyway.  A cache
+         * hit does not use that context.
          */
-        if (rc == NGX_AGAIN) {
+        ctx->response_replaced = 1;
+
+        if (rc == NGX_AGAIN && r->upstream && !r->cached) {
             return NGX_ERROR;
         }
 

@@ -855,20 +855,30 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
          * The response has been replaced by the error page, and the contexts
          * of the other modules are gone.  If the page could not be written
          * at once (HTTP/2 flow control, a full socket, limit_rate), this is
-         * NGX_AGAIN, and the content handler goes on after
-         * ngx_http_send_header(): the body filter drops the body of the
-         * denied response, and the rest of the page is sent later.
+         * NGX_AGAIN, and the rest of the page is sent later; NGX_ERROR would
+         * drop it.  But the content handler goes on after
+         * ngx_http_send_header(), and one that uses its own context there
+         * (fastcgi, grpc, njs) would crash.
          *
-         * An upstream handler would go on with its own context, now NULL
-         * (fastcgi, grpc: the worker crashes).  Stop it with NGX_ERROR,
-         * which drops the rest of the page; nginx closes the connection at
-         * the end of an upstream response after the page anyway.  A cache
-         * hit does not use that context.
+         * Keep NGX_AGAIN only for handlers known to stop on r->header_only
+         * and not to use a module context: the content phase handlers of
+         * nginx (static, index, autoindex: no r->content_handler) and a
+         * cache hit.  Any other handler is stopped with NGX_ERROR, and the
+         * client may get the page cut short; for an upstream response nginx
+         * closes the connection at its end after the page anyway.  The body
+         * filter drops whatever body still comes.
          */
         ctx->response_replaced = 1;
 
-        if (rc == NGX_AGAIN && r->upstream && !r->cached) {
-            return NGX_ERROR;
+        if (rc == NGX_AGAIN) {
+            if (r->content_handler == NULL
+                || (r->upstream != NULL && r->cached))
+            {
+                r->header_only = 1;
+
+            } else {
+                return NGX_ERROR;
+            }
         }
 
         return rc;

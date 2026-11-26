@@ -1,5 +1,19 @@
 #!/usr/bin/perl
 
+#
+# ModSecurity connector for nginx, http://www.modsecurity.org/
+# Copyright (c) 2026 OWASP Foundation (http://www.owasp.org/)
+#
+# You may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# If any of the files related to licensing are missing or if you have any
+# other questions related to licensing please contact OWASP.
+#
+
+
 # Tests for ModSecurity-nginx connector (phase 3 intervention while the error
 # page cannot be flushed at once: the denied response body must not follow it).
 
@@ -9,6 +23,7 @@ use warnings;
 use strict;
 
 use Test::More;
+use Time::HiRes qw/ time /;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
@@ -21,7 +36,7 @@ use Test::Nginx::HTTP2;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http http_v2 proxy fastcgi/);
+my $t = Test::Nginx->new()->has(qw/http http_v2 proxy fastcgi empty_gif/);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -54,15 +69,29 @@ http {
             limit_rate 100;
         }
 
-        # the denied body comes from an upstream; with limit_rate, nginx
-        # itself closes the connection when the upstream part ends, before
-        # the pending error page is sent (filter_finalize), as on master
+        # an upstream response: the upstream handler is stopped, and a slow
+        # client may get the page cut short
         location /proxy/ {
             proxy_pass http://127.0.0.1:8082/;
         }
 
+        # the upstream redirects to a static location
+        location /xaccel/ {
+            proxy_pass http://127.0.0.1:8082/xaccel/;
+        }
+
+        location /protected/ {
+            internal;
+            alias %%TESTDIR%%/;
+        }
+
         location /fastcgi/ {
             fastcgi_pass 127.0.0.1:8083;
+        }
+
+        # a content handler of its own, not an upstream
+        location /gif {
+            empty_gif;
         }
     }
 
@@ -72,18 +101,35 @@ http {
 
         location / {
         }
+
+        location /xaccel/ {
+            add_header X-Accel-Redirect /protected/phase3?what=block403;
+            return 200;
+        }
     }
 }
 EOF
 
 $t->write_file("phase3", "should be blocked before this.");
+
+# a large file: denied, it must not be read from disk while the error page
+# waits for the client's flow control window.  A sparse file, so it takes no
+# disk space; reading it through in the worker took about 25 ms per GB on
+# the test machine.  Not on Windows, where it may not be sparse.
+
+if ($^O ne 'MSWin32') {
+	open my $big, '>', $t->testdir() . '/big' or die "Can't create big: $!";
+	truncate $big, 16 << 30 or die "Can't truncate big: $!";
+	close $big;
+}
+
 $t->run_daemon(\&fastcgi_daemon, port(8083));
 $t->run()->waitforsocket('127.0.0.1:' . port(8083));
-$t->plan(20);
+$t->plan(35);
 
 ###############################################################################
 
-my ($uri, $window, $s, $sid, $frames, $frame, $data);
+my ($uri, $window, $status, $data, $frames);
 
 for $uri ('/phase3', '/limit_rate/phase3', '/proxy/phase3') {
 	$data = http_get("$uri?what=block403");
@@ -92,48 +138,74 @@ for $uri ('/phase3', '/limit_rate/phase3', '/proxy/phase3') {
 	unlike($data, qr/should be blocked/, "no body - $uri");
 }
 
-for $window (65535, 0) {
-	$s = Test::Nginx::HTTP2->new(port(8081));
-	$s->h2_settings(0, 0x4 => $window);
-	$sid = $s->new_stream({ path => '/phase3?what=block403' });
-	$frames = $s->read(all => [{ sid => $sid, fin => 0x4 }]);
-	($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
-	is($frame->{headers}->{':status'}, 403, "block 403 - window $window");
+# the whole page arrives once the client opens its window, the stream ends
 
-	$s->h2_window(65535, $sid);
-	push @$frames, @{$s->read(all => [{ sid => $sid, fin => 1 }], wait => 1)};
-	$data = join '', map { $_->{data} } grep { $_->{type} eq "DATA" } @$frames;
-	like($data, qr/403 Forbidden.*<\/html>/s, "full error page - window $window");
-	unlike($data, qr/should be blocked/, "no body - window $window");
-	ok(!grep({ $_->{type} eq "RST_STREAM" } @$frames)
-		&& grep({ $_->{type} eq "DATA" && $_->{flags} & 1 } @$frames),
-		"stream ended, not reset - window $window");
+for $uri ('/phase3', '/xaccel/x') {
+	for $window (65535, 0) {
+		($status, $data, $frames) = h2_block("$uri?what=block403", $window);
+		is($status, 403, "block 403 - $uri, window $window");
+		like($data, qr/403 Forbidden.*<\/html>/s,
+			"full error page - $uri, window $window");
+		unlike($data, qr/should be blocked/, "no body - $uri, window $window");
+		ok(!grep({ $_->{type} eq "RST_STREAM" } @$frames)
+			&& grep({ $_->{type} eq "DATA" && $_->{flags} & 1 } @$frames),
+			"stream ended, not reset - $uri, window $window");
+	}
 }
 
-# fastcgi, window 0: the upstream handler must not go on with its context,
-# which filter_finalize has cleared
+# other content handlers are stopped: no denied body, no crash; the page
+# may be cut short
 
-$s = Test::Nginx::HTTP2->new(port(8081));
-$s->h2_settings(0, 0x4 => 0);
-$sid = $s->new_stream({ path => '/fastcgi/x?what=block403' });
-$frames = $s->read(all => [{ sid => $sid, fin => 0x4 }]);
-($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
-is($frame->{headers}->{':status'}, 403, "block 403 - fastcgi, window 0");
-
-$s->h2_window(65535, $sid);
-push @$frames, @{$s->read(all => [{ sid => $sid, fin => 1 }], wait => 1)};
-$data = join '', map { $_->{data} } grep { $_->{type} eq "DATA" } @$frames;
-unlike($data, qr/should be blocked/, "no body - fastcgi, window 0");
+for $uri ('/proxy/phase3', '/fastcgi/x', '/gif') {
+	($status, $data) = h2_block("$uri?what=block403", 0);
+	is($status, 403, "block 403 - $uri, window 0");
+	unlike($data, qr/should be blocked|GIF89a/, "no body - $uri, window 0");
+}
 
 # the master has logged a crash by the time the next request is served
 
 http_get('/');
-unlike($t->read_file('error.log'), qr/exited on signal/,
-	'no worker crash - fastcgi, window 0');
+unlike($t->read_file('error.log'), qr/exited on signal/, 'no worker crash');
+
+# the worker is free while a large denied file waits for the window
+
+SKIP: {
+skip 'no sparse file', 3 if $^O eq 'MSWin32';
+
+my $s = Test::Nginx::HTTP2->new(port(8081));
+$s->h2_settings(0, 0x4 => 0);
+my $sid = $s->new_stream({ path => '/big?what=block403' });
+$frames = $s->read(all => [{ sid => $sid, fin => 0x4 }]);
+my ($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
+is($frame->{headers}->{':status'}, 403, 'block 403 - large file, window 0');
+
+my $start = time();
+like(http_get('/phase3'), qr/should be blocked/, 'other request served');
+cmp_ok(time() - $start, '<', 0.2, 'other request served at once');
+
+}
 
 ###############################################################################
 
-# answers every request with a 200 and a body that must not be sent
+sub h2_block {
+	my ($path, $window) = @_;
+
+	my $s = Test::Nginx::HTTP2->new(port(8081));
+	$s->h2_settings(0, 0x4 => $window);
+	my $sid = $s->new_stream({ path => $path });
+	my $frames = $s->read(all => [{ sid => $sid, fin => 0x4 }]);
+	my ($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
+
+	$s->h2_window(65535, $sid);
+	push @$frames, @{$s->read(all => [{ sid => $sid, fin => 1 }], wait => 1)};
+	my $data = join '', map { $_->{data} } grep { $_->{type} eq "DATA" }
+		@$frames;
+
+	return ($frame->{headers}->{':status'}, $data, $frames);
+}
+
+# answers every request with a 200 and a body that must not be sent, once
+# it has read the request up to the empty FCGI_STDIN record
 
 sub fastcgi_daemon {
 	my $server = IO::Socket::INET->new(
@@ -148,7 +220,12 @@ sub fastcgi_daemon {
 
 	while (my $client = $server->accept()) {
 		$client->autoflush(1);
-		$client->sysread(my $request, 65536);
+
+		my $in = '';
+
+		while ($client->sysread($in, 65536, length($in))) {
+			last if fastcgi_stdin_ended($in);
+		}
 
 		print $client fastcgi_record(6, "Content-Type: text/plain\r\n\r\n"
 			. "should be blocked before this.")
@@ -156,6 +233,21 @@ sub fastcgi_daemon {
 			. fastcgi_record(3, "\0" x 8);
 		close $client;
 	}
+}
+
+# type 5 is FCGI_STDIN; an empty one ends the request
+
+sub fastcgi_stdin_ended {
+	my ($in) = @_;
+
+	while (length($in) >= 8) {
+		my ($type, $len, $pad) = (unpack("CCnnCx", $in))[1, 3, 4];
+		return 1 if $type == 5 && $len == 0;
+		return 0 if length($in) < 8 + $len + $pad;
+		substr($in, 0, 8 + $len + $pad, '');
+	}
+
+	return 0;
 }
 
 # version 1, request id 1, no padding; type 6 is FCGI_STDOUT (an empty one

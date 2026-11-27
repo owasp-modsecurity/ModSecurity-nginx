@@ -398,7 +398,7 @@ jobs:
           # instead of a tar/gzip error or a silently different source.
           for entry in \
             "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.gz 929f0b20e62879252a15886b06c89f1edef61a363cbd5826fb041080a5e557ae" \
-            "https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16" \
+            "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz 02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584" \
             "https://github.com/openssl/openssl/releases/download/openssl-3.6.2/openssl-3.6.2.tar.gz aaf51a1fe064384f811daeaeb4ec4dce7340ec8bd893027eee676af31e83a04f" \
           ; do
             url="${entry% *}"
@@ -488,7 +488,7 @@ jobs:
               --http-uwsgi-temp-path=temp/uwsgi_temp \
               --with-cc-opt=-DFD_SETSIZE=1024 \
               --with-pcre=objs/lib/pcre2-10.49 \
-              --with-zlib=objs/lib/zlib-1.3.2 \
+              --with-zlib=objs/lib/zlib-1.4 \
               --with-openssl=objs/lib/openssl-3.6.2 \
               --with-openssl-opt=no-asm \
               --with-http_ssl_module \

@@ -126,6 +126,42 @@ http {
     }
 
     server {
+        listen       127.0.0.1:8080;
+        server_name  redirect3;
+
+        modsecurity_rules '
+            SecRule REQUEST_HEADERS:X-Redirect "@streq yes" \
+                "id:3,phase:3,redirect:http://example.com/blocked"
+        ';
+
+        error_page 413 /index.html;
+
+        location / {
+        }
+    }
+
+    server {
+        listen       127.0.0.1:8080;
+        server_name  moved;
+
+        modsecurity_rules '
+            SecRule REQUEST_HEADERS:X-Deny "@streq yes" \
+                "id:4,phase:1,deny,status:403"
+            SecRule REQUEST_HEADERS:X-Redirect "@streq yes" \
+                "id:5,phase:1,redirect:http://example.com/blocked"
+        ';
+
+        error_page 301 /moved.html;
+
+        location = /old {
+            return 301 /new;
+        }
+
+        location / {
+        }
+    }
+
+    server {
         listen       127.0.0.1:8081;
         server_name  localhost;
 
@@ -141,8 +177,9 @@ http {
 EOF
 
 $t->write_file('index.html', 'SEE-THIS');
+$t->write_file('moved.html', 'MOVED');
 $t->run();
-$t->plan(7);
+$t->plan(16);
 
 ###############################################################################
 
@@ -156,8 +193,8 @@ like(http_too_large('index'), qr/^HTTP.*413.*SEE-THIS/s,
 like(http_too_large('recursive'), qr/^HTTP.*413.*SEE-THIS/s,
 	'413 error page, recursive_error_pages');
 
-# a redirect rule matching on the error page pass is not enforced there,
-# and its Location must not be sent with the error page
+# a redirect rule matching while the error page is served must not put
+# its Location on the error page
 
 my $r = http_too_large('redirect1', 'X-Redirect: yes');
 like($r, qr/^HTTP.*413.*SEE-THIS/s, '413 error page, phase 1 redirect rule');
@@ -169,7 +206,41 @@ like($r, qr/^HTTP.*413.*SEE-THIS/s, '413 error page, phase 2 redirect rule');
 unlike($r, qr/^Location:/mi,
 	'413 error page, no Location from a phase 2 redirect');
 
+$r = http_too_large('redirect3', 'X-Redirect: yes');
+like($r, qr/^HTTP.*413.*SEE-THIS/s, '413 error page, phase 3 redirect rule');
+unlike($r, qr/^Location:/mi,
+	'413 error page, no Location from a phase 3 redirect');
+
+# a rule matching while the error page is served must not change the
+# Location nginx has set for the response (return 301 + error_page 301)
+
+$r = http_moved();
+like($r, qr/^HTTP.*301.*MOVED/s, '301 error page');
+like($r, qr!^Location: \S*/new\x0d?$!mi, '301 error page, Location');
+
+$r = http_moved('X-Deny: yes');
+like($r, qr/^HTTP.*301.*MOVED/s, '301 error page, phase 1 deny rule');
+like($r, qr!^Location: \S*/new\x0d?$!mi,
+	'301 error page, Location kept after a phase 1 deny');
+
+$r = http_moved('X-Redirect: yes');
+like($r, qr/^HTTP.*301.*MOVED/s, '301 error page, phase 1 redirect rule');
+like($r, qr!^Location: \S*/new\x0d?$!mi,
+	'301 error page, Location kept after a phase 1 redirect');
+unlike($r, qr/example\.com/, '301 error page, no redirect URL');
+
 ###############################################################################
+
+sub http_moved {
+	my ($header) = @_;
+
+	return http(
+		'GET /old HTTP/1.1' . CRLF
+		. 'Host: moved' . CRLF
+		. ($header ? $header . CRLF : '')
+		. 'Connection: close' . CRLF . CRLF
+	);
+}
 
 sub http_too_large {
 	my ($host, $header) = @_;

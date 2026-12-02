@@ -47,6 +47,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 {
 
     ngx_pool_t                   *old_pool;
+    ngx_table_elt_t              *location;
     ngx_http_modsecurity_ctx_t   *ctx;
     ngx_http_modsecurity_conf_t  *mcf;
 
@@ -275,15 +276,10 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         msc_process_request_headers(ctx->modsec_transaction);
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
         dd("Processing intervention with the request headers information filled in");
+        location = r->headers_out.location;
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
         if (r->error_page) {
-            if (ret > 0) {
-                /*
-                 * A redirect action has set Location; it must not
-                 * leak into the error page.
-                 */
-                ngx_http_clear_location(r);
-            }
+            ngx_http_modsecurity_restore_location(r, location);
             return NGX_DECLINED;
             }
         if (ret > 0) {
@@ -463,15 +459,10 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         ctx->request_body_processed = 1;
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
 
+        location = r->headers_out.location;
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
         if (r->error_page) {
-            if (ret > 0) {
-                /*
-                 * A redirect action has set Location; it must not
-                 * leak into the error page.
-                 */
-                ngx_http_clear_location(r);
-            }
+            ngx_http_modsecurity_restore_location(r, location);
             return NGX_DECLINED;
             }
         if (ret > 0) {

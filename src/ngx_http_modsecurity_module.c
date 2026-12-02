@@ -254,6 +254,32 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
 }
 
 
+/*
+ * Undo the Location change of an intervention that the caller discards
+ * because an error page is being served. A redirect action clears the
+ * Location already there (for example, the one of a "return 301" handled
+ * by error_page) and adds its own: the error page must keep the former
+ * and must not get the redirect URL.
+ * "location" is r->headers_out.location as it was before
+ * ngx_http_modsecurity_process_intervention() was called.
+ */
+void
+ngx_http_modsecurity_restore_location(ngx_http_request_t *r,
+    ngx_table_elt_t *location)
+{
+    if (r->headers_out.location == location) {
+        return;
+    }
+
+    ngx_http_clear_location(r);
+
+    if (location != NULL) {
+        location->hash = 1;
+        r->headers_out.location = location;
+    }
+}
+
+
 void
 ngx_http_modsecurity_cleanup(void *data)
 {

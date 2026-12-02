@@ -310,11 +310,18 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
         /*
-         * When nginx answers a malformed request with 400 through an
-         * error_page that leads to a named location, the request line may
-         * be incomplete: an HTTP/2 or HTTP/3 request whose :method or :path
-         * was absent or rejected has no method or no URI.
-         * msc_process_uri() requires C strings: pass them empty.
+         * nginx can reject a request (400, 414, 505, ...) before it has
+         * stored the method name or the URI, and still run the phases for
+         * it through an error_page or a post_action.  The method name can
+         * then be empty: e.g. an HTTP/2 request without :method sent on to
+         * a named location or by a post_action (an error_page redirect to
+         * a URI sets the method to GET, except for HEAD).  So can the URI:
+         * nginx refuses a named location while r->uri is empty, but an
+         * internal redirect to a URI sets r->uri, not r->unparsed_uri.
+         * msc_process_uri() requires C strings: pass them empty.  The empty
+         * URI is deliberate: REQUEST_URI is what nginx kept of the client's
+         * request line, empty if it rejected it, as on any other error_page
+         * pass, and not the error_page target.
          */
         if (n_uri == NULL) {
             dd("uri is of length zero");

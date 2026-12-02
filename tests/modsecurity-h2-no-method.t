@@ -1,7 +1,11 @@
 #!/usr/bin/perl
 
-# Tests for ModSecurity module (HTTP/2 request without :method, answered
-# by an error_page that points to a named location).
+# Tests for ModSecurity module (request rejected with 400 before nginx
+# stored its method name or its URI, sent on by an error_page: an HTTP/2
+# request without :method through one to a named location, a request
+# without a URI, HTTP/2 or HTTP/1.x, through one to a URI, and an HTTP/1.x
+# HEAD request with neither; and an HTTP/2 request without :method sent on
+# by a post_action).
 
 ###############################################################################
 
@@ -21,7 +25,7 @@ use Test::Nginx::HTTP2;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http http_v2 proxy/)->plan(7);
+my $t = Test::Nginx->new()->has(qw/http http_v2 proxy/)->plan(15);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -55,22 +59,44 @@ http {
         }
     }
 
-    # an error_page to a URI: without :path, nginx refuses a redirect to a
+    # an error_page to a URI: without a URI, nginx refuses a redirect to a
     # named location (500), but redirects to a URI, with r->unparsed_uri
     # empty
 
     server {
         listen       127.0.0.1:8082 http2;
+        listen       127.0.0.1:8083;
         server_name  localhost;
 
         modsecurity on;
         modsecurity_rules '
             SecRuleEngine On
+            SecAction "id:2,phase:1,pass,log,msg:\'uri [%{REQUEST_URI}] method [%{REQUEST_METHOD}] %{REQUEST_PROTOCOL}\'"
         ';
 
         error_page 400 /error;
 
         location /error {
+            proxy_pass http://127.0.0.1:8081;
+        }
+    }
+
+    # post_action runs after the 400 even without an error_page, and a
+    # post_action to a URI does not set the method to GET
+
+    server {
+        listen       127.0.0.1:8084 http2;
+        server_name  localhost;
+
+        modsecurity on;
+        modsecurity_rules '
+            SecRuleEngine On
+            SecAction "id:3,phase:1,pass,log,msg:\'post_action method [%{REQUEST_METHOD}]\'"
+        ';
+
+        post_action /pa;
+
+        location /pa {
             proxy_pass http://127.0.0.1:8081;
         }
     }
@@ -107,6 +133,42 @@ like(h2_response(@request, { name => ':method', value => '' }), qr/^400 /,
 	'empty :method');
 is(h2_response_port(8082, $method, grep { $_->{name} ne ':path' } @request),
 	'400 error page', 'no :path, error_page to a URI');
+like($t->read_file('error.log'),
+	qr/\[id "2"\] \[rev "[^"]*"\] \[msg "uri \[\] method \[GET\] HTTP\/2\.0"\]/,
+	'no :path, REQUEST_URI is empty, not the error_page target');
+is(h2_response_port(8082, $method,
+	(map { $_->{name} eq ':path' ? { %$_, value => '/../x' } : $_ } @request)),
+	'400 error page', ':path that does not parse, error_page to a URI');
+
+# the same over HTTP/1.x: a URI that does not parse
+
+like(http("GET /../x HTTP/1.0\r\nHost: localhost\r\n\r\n",
+	PeerAddr => '127.0.0.1:' . port(8083)),
+	qr/^HTTP\/1\.1 400 .*\x0d\x0a\x0d\x0aerror page$/s,
+	'HTTP/1.0, URI that does not parse, error_page to a URI');
+like($t->read_file('error.log'),
+	qr/\[id "2"\] \[rev "[^"]*"\] \[msg "uri \[\] method \[GET\] HTTP\/1\.0"\]/,
+	'HTTP/1.0, REQUEST_URI is empty');
+
+# a request line that does not parse: nginx has stored neither the method
+# name nor the URI, and a HEAD keeps its method through an error_page to a
+# URI, so both are empty
+
+like(http("HEAD /x Y\r\n\r\n", PeerAddr => '127.0.0.1:' . port(8083)),
+	qr/^HTTP\/1\.1 400 /, 'HEAD, request line that does not parse');
+like($t->read_file('error.log'),
+	qr/\[id "2"\] \[rev "[^"]*"\] \[msg "uri \[\] method \[\] HTTP\/1\.0"\]/,
+	'HEAD, request line that does not parse, method and URI empty');
+
+# no :method, then post_action to a URI: the method is still empty
+
+like(h2_response_port(8084, @request), qr/^400 /, 'no :method, post_action');
+
+# post_action runs after the response has been sent: wait for its log line
+
+my $re = qr/\[id "3"\] \[rev "[^"]*"\] \[msg "post_action method \[\]"\]/;
+like(wait_log($t, $re), $re,
+	'no :method, post_action, rule matched with an empty method');
 
 # the library got the request without a method and ran phase 1
 
@@ -120,6 +182,18 @@ like($t->read_file('error.log'), qr/\[id "1"\] \[rev "[^"]*"\] \[msg "method \[\
 	'no :method, rule matched with an empty method');
 
 ###############################################################################
+
+sub wait_log {
+	my ($t, $re) = @_;
+
+	for (1 .. 50) {
+		my $log = $t->read_file('error.log');
+		return $log if $log =~ $re;
+		select undef, undef, undef, 0.1;
+	}
+
+	return $t->read_file('error.log');
+}
 
 sub h2_response {
 	return h2_response_port(8080, @_);

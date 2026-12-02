@@ -76,9 +76,11 @@ Instead, it now serves solely as an nginx flag to enable or disable the module.
 The setting of the location that handles a request applies to its whole
 response, including the content its subrequests add to it, such as SSI
 includes. A location with `modsecurity off` that is reached only through such a
-subrequest is still inspected as part of the including response. To leave part
-of a response out of the inspection, use the rules of the including location
-(for example `ctl:responseBodyAccess=off`).
+subrequest is still inspected as part of the including response. The included
+content cannot be left out of the inspection on its own: a setting or exclusion
+in the including location (for example `SecResponseBodyAccess Off` in its
+`modsecurity_rules`, or a rule with `ctl:ruleRemoveById`) applies to its whole
+response.
 
 modsecurity_rules_file
 ----------------------

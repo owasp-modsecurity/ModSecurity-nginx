@@ -36,7 +36,7 @@ use Test::Nginx::HTTP2;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http http_v2 proxy fastcgi empty_gif/);
+my $t = Test::Nginx->new()->has(qw/http http_v2 proxy cache fastcgi empty_gif rewrite/);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -49,6 +49,10 @@ events {
 
 http {
     %%TEST_GLOBALS_HTTP%%
+
+    proxy_cache_path %%TESTDIR%%/cache keys_zone=one:1m;
+
+    log_format cache '$request_uri $upstream_cache_status';
 
     server {
         listen       127.0.0.1:8080;
@@ -73,6 +77,15 @@ http {
         # client may get the page cut short
         location /proxy/ {
             proxy_pass http://127.0.0.1:8082/;
+        }
+
+        # a cache hit: ngx_http_upstream_cache_send() stops on r->header_only
+        location /cache/ {
+            proxy_pass http://127.0.0.1:8082/;
+            proxy_cache one;
+            proxy_cache_key $uri;
+            proxy_cache_valid 200 1m;
+            access_log %%TESTDIR%%/cache.log cache;
         }
 
         # the upstream redirects to a static location
@@ -115,17 +128,23 @@ $t->write_file("phase3", "should be blocked before this.");
 # a large file: denied, it must not be read from disk while the error page
 # waits for the client's flow control window.  A sparse file, so it takes no
 # disk space; reading it through in the worker took about 25 ms per GB on
-# the test machine.  Not on Windows, where it may not be sparse.
+# the test machine.  Not on Windows, where it may not be sparse; skipped
+# where the file cannot be made or is not sparse.
 
-if ($^O ne 'MSWin32') {
-	open my $big, '>', $t->testdir() . '/big' or die "Can't create big: $!";
-	truncate $big, 16 << 30 or die "Can't truncate big: $!";
-	close $big;
+my $big_size = 64 * 1024 ** 3;
+my $big = $t->testdir() . '/big';
+
+if ($^O ne 'MSWin32' && open(my $fh, '>', $big)) {
+	truncate($fh, $big_size);
+	close $fh;
+
+	# not sparse: do not keep the disk space
+	unlink $big if ((stat $big)[12] // 0) * 512 > 1024 * 1024;
 }
 
 $t->run_daemon(\&fastcgi_daemon, port(8083));
 $t->run()->waitforsocket('127.0.0.1:' . port(8083));
-$t->plan(35);
+$t->plan(44);
 
 ###############################################################################
 
@@ -140,7 +159,9 @@ for $uri ('/phase3', '/limit_rate/phase3', '/proxy/phase3') {
 
 # the whole page arrives once the client opens its window, the stream ends
 
-for $uri ('/phase3', '/xaccel/x') {
+http_get('/cache/phase3');
+
+for $uri ('/phase3', '/xaccel/x', '/cache/phase3') {
 	for $window (65535, 0) {
 		($status, $data, $frames) = h2_block("$uri?what=block403", $window);
 		is($status, 403, "block 403 - $uri, window $window");
@@ -167,10 +188,16 @@ for $uri ('/proxy/phase3', '/fastcgi/x', '/gif') {
 http_get('/');
 unlike($t->read_file('error.log'), qr/exited on signal/, 'no worker crash');
 
+# by now, the denied cache requests are logged as well
+
+like($t->read_file('cache.log'),
+	qr!^/cache/phase3\?what=block403 HIT\n.*^/cache/phase3\?what=block403 HIT$!ms,
+	'denied responses were cache hits');
+
 # the worker is free while a large denied file waits for the window
 
 SKIP: {
-skip 'no sparse file', 3 if $^O eq 'MSWin32';
+skip 'no large file', 3 if $^O eq 'MSWin32' || (-s $big // 0) != $big_size;
 
 my $s = Test::Nginx::HTTP2->new(port(8081));
 $s->h2_settings(0, 0x4 => 0);
@@ -179,9 +206,11 @@ $frames = $s->read(all => [{ sid => $sid, fin => 0x4 }]);
 my ($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
 is($frame->{headers}->{':status'}, 403, 'block 403 - large file, window 0');
 
+# reading the whole file would take about 1.6 s: a margin both ways
+
 my $start = time();
 like(http_get('/phase3'), qr/should be blocked/, 'other request served');
-cmp_ok(time() - $start, '<', 0.2, 'other request served at once');
+cmp_ok(time() - $start, '<', 0.5, 'other request served at once');
 
 }
 

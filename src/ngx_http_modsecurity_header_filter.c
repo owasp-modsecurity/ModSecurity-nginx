@@ -33,6 +33,7 @@ static ngx_int_t ngx_http_modsecurity_resolv_header_last_modified(ngx_http_reque
 static ngx_int_t ngx_http_modsecurity_resolv_header_connection(ngx_http_request_t *r, ngx_str_t name, off_t offset);
 static ngx_int_t ngx_http_modsecurity_resolv_header_transfer_encoding(ngx_http_request_t *r, ngx_str_t name, off_t offset);
 static ngx_int_t ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, off_t offset);
+static ngx_uint_t ngx_http_modsecurity_cache_hit(ngx_http_request_t *r);
 
 ngx_http_modsecurity_header_out_t ngx_http_modsecurity_headers_out[] = {
 
@@ -662,6 +663,41 @@ ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
 }
 
 
+/*
+ * Whether the response comes from the cache of the current upstream.
+ * r->cached alone is not enough: it is cleared only on a cache miss, so it
+ * stays set after an X-Accel-Redirect from a cached response.  r->cache is
+ * reset by ngx_http_internal_redirect() and by a new upstream, but a new
+ * upstream with a cache of its own sets it again, also on a cache bypass.
+ * The cache status of the current upstream tells these apart: it is 0 on a
+ * new upstream and BYPASS on a bypass.
+ */
+
+static ngx_uint_t
+ngx_http_modsecurity_cache_hit(ngx_http_request_t *r)
+{
+#if (NGX_HTTP_CACHE)
+    if (r->upstream == NULL || !r->cached || r->cache == NULL) {
+        return 0;
+    }
+
+    switch (r->upstream->cache_status) {
+
+    case NGX_HTTP_CACHE_HIT:
+    case NGX_HTTP_CACHE_STALE:
+    case NGX_HTTP_CACHE_UPDATING:
+    case NGX_HTTP_CACHE_REVALIDATED:
+        return 1;
+
+    default:
+        return 0;
+    }
+#else
+    return 0;
+#endif
+}
+
+
 ngx_int_t
 ngx_http_modsecurity_header_filter_init(void)
 {
@@ -862,17 +898,27 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
          *
          * Keep NGX_AGAIN only for handlers known to stop on r->header_only
          * and not to use a module context: the content phase handlers of
-         * nginx (static, index, autoindex: no r->content_handler) and a
-         * cache hit.  Any other handler is stopped with NGX_ERROR, and the
-         * client may get the page cut short; for an upstream response nginx
-         * closes the connection at its end after the page anyway.  The body
-         * filter drops whatever body still comes.
+         * nginx (static, index, random_index, autoindex, gzip_static, dav:
+         * no r->content_handler) and a
+         * cache hit of the current upstream.  Any other handler is stopped
+         * with NGX_ERROR, and the client may get the page cut short; for an
+         * upstream response nginx closes the connection (with HTTP/2, the
+         * stream) at its end after the page anyway.  The body filter drops
+         * whatever body still comes.
+         *
+         * Two cases still take the NGX_AGAIN path although the context of
+         * the module that sends the response is gone: a third-party phase
+         * handler, before or in the content phase, in a location with no
+         * content handler (for example access_by_lua with ngx.say()), and
+         * a content handler other than an upstream one in a named location
+         * reached by an X-Accel-Redirect from a cached response, since
+         * ngx_http_named_location() keeps r->upstream and r->cache.
          */
         ctx->response_replaced = 1;
 
         if (rc == NGX_AGAIN) {
             if (r->content_handler == NULL
-                || (r->upstream != NULL && r->cached))
+                || ngx_http_modsecurity_cache_hit(r))
             {
                 r->header_only = 1;
 

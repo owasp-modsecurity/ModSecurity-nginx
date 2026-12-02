@@ -102,16 +102,28 @@ ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
      * connection prematurely, the client went away) never gets there,
      * although what was received so far has already been passed on to the
      * client. It is too late to block, but the data still has to be
-     * inspected and logged. As before, there is no response body phase
-     * for a response without a body (HEAD, 204, 304), for a response
-     * replaced after an intervention, for an upgraded connection (101: a
-     * clean close passes the last buffer through the body filter, a
-     * timeout or an error does not), nor when the main request has sent
-     * no response at all (ctx->processed may come from an auth_request
-     * or mirror subrequest).
+     * inspected and logged.
+     *
+     * As before, there is no response body phase for a response which
+     * nginx marks header only (HEAD, and a 204 or 304 that nginx itself
+     * makes), for a response replaced after a phase 1
+     * intervention, for an upgraded connection (101: a clean close passes
+     * the last buffer through the body filter, a timeout or an error does
+     * not), nor when the main request has sent no response at all
+     * (ctx->processed may come from an auth_request or mirror subrequest).
+     *
+     * A post_action sets r->header_only before the log phase, so it is
+     * not taken into account then; a header only response that has a
+     * post_action gets the phase here, on an empty body. So may an
+     * upgraded connection, if the post_action changes the status.
+     *
+     * A subrequest logged with "log_subrequest on" shares the main
+     * request's ctx, but the main response may not be complete yet: only
+     * the main request may run the phase here.
      */
-    if (ctx->processed && !ctx->response_body_processed && r->header_sent
-        && !r->header_only && !ctx->intervention_triggered
+    if (r == r->main && ctx->processed && !ctx->response_body_processed
+        && r->header_sent && (!r->header_only || r->post_action)
+        && !ctx->intervention_triggered
         && r->headers_out.status != NGX_HTTP_SWITCHING_PROTOCOLS)
     {
         ModSecurityIntervention       intervention;

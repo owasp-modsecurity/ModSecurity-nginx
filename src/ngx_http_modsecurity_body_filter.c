@@ -160,8 +160,6 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         msc_append_response_body(ctx->modsec_transaction, data, chain->buf->last - data);
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
         if (ret > 0) {
-            /* the log handler must not run the response body phase */
-            ctx->response_body_processed = 1;
             return ngx_http_filter_finalize_request(r,
                 &ngx_http_modsecurity_module, ret);
         }

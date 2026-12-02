@@ -23,6 +23,7 @@ use warnings;
 use strict;
 
 use Test::More;
+use IO::Select;
 use IO::Socket::INET;
 use Socket qw/ CRLF SOL_SOCKET SO_RCVBUF pack_sockaddr_in inet_aton /;
 
@@ -36,7 +37,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http proxy/);
+my $t = Test::Nginx->new()->has(qw/http proxy ssi auth_request/);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -63,6 +64,9 @@ http {
                 SecRule RESPONSE_BODY "@contains BAD BODY" "t:none"
             SecRule REQUEST_METHOD "@streq HEAD" "id:14,phase:4,pass,log"
             SecRule REQUEST_URI "@rx ^/(?:ws|authslow)$" "id:16,phase:4,pass,log"
+            SecRule REQUEST_URI "@streq /ssi" "id:17,phase:4,pass,log"
+            SecRule REQUEST_URI "@streq /ssi" "id:18,phase:4,pass,log,chain"
+                SecRule RESPONSE_BODY "@contains HEAD FRAGMENT TAIL" "t:none"
             SecRule REQUEST_URI "@rx ." "id:12,phase:5,nolog"
             SecRule REQUEST_URI "@rx ." "id:13,phase:5,log"
             SecAuditEngine RelevantOnly
@@ -75,6 +79,18 @@ http {
         location / {
             proxy_pass http://127.0.0.1:8081;
             proxy_http_version 1.1;
+        }
+
+        # post_action marks the request header only before the log phase
+        location = /postaction {
+            proxy_pass http://127.0.0.1:8081/short;
+            proxy_http_version 1.1;
+            post_action @post;
+        }
+
+        location @post {
+            access_log %%TESTDIR%%/post.log;
+            return 204;
         }
 
         # an upgraded connection that ends with a timeout
@@ -96,23 +112,37 @@ http {
         location = /auth {
             return 200;
         }
+
+        # the logged subrequest finishes before the main response
+        location = /ssi {
+            ssi on;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location = /fragment {
+            log_subrequest on;
+            return 200 "FRAGMENT";
+        }
     }
 }
 EOF
 
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
-$t->plan(18);
+$t->plan(24);
 
 ###############################################################################
 
 # /complete and /large end with the last buffer, /short and /nolastchunk are
-# cut short by the upstream, /hangup by the client.  Rule 15 shows the
-# response body phase; rule 11 denies the responses cut short, which can
-# only be logged (for /complete and /large, a deny after the headers would
-# make the body filter finalize the request with an alert)
+# cut short by the upstream (/postaction too, with a post_action), /hangup
+# by the client.  Rule 15 shows the response body phase; rule 11 denies the
+# responses cut short, which can only be logged (for /complete and /large,
+# a deny after the headers would make the body filter finalize the request
+# with an alert)
 
-foreach my $uri ('/complete', '/short', '/nolastchunk', '/large', '/hangup') {
+foreach my $uri ('/complete', '/short', '/nolastchunk', '/postaction',
+	'/large', '/hangup')
+{
 	get($uri, $uri eq '/hangup');
 
 	# the only worker process has finalized the request above
@@ -128,6 +158,10 @@ foreach my $uri ('/complete', '/short', '/nolastchunk', '/large', '/hangup') {
 	$n = () = $log =~ /\[id "13"\].*\[uri "$uri"\]/g;
 	is($n, 1, "$uri - logging phase");
 }
+
+# the post_action has run
+
+like($t->read_file('post.log'), qr/GET \/postaction /, 'post_action - run');
 
 # the intervention found at log time cannot be applied any more
 
@@ -168,6 +202,17 @@ like($t->read_file('audit.log'), qr/\[id "13"\].*\[uri "\/authslow"\]/,
 unlike($t->read_file('audit.log'), qr/\[id "16"\].*\[uri "\/authslow"\]/,
 	'no response - no response body phase');
 
+# a subrequest logged before the end of the main response does not run
+# the response body phase of the main request, which runs it once
+# (rule 18 shows that it sees the whole body)
+
+http_get('/ssi');
+http_get('/');
+like($t->read_file('audit.log'), qr/\[id "13"\].*\[uri "\/ssi"\]/, 'ssi - logged');
+my $n = () = $t->read_file('audit.log') =~ /\[id "17"\]/g;
+is($n, 1, 'ssi - response body phase once');
+like($t->read_file('audit.log'), qr/\[id "18"\]/, 'ssi - whole body');
+
 ###############################################################################
 
 # a small receive buffer keeps nginx from sending out a large response
@@ -184,11 +229,30 @@ sub get {
 	$s->print("GET $uri HTTP/1.0" . CRLF . "Host: localhost" . CRLF . CRLF);
 
 	my $buf = '';
-	while ($s->sysread($buf, 65536)) {
-		last if $hangup && $buf =~ /BAD BODY/;
-	}
+	eval {
+		local $SIG{ALRM} = sub { die "timeout\n" };
+		alarm(8);
+		while ($s->sysread($buf, 65536)) {
+			last if $hangup && $buf =~ /BAD BODY/;
+		}
+		alarm(0);
+	};
+	alarm(0);
 
 	$s->close();
+}
+
+# wait until nginx closes the upstream connection, at most $timeout seconds
+
+sub wait_close {
+	my ($client, $timeout) = @_;
+
+	my $sel = IO::Select->new($client);
+	my $buf;
+
+	while ($sel->can_read($timeout)) {
+		last unless $client->sysread($buf, 4096);
+	}
 }
 
 sub http_daemon {
@@ -221,18 +285,18 @@ sub http_daemon {
 			print $client "HTTP/1.1 101 Switching Protocols" . CRLF .
 				"Upgrade: websocket" . CRLF .
 				"Connection: Upgrade" . CRLF . CRLF;
-			sleep 2;
+			wait_close($client, 5);
 			close $client;
 			next;
 		}
 
 		if ($uri eq '/authslow') {
-			sleep 2;
+			wait_close($client, 5);
 		}
 
 		print $client "HTTP/1.1 200 OK" . CRLF .
-			"Content-Type: text/plain" . CRLF .
-			"Connection: close" . CRLF;
+			"Content-Type: " . ($uri eq '/ssi' ? 'text/html' : 'text/plain')
+			. CRLF . "Connection: close" . CRLF;
 
 		if ($uri eq '/complete') {
 			print $client "Content-Length: " . length($body) . CRLF . CRLF .
@@ -250,6 +314,11 @@ sub http_daemon {
 			print $client "Content-Length: " . (length($body) + (16 << 20)) .
 				CRLF . CRLF . $body;
 			print $client ' ' x (1 << 20) for (1 .. 16);
+
+		} elsif ($uri eq '/ssi') {
+			my $page = 'HEAD <!--# include virtual="/fragment" --> TAIL';
+			print $client "Content-Length: " . length($page) . CRLF . CRLF .
+				$page;
 
 		} else {
 			print $client "Content-Length: 0" . CRLF . CRLF;

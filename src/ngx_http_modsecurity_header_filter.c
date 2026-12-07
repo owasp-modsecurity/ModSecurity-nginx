@@ -180,6 +180,8 @@ ngx_http_modsecurity_resolv_header_server(ngx_http_request_t *r, ngx_str_t name,
             return 1;
         }
 
+        /* the key as sent: lowercase from an HTTP/2 or gRPC upstream */
+        name = h->key;
         value.data = h->value.data;
         value.len =  h->value.len;
     }
@@ -215,6 +217,7 @@ ngx_http_modsecurity_resolv_header_date(ngx_http_request_t *r, ngx_str_t name, o
             return 1;
         }
 
+        name = h->key;
         date.data = h->value.data;
         date.len = h->value.len;
     }
@@ -309,6 +312,7 @@ ngx_http_modsecurity_resolv_header_last_modified(ngx_http_request_t *r, ngx_str_
             return 1;
         }
 
+        name = r->headers_out.last_modified->key;
         value = r->headers_out.last_modified->value;
 
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)

@@ -55,7 +55,7 @@ jobs:
       - name: Setup Dependencies
         run: |
           sudo apt-get update -y -qq
-          sudo apt-get install -y make autoconf automake pcre2-utils libpcre2-dev libyajl-dev libxml2-dev libmaxminddb-dev libcurl4-gnutls-dev $COMPDEPS $PCREDEPS
+          sudo apt-get install -y make autoconf automake pcre2-utils libpcre2-dev zlib1g-dev libssl-dev openssl libyajl-dev libxml2-dev libmaxminddb-dev libcurl4-gnutls-dev $COMPDEPS $PCREDEPS
       - name: Get libModSecurity source
         uses: actions/checkout@v7
         with:
@@ -121,13 +121,14 @@ jobs:
       - name: Build nginx with ModSecurity-nginx module
         working-directory: nginx
         run: |
-          ./auto/configure --with-ld-opt="-Wl,-rpath,/usr/local/lib" $NGINX_PCRE_OPT --with-http_v2_module --with-http_auth_request_module --add-module=../ModSecurity-nginx
+          ./auto/configure --with-ld-opt="-Wl,-rpath,/usr/local/lib" $NGINX_PCRE_OPT --with-http_ssl_module --with-http_v2_module --with-http_auth_request_module --add-module=../ModSecurity-nginx
           make
           make modules
           sudo make install
-      - name: Check the PCRE library nginx was built with
+      - name: Check the libraries nginx was built with
         working-directory: nginx
         run: |
+          objs/nginx -V
           if grep -q '^#define NGX_PCRE2 ' objs/ngx_auto_config.h; then
             built=pcre2
           else
@@ -135,6 +136,8 @@ jobs:
           fi
           echo "nginx was built with ${built}, expected ${{ matrix.pcre }}"
           [ "${built}" = "${{ matrix.pcre }}" ]
+          # the distribution's OpenSSL, the one its openssl command reports
+          objs/nginx -V 2>&1 | grep -F "built with $(openssl version | cut -d' ' -f1-2) "
       - name: Run ModSecurity-nginx tests
         working-directory: nginx/test
         run: |

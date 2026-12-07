@@ -305,6 +305,31 @@ ngx_http_modsecurity_resolv_header_connection(ngx_http_request_t *r, ngx_str_t n
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
+    /*
+     * Connection and Keep-Alive are HTTP/1 only: HTTP/2 and HTTP/3 forbid
+     * connection-specific header fields (RFC 9113 8.2.2, RFC 9114 4.2) and
+     * nginx does not send them there. An HTTP/2 stream is recognised by
+     * r->stream, as nginx's HTTP/2 header filter does: r->http_version
+     * drops to HTTP/0.9 when an upstream (or a cached entry) has no status
+     * line. For HTTP/0.9, nginx's HTTP/1 header filter sends no header at
+     * all.
+     */
+#if (NGX_HTTP_V2)
+    if (r->stream) {
+        return 1;
+    }
+#endif
+
+#if defined(NGX_HTTP_VERSION_20)
+    if (r->http_version >= NGX_HTTP_VERSION_20) {
+        return 1;
+    }
+#endif
+
+    if (r->http_version < NGX_HTTP_VERSION_10) {
+        return 1;
+    }
+
     if (r->headers_out.status == NGX_HTTP_SWITCHING_PROTOCOLS) {
         connection = "upgrade";
     } else if (r->keepalive) {

@@ -25,6 +25,8 @@
 # An HTTP/2 stream stays HTTP/2 when nginx downgrades the response to
 # HTTP/0.9 because the upstream sent no status line; and for an HTTP/0.9
 # response over HTTP/1, nginx sends no header at all.
+#
+# The response protocol handed to the library follows the request's version.
 
 ###############################################################################
 
@@ -82,6 +84,31 @@ http {
             ';
         }
 
+        location /protocol {
+            modsecurity_rules '
+                SecRuleEngine On
+                SecRule RESPONSE_PROTOCOL "@streq HTTP 2.0" \
+                    "id:3,phase:3,deny,status:403"
+            ';
+        }
+
+        location /protocol11 {
+            modsecurity_rules '
+                SecRuleEngine On
+                SecRule RESPONSE_PROTOCOL "!@streq HTTP 1.1" \
+                    "id:5,phase:3,deny,status:403"
+            ';
+        }
+
+        location /h09-protocol {
+            proxy_pass http://127.0.0.1:8082;
+            modsecurity_rules '
+                SecRuleEngine On
+                SecRule RESPONSE_PROTOCOL "@streq HTTP 2.0" \
+                    "id:6,phase:3,deny,status:403"
+            ';
+        }
+
         location /h09 {
             proxy_pass http://127.0.0.1:8082;
             modsecurity_rules '
@@ -96,9 +123,11 @@ EOF
 
 $t->write_file('connection', 'SEE-THIS');
 $t->write_file('keep-alive', 'SEE-THIS');
+$t->write_file('protocol', 'SEE-THIS');
+$t->write_file('protocol11', 'SEE-THIS');
 $t->run_daemon(\&http09_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8082));
-$t->plan(7);
+$t->plan(12);
 
 ###############################################################################
 
@@ -138,6 +167,24 @@ like(h2_status('/h09') // 'none', qr/^(?!403)\d{3}$/,
 my $r = http_get('/h09');
 like($r, qr/^NO-STATUS-LINE/, 'HTTP/0.9 upstream over HTTP/1 - no header sent');
 unlike($r, qr/403/, 'Connection not seen over HTTP/1, HTTP/0.9 upstream');
+
+# The response protocol handed to the library: HTTP/1.1 for HTTP/1.0 and
+# HTTP/1.1 requests, HTTP/2.0 on an HTTP/2 stream, also when nginx
+# downgrades the response to HTTP/0.9.
+
+like(http_get('/protocol11'), qr/^HTTP.* 200/,
+	'response protocol HTTP 1.1 for an HTTP/1.0 request');
+like(http(<<'EOF'), qr/^HTTP.* 200/,
+GET /protocol11 HTTP/1.1
+Host: localhost
+Connection: close
+
+EOF
+	'response protocol HTTP 1.1 for an HTTP/1.1 request');
+is(h2_status('/protocol11'), 403, 'response protocol not HTTP 1.1 over HTTP/2');
+is(h2_status('/protocol'), 403, 'response protocol HTTP 2.0 over HTTP/2');
+is(h2_status('/h09-protocol'), 403,
+	'response protocol HTTP 2.0 over HTTP/2, HTTP/0.9 upstream');
 
 ###############################################################################
 

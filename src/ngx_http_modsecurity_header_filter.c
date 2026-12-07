@@ -628,13 +628,20 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     }
 
     /*
-     * NGINX always sends HTTP response with HTTP/1.1, except cases when
-     * HTTP V2 module is enabled, and request has been posted with HTTP/2.0.
+     * nginx answers HTTP/1.x requests with HTTP/1.1, and HTTP/2 and HTTP/3
+     * requests with their own version. An HTTP/2 stream is recognised by
+     * r->stream, as nginx's HTTP/2 header filter does: r->http_version
+     * drops to HTTP/0.9 when an upstream has no status line.
      */
     http_response_ver = "HTTP 1.1";
 #if (NGX_HTTP_V2)
     if (r->stream) {
         http_response_ver = "HTTP 2.0";
+    }
+#endif
+#if defined(NGX_HTTP_VERSION_30)
+    if (r->http_version == NGX_HTTP_VERSION_30) {
+        http_response_ver = "HTTP 3.0";
     }
 #endif
 

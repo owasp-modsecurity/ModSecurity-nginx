@@ -403,7 +403,9 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
          * (and ngx_http_mirror_module); calling it here instead would also
          * reset the handlers of a request whose body is being discarded.
          */
+#if defined(nginx_version) && nginx_version >= 8011
         r->main->count--;
+#endif
 
         if (rc == NGX_AGAIN)
         {

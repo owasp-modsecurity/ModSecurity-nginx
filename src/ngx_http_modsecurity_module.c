@@ -157,6 +157,9 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
+    /* reflects only the intervention applied by this call */
+    ctx->intervention_redirect = 0;
+
     if (msc_intervention(transaction, &intervention) == 0) {
         dd("nothing to do");
         return 0;
@@ -262,6 +265,8 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
         ngx_http_modsecurity_store_ctx_header(r, &location->key, &location->value);
 #endif
+
+        ctx->intervention_redirect = 1;
 
         return intervention.status;
     }

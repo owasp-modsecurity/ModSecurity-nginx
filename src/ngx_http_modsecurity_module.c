@@ -182,11 +182,30 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
         if (intervention.log == NULL) {
           log = "(no log message was specified)";
         }
-        ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0, "%s", log);
+        if (ctx->log_interventions_only) {
+            ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
+                          "%s (not enforced: nginx did not accept the "
+                          "request line)", log);
+        } else {
+            ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
+                          "%s", log);
+        }
     }
 
     if (intervention.log != NULL) {
         free(intervention.log);
+    }
+
+    if (ctx->log_interventions_only) {
+        /*
+         * See ngx_http_modsecurity_access_process_intervention(): logged
+         * above, not enforced.  The transaction keeps the status of the
+         * response nginx sends, for the audit log.
+         */
+        if (intervention.url != NULL) {
+            free(intervention.url);
+        }
+        return 0;
     }
 
     if (intervention.url != NULL)

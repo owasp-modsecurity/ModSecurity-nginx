@@ -79,6 +79,59 @@ ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
 }
 
 
+/*
+ * nginx did not accept the request line (an invalid or too long request
+ * line, an invalid URI, an unsupported version: 400, 414, 505) and serves
+ * its error_page for it.  The
+ * rules then run, on the error page pass, for a request of which they see
+ * neither the URI (REQUEST_URI is empty) nor the headers the client sent,
+ * and whose target nginx never serves: nginx has answered it already.
+ * Their phase 1 and 2 interventions are logged but not enforced, and the
+ * client gets nginx's response.  Otherwise rules that check the request
+ * line, such as the CRS rules on an empty URI or a missing Host header
+ * (920100, 920280), would replace nginx's 400 with a 403 and the custom
+ * error page with the built-in one.
+ *
+ * nginx stores r->unparsed_uri only once it has accepted the request line,
+ * and it is never empty then: an absolute URI with an empty path keeps the
+ * "/".  r->http_protocol is no sign of it: nginx sets it before it checks
+ * the URI.  HTTP/2 and HTTP/3 have no r->request_start.  For such a request
+ * the phases run only through an internal redirect: r->internal, not
+ * r->error_page, which nginx does not set with recursive_error_pages.  A
+ * request that nginx rejects after it has stored the URI (an invalid host
+ * in the request line, no Host header, an invalid or too large header: 400,
+ * 494) is inspected and blocked as any other.
+ */
+static ngx_uint_t
+ngx_http_modsecurity_request_line_rejected(ngx_http_request_t *r)
+{
+    return r->internal && r->request_start != NULL
+           && r->unparsed_uri.len == 0;
+}
+
+
+/*
+ * ngx_http_modsecurity_process_intervention() for phases 1 and 2: logs, but
+ * does not enforce, an intervention for a request line nginx rejected.
+ */
+static int
+ngx_http_modsecurity_access_process_intervention(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_int_t early_log)
+{
+    int  ret;
+
+    ctx->log_interventions_only =
+        ngx_http_modsecurity_request_line_rejected(r);
+
+    ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction,
+                                                    r, early_log);
+
+    ctx->log_interventions_only = 0;
+
+    return ret;
+}
+
+
 ngx_int_t
 ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 {
@@ -212,7 +265,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
          * phase checker finalizes it with the returned status.
          */
         dd("Processing intervention with the connection information filled in");
-        ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
+        ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 1);
         if (ret > 0) {
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
@@ -248,11 +301,22 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
         ngx_str_t method = r->method_name;
 
-        if (r->error_page && r->request_line.len) {
+        if (r->internal && r->request_line.len
+            && (r->request_start == NULL || r->http_protocol.len))
+        {
             /*
-             * error_page to a URI has changed the method to GET: pass the
-             * method of the request line, as the URI is the one of the
-             * request line too.
+             * An internal redirect may have changed the method to GET
+             * (error_page to a URI, X-Accel-Redirect): pass the method of
+             * the request line, as the URI is the one of the request line
+             * too.  Only a request line that nginx has parsed: for one it
+             * rejected, ngx_http_log_error_handler() fills r->request_line
+             * from r->request_start when it logs the error, so it would
+             * depend on the error_log level.  r->request_end is no sign of
+             * a parsed line (nginx sets it before it rejects a CR without
+             * LF, or an HTTP/0.9 method other than GET); r->http_protocol.len
+             * is set only once the line parsed.  HTTP/2 and HTTP/3 have no
+             * r->request_start, and build the request line only once the
+             * pseudo-headers parsed.
              */
             u_char *p = ngx_strlchr(r->request_line.data,
                 r->request_line.data + r->request_line.len, ' ');
@@ -268,6 +332,21 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         if (n_uri == (char*)-1 || n_method == (char*)-1) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
+        if (ngx_http_modsecurity_request_line_rejected(r)) {
+            /*
+             * The rules see what nginx kept of the request line it did not
+             * accept: no URI, and no method if nginx could not parse the
+             * line and keeps HEAD for the error page (it changes any other
+             * method to GET for an error_page to a URI; it refuses a named
+             * location while the URI is empty).
+             */
+            if (n_uri == NULL) {
+                n_uri = "";
+            }
+            if (n_method == NULL) {
+                n_method = "";
+            }
+        }
         if (n_uri == NULL) {
             dd("uri is of length zero");
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
@@ -277,7 +356,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
 
         dd("Processing intervention with the transaction information filled in (uri, method and version)");
-        ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
+        ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 1);
         if (ret > 0) {
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
@@ -325,7 +404,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         msc_process_request_headers(ctx->modsec_transaction);
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
         dd("Processing intervention with the request headers information filled in");
-        ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
+        ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 1);
         if (ret > 0) {
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
@@ -496,7 +575,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
              * it may ask for a intervention in consequence of that.
              *
              */
-            ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
+            ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 0);
             if (ret > 0) {
                 return ngx_http_modsecurity_access_intervention(r, ret);
             }
@@ -516,7 +595,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         ctx->request_body_processed = 1;
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
 
-        ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
+        ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 0);
         if (ret > 0) {
             return ngx_http_modsecurity_access_intervention(r, ret);
         }

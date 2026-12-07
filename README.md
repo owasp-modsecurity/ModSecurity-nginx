@@ -73,6 +73,19 @@ Turns on or off ModSecurity functionality.
 Note that this configuration directive is no longer related to the SecRule state.
 Instead, it now serves solely as an nginx flag to enable or disable the module.
 
+A request that nginx rejects before the access phase (for example a missing
+`Host` header, or a `return` in the rewrite phase) is inspected when nginx
+serves an `error_page` for it, and the rules can block it there. When nginx
+did not accept the request line itself (an invalid or too long request line,
+an invalid URI, an unsupported HTTP version: 400, 414, 505), the rules still
+run and log on the error page, but their phase 1 and phase 2 interventions are
+not enforced (the error log line says "not enforced"): the rules see neither
+the URI nor the headers the client sent, and the error page is served as
+configured. A request that nginx rejects after it has stored the URI (an
+invalid host in the request line, an invalid or too large header: 400, 494)
+can still be blocked, with a 403, by rules that match only because of what
+nginx did not read, such as a rule on a missing `Host` header.
+
 modsecurity_rules_file
 ----------------------
 **syntax:** *modsecurity_rules_file &lt;path to rules file&gt;*

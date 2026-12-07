@@ -82,6 +82,12 @@ http {
             return 418;
         }
 
+        # a backend response reached through error_page: phase 3 applies
+        location /fb/ {
+            root %%TESTDIR%%/http;
+            error_page 404 = @backend;
+        }
+
         location /backend-uri {
             proxy_pass http://127.0.0.1:8081;
         }
@@ -143,7 +149,7 @@ $t->write_file("/http/413.html", $toolarge_txt);
 
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
-$t->plan(25);
+$t->plan(27);
 
 ###############################################################################
 
@@ -175,6 +181,13 @@ like(http_get('/routed-uri?q=1'), qr/BACKEND GOT GET \/backend-uri /,
 	'routed to a URI: clean request proxied');
 like(http_method('DELETE', '/routed-uri'), qr/^HTTP.*403/,
 	'routed to a URI: method blocked');
+
+# a backend response on the error_page pass goes through phase 3
+
+like(http_get('/fb/missing?q=1'), qr/BACKEND GOT GET \/fb\/missing\?q=1 /,
+	'routed response: clean response proxied');
+like(http_get('/fb/missing?leak=1'), qr/^HTTP.*403/,
+	'routed response: response header blocked');
 
 # the same requests once the client has used up its limit_req rate: the
 # first request of the zone is let through without error_page

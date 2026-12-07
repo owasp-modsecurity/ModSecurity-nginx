@@ -109,6 +109,7 @@ typedef struct {
      */
     unsigned intervention_redirect:1;
     unsigned request_headers_processed:1;
+    unsigned log_interventions_only:1;
 } ngx_http_modsecurity_ctx_t;
 
 

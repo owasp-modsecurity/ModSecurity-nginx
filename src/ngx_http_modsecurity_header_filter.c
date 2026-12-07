@@ -414,7 +414,6 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     ngx_list_part_t *part = &r->headers_out.headers.part;
     ngx_table_elt_t *data = part->elts;
     ngx_uint_t i = 0;
-    ngx_table_elt_t *location;
     int ret = 0;
     ngx_uint_t status;
     char *http_response_ver;
@@ -529,10 +528,8 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
     msc_process_response_headers(ctx->modsec_transaction, status, http_response_ver);
     ngx_http_modsecurity_pcre_malloc_done(old_pool);
-    location = r->headers_out.location;
     ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
     if (r->error_page) {
-        ngx_http_modsecurity_restore_location(r, location);
         return ngx_http_next_header_filter(r);
     }
     if (ret > 0) {

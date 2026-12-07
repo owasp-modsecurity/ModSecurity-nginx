@@ -80,6 +80,8 @@ events {
 }
 
 http {
+    %%TEST_GLOBALS_HTTP%%
+
     $h
 
     server {

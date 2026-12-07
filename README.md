@@ -82,6 +82,13 @@ in the including location (for example `SecResponseBodyAccess Off` in its
 `modsecurity_rules`, or a rule with `ctl:ruleRemoveById`) applies to its whole
 response.
 
+While ModSecurity is on for a request, the output of its subrequests (SSI
+includes, `slice`) is read into memory instead of being sent with `sendfile`,
+even when its type is not inspected. That output counts toward
+`SecResponseBodyLimit`: with `SecResponseBodyLimitAction Reject`, a response
+with large included or sliced content is cut off once it reaches the limit, so
+check the limit for such setups.
+
 modsecurity_rules_file
 ----------------------
 **syntax:** *modsecurity_rules_file &lt;path to rules file&gt;*

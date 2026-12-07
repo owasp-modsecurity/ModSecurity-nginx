@@ -234,6 +234,11 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
                 http_version = "2.0";
                 break;
 #endif
+#if defined(nginx_version) && nginx_version >= 1025000
+            case NGX_HTTP_VERSION_30 :
+                http_version = "3.0";
+                break;
+#endif
             default :
                 http_version = ngx_str_to_char(r->http_protocol, r->pool);
                 if (http_version == (char*)-1) {
@@ -266,6 +271,38 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
+
+#if defined(nginx_version) && nginx_version >= 1025000
+        /**
+         * HTTP/3 carries the authority in the :authority pseudo-header.
+         * ngx_http_v3_parse_header() keeps the raw value in
+         * r->host_start .. r->host_end and ngx_http_v3_process_request()
+         * validates it into r->headers_in.server, but, unlike HTTP/2, no
+         * "Host" entry is added to r->headers_in.headers, so ModSecurity
+         * would never see REQUEST_HEADERS:Host.
+         *
+         * Per RFC 9114 §4.3.1, an intermediary converting an HTTP/3 request
+         * to HTTP/1.1 must create a Host field from :authority if one is not
+         * present. Do the same here: only when the client sent no Host header
+         * of its own (otherwise the loop below passes it on and ModSecurity
+         * would see two), and with the value exactly as the client sent it
+         * (not the lowercased, port-stripped r->headers_in.server), matching
+         * what ModSecurity sees over HTTP/1.1 and HTTP/2.
+         */
+        if (r->http_version == NGX_HTTP_VERSION_30
+            && r->headers_in.host == NULL
+            && r->host_start != NULL
+            && r->host_end > r->host_start)
+        {
+            dd("adding Host header from :authority: %.*s",
+               (int) (r->host_end - r->host_start), r->host_start);
+
+            msc_add_n_request_header(ctx->modsec_transaction,
+                (const unsigned char *) "Host", 4,
+                (const unsigned char *) r->host_start,
+                r->host_end - r->host_start);
+        }
+#endif
 
         /**
          * Since incoming request headers are already in place, lets send it to ModSecurity

@@ -293,12 +293,22 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
         ngx_str_t method = r->method_name;
 
-        if (r->internal && r->request_line.len) {
+        if (r->internal && r->request_line.len
+            && (r->request_start == NULL || r->http_protocol.len))
+        {
             /*
              * An internal redirect may have changed the method to GET
              * (error_page to a URI, X-Accel-Redirect): pass the method of
              * the request line, as the URI is the one of the request line
-             * too.
+             * too.  Only a request line that nginx has parsed: for one it
+             * rejected, ngx_http_log_error_handler() fills r->request_line
+             * from r->request_start when it logs the error, so it would
+             * depend on the error_log level.  r->request_end is no sign of
+             * a parsed line (nginx sets it before it rejects a CR without
+             * LF, or an HTTP/0.9 method other than GET); r->http_protocol.len
+             * is set only once the line parsed.  HTTP/2 and HTTP/3 have no
+             * r->request_start, and build the request line only once the
+             * pseudo-headers parsed.
              */
             u_char *p = ngx_strlchr(r->request_line.data,
                 r->request_line.data + r->request_line.len, ' ');

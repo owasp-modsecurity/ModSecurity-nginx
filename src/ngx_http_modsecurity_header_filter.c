@@ -841,6 +841,11 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         return ngx_http_next_header_filter(r);
     }
     if (ret > 0) {
+        /*
+         * the error page is not inspected, and an internal redirect to it
+         * (error_page) does not start a new transaction
+         */
+        ctx->intervention_triggered = 1;
         if (ctx->intervention_redirect) {
             return ngx_http_modsecurity_finalize_redirect(r, ret);
         }

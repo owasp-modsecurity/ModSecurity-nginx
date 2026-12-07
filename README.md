@@ -158,6 +158,25 @@ any file. The debug log contains request data, so also keep the directory and
 file unreadable by unprivileged users (see the
 [Hardening Notes](SECURITY.md#hardening-notes)).
 
+Rules after an internal redirect: when an internal redirect (`try_files`,
+`index`, `X-Accel-Redirect`, `error_page`) takes a request into a location
+whose rules differ from those of the location it entered first (its own
+`modsecurity_rules*`, or inherited from a different block), the request is
+inspected again in a new transaction with the rules of the location it is
+redirected to. The rules of that location apply to the response (phases 3 and
+4) and to logging: response rules that only the first location defines do not
+run, so put response rules in the location that serves the request, or at
+`server` or `http` level. No new transaction is started after an intervention
+or once the response headers were sent.
+
+Rules that both locations inherit run once in each transaction. Counters in
+persistent collections (`ip`, `global`, `session`, `user`), such as those of
+rate limiting or brute force detection, are therefore updated twice for such a
+request. The audit log gets a record for each transaction: the first one is
+written before the request has a final status (it shows 200) and has no
+response data, and with `modsecurity_transaction_id` both records have the
+same id.
+
 modsecurity_transaction_id
 --------------------------
 **syntax:** *modsecurity_transaction_id string*

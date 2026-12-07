@@ -104,6 +104,12 @@ http {
             proxy_pass http://127.0.0.1:8081;
         }
 
+        # the body is in a temporary file when the redirect comes
+        location /accelfile/ {
+            client_body_buffer_size 16;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
         location ~ \.php$ {
             modsecurity_rules '
                 SecRule ARGS "@streq attack" "id:21,phase:1,deny,status:403"
@@ -145,6 +151,21 @@ http {
             proxy_pass http://127.0.0.1:8081;
         }
 
+        location /ep3/ {
+            modsecurity_rules '
+                SecRule RESPONSE_HEADERS:X-Debug "@streq on" "id:61,phase:3,deny,status:403"
+            ';
+            error_page 403 /err3/403.html;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location /err3/ {
+            modsecurity_rules '
+                SecRule REQUEST_URI "@rx ." "id:62,phase:1,pass,log,msg:ERRLOC-PHASE1"
+            ';
+            alias %%TESTDIR%%/;
+        }
+
         location /err/ {
             modsecurity_rules '
                 SecRule ARGS "@streq never" "id:52,phase:1,deny,status:403"
@@ -166,6 +187,11 @@ http {
             add_header X-Accel-Redirect /index.php?$args;
             return 200 "";
         }
+
+        location /accelfile/ {
+            add_header X-Accel-Redirect /index.php?$args;
+            return 200 "";
+        }
     }
 }
 
@@ -177,7 +203,7 @@ mkdir($t->testdir() . '/dir');
 $t->write_file('dir/index.php', '');
 
 $t->run();
-$t->plan(22);
+$t->plan(27);
 
 ###############################################################################
 
@@ -201,6 +227,16 @@ like(http_post('/missing', 'attack'), qr/^HTTP.* 403 /, 'phase 2, try_files');
 like(http_get('/missing?debug=on'), qr/^HTTP.* 403 /, 'phase 3, try_files');
 like(http_get('/accel/x?q=attack'), qr/^HTTP.* 403 /,
 	'phase 1, X-Accel-Redirect');
+
+# the body read in the first location is inspected by the rules of the
+# location X-Accel-Redirect leads to, from memory and from a temporary file
+
+like(http_post('/accel/x', 'attack'), qr/^HTTP.* 403 /,
+	'phase 2, X-Accel-Redirect');
+like(http_post('/accelfile/x', 'x' x 100 . 'attack'), qr/^HTTP.* 403 /,
+	'phase 2, X-Accel-Redirect, body in a temporary file');
+like(http_post('/accelfile/x', 'x' x 100), qr/BACKEND \/index\.php/,
+	'X-Accel-Redirect, harmless body in a temporary file');
 
 # X-Accel-Redirect changes the method to GET: the new transaction sees the
 # method the client sent
@@ -261,6 +297,14 @@ like(http_post('/ep/x', 'attack'), qr/^HTTP.* 403 .*CUSTOM 403/s,
 	'phase 2 deny, error_page into a location with rules');
 my @audit = $t->read_file('audit.log') =~ /\[id "51"\]/g;
 is(scalar @audit, 1, 'phase 2 deny, error_page: block in audit log');
+
+# a phase 3 deny keeps its transaction on the error_page pass into a location
+# with rules of its own: the rules of that location do not run on the page
+
+like(http_get('/ep3/x?debug=on'), qr/^HTTP.* 403 .*CUSTOM 403/s,
+	'phase 3 deny, error_page into a location with rules');
+unlike($t->read_file('error.log'), qr/ERRLOC-PHASE1/,
+	'phase 3 deny, error_page: no new transaction');
 
 ###############################################################################
 

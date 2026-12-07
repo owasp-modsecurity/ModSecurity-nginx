@@ -276,23 +276,32 @@ jobs:
           # request and appends, which corrupts the archive when the server
           # ignores Range. -nv keeps wget's errors and one-line summary
           # without the dot progress meter.
-          for url in \
-            https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.39/pcre2-10.39.tar.gz \
-            https://www.zlib.net/fossils/zlib-1.3.tar.gz \
-            https://www.openssl.org/source/openssl-3.0.13.tar.gz \
+          #
+          # All archives come from GitHub release assets (www.zlib.net has
+          # served a bot-challenge HTML page with HTTP 200 to the runners)
+          # and are checked against a pinned SHA-256 before extraction, so
+          # an error page or a changed file fails with a clear message
+          # instead of a tar/gzip error or a silently different source.
+          for entry in \
+            "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.39/pcre2-10.39.tar.gz 0781bd2536ef5279b1943471fdcdbd9961a2845e1d2c9ad849b9bd98ba1a9bd4" \
+            "https://github.com/madler/zlib/releases/download/v1.3/zlib-1.3.tar.gz ff0ba4c292013dbc27530b3a81e1f9a813cd39de01ca5e0f8bf355702efa593e" \
+            "https://github.com/openssl/openssl/releases/download/openssl-3.0.13/openssl-3.0.13.tar.gz 88525753f79d3bec27d2fa7c66aa0b92b3aa9498dafd93d7cfa4b3780cdae313" \
           ; do
+            url="${entry% *}"
+            sha256="${entry##* }"
             archive="$(basename "$url")"
             for attempt in 1 2 3; do
               rm -f "$archive"
               if wget -nv --tries=1 --timeout=60 -O "$archive" "$url" \
+                 && echo "$sha256  $archive" | sha256sum -c - \
                  && tar -xzf "$archive"; then
                 break
               fi
               if [ "$attempt" -eq 3 ]; then
-                echo "::error::failed to fetch $url after $attempt attempts"
+                echo "::error::failed to fetch or verify $url after $attempt attempts"
                 exit 1
               fi
-              echo "fetching $url failed (attempt $attempt), retrying in 5s"
+              echo "fetching or verifying $url failed (attempt $attempt), retrying in 5s"
               sleep 5
             done
             rm -f "$archive"

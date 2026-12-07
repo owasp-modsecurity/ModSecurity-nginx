@@ -903,8 +903,7 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
          * cache hit of the current upstream.  Any other handler is stopped
          * with NGX_ERROR, and the client may get the page cut short; for an
          * upstream response nginx closes the connection (with HTTP/2, the
-         * stream) at its end after the page anyway.  The body filter drops
-         * whatever body still comes.
+         * stream) at its end after the page anyway.
          *
          * Two cases still take the NGX_AGAIN path although the context of
          * the module that sends the response is gone: a third-party phase
@@ -913,14 +912,20 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
          * a content handler other than an upstream one in a named location
          * reached by an X-Accel-Redirect from a cached response, since
          * ngx_http_named_location() keeps r->upstream and r->cache.
+         *
+         * The body filter drops the body of the original response only on
+         * the NGX_AGAIN path, where its handler goes on.  On NGX_ERROR (also
+         * NGX_OK and NGX_DONE, which ngx_http_filter_finalize_request() maps
+         * to it) the handler is stopped, and a response that still comes is
+         * the one of the error page: an error_page to a proxied location
+         * answers after this returns, and must be sent whole.
          */
-        ctx->response_replaced = 1;
-
         if (rc == NGX_AGAIN) {
             if (r->content_handler == NULL
                 || ngx_http_modsecurity_cache_hit(r))
             {
                 r->header_only = 1;
+                ctx->response_replaced = 1;
 
             } else {
                 return NGX_ERROR;

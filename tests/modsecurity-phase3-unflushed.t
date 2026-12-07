@@ -102,6 +102,18 @@ http {
             fastcgi_pass 127.0.0.1:8083;
         }
 
+        # the custom error page is itself an upstream response: it arrives
+        # after the header filter has returned, and must be sent whole
+        location /errproxy/ {
+            proxy_pass http://127.0.0.1:8082/;
+            error_page 403 /err403;
+        }
+
+        location = /err403 {
+            internal;
+            proxy_pass http://127.0.0.1:8082/errpage;
+        }
+
         # a content handler of its own, not an upstream
         location /gif {
             empty_gif;
@@ -124,6 +136,7 @@ http {
 EOF
 
 $t->write_file("phase3", "should be blocked before this.");
+$t->write_file("errpage", "CUSTOM-ERROR-PAGE");
 
 # a large file: denied, it must not be read from disk while the error page
 # waits for the client's flow control window.  A sparse file, so it takes no
@@ -144,7 +157,7 @@ if ($^O ne 'MSWin32' && open(my $fh, '>', $big)) {
 
 $t->run_daemon(\&fastcgi_daemon, port(8083));
 $t->run()->waitforsocket('127.0.0.1:' . port(8083));
-$t->plan(44);
+$t->plan(48);
 
 ###############################################################################
 
@@ -156,6 +169,13 @@ for $uri ('/phase3', '/limit_rate/phase3', '/proxy/phase3') {
 	like($data, qr/403 Forbidden.*<\/html>/s, "full error page - $uri");
 	unlike($data, qr/should be blocked/, "no body - $uri");
 }
+
+# a custom error page from an upstream is not taken for the denied response
+
+$data = http_get('/errproxy/phase3?what=block403');
+like($data, qr/^HTTP.*403/, 'block 403 - proxied error page');
+like($data, qr/CUSTOM-ERROR-PAGE/, 'proxied error page body');
+unlike($data, qr/should be blocked/, 'no body - proxied error page');
 
 # the whole page arrives once the client opens its window, the stream ends
 
@@ -187,6 +207,8 @@ for $uri ('/proxy/phase3', '/fastcgi/x', '/gif') {
 
 http_get('/');
 unlike($t->read_file('error.log'), qr/exited on signal/, 'no worker crash');
+unlike($t->read_file('error.log'), qr/output chain is empty/,
+	'no empty output chain');
 
 # by now, the denied cache requests are logged as well
 

@@ -11,7 +11,7 @@ permissions: {}
 
 jobs:
   build-linux:
-    name: ${{ matrix.os }}-${{ matrix.compiler }}-nginx-${{ matrix.nginx_version }}${{ matrix.pcre == 'pcre1' && '-pcre1' || '' }}
+    name: ${{ matrix.os }}-${{ matrix.compiler }}-nginx-${{ matrix.nginx_version }}${{ matrix.pcre == 'pcre1' && '-pcre1' || '' }}${{ matrix.libs == 'pinned' && '-pinned' || '' }}
     permissions:
       contents: read
     runs-on: ${{ matrix.os }}
@@ -36,6 +36,9 @@ jobs:
           - "1.29.x"
           - "1.28.x"
         pcre: [pcre2]
+        # nginx is built against the distribution's PCRE2, zlib and OpenSSL
+        # (apt), as most users run the connector.
+        libs: [apt]
         include:
           # One build of nginx against PCRE1 (--without-pcre2), the only build
           # that compiles the module's "#if !(NGX_PCRE2)" pcre_malloc workaround.
@@ -44,13 +47,22 @@ jobs:
             compiler: gcc
             nginx_version: "1.30.x"
             pcre: pcre1
+            libs: apt
+          # nginx master once more, built from the pinned PCRE2, zlib and
+          # OpenSSL sources that the Windows jobs use (see resolve-nginx-ref.sh).
+          - os: ubuntu-26.04
+            compiler: gcc
+            nginx_version: "master"
+            pcre: pcre2
+            libs: pinned
     env:
         NGINX_VERSION: ${{ matrix.nginx_version }}
         CC: "/usr/bin/${{ matrix.compiler }}"
         CXX: "/usr/bin/${{ matrix.compiler == 'gcc' && 'g' || 'clang' }}++"
         COMPDEPS: "${{ matrix.compiler == 'gcc' && 'gcc g++' || 'clang' }}"
         PCREDEPS: "${{ matrix.pcre == 'pcre1' && 'libpcre3-dev' || '' }}"
-        NGINX_PCRE_OPT: "${{ matrix.pcre == 'pcre1' && '--without-pcre2' || '' }}"
+        NGINX_PCRE: ${{ matrix.pcre }}
+        NGINX_LIBS: ${{ matrix.libs }}
     steps:
       - name: Setup Dependencies
         run: |
@@ -79,6 +91,8 @@ jobs:
       - name: Resolve latest Nginx version
         id: nginx_ref
         shell: bash
+        # Also sets PCRE2_VERSION, ZLIB_VERSION and OPENSSL_VERSION (with their
+        # SHA-256 sums) for this nginx version, for the pinned build below.
         run: bash ModSecurity-nginx/.github/scripts/resolve-nginx-ref.sh
 
       - name: Get Nginx source
@@ -99,6 +113,10 @@ jobs:
           echo "Commit=$(git rev-parse HEAD)"
           echo "Describe=$(git describe --tags --always)"
           grep '#define NGINX_VERSION' src/core/nginx.h || true
+
+      - name: Get PCRE2, zlib and OpenSSL sources
+        if: ${{ matrix.libs == 'pinned' }}
+        run: bash ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh nginx/objs/lib
 
       - name: Get Nginx tests
         uses: actions/checkout@v7
@@ -121,8 +139,24 @@ jobs:
       - name: Build nginx with ModSecurity-nginx module
         working-directory: nginx
         run: |
-          ./auto/configure --with-ld-opt="-Wl,-rpath,/usr/local/lib" $NGINX_PCRE_OPT --with-http_ssl_module --with-http_v2_module --with-http_auth_request_module --add-module=../ModSecurity-nginx
-          make
+          if [ "${NGINX_LIBS}" = pinned ]; then
+            # PCRE2, zlib and OpenSSL built from the pinned sources
+            lib_opts=(
+              "--with-pcre=objs/lib/pcre2-${PCRE2_VERSION}"
+              "--with-zlib=objs/lib/zlib-${ZLIB_VERSION}"
+              "--with-openssl=objs/lib/openssl-${OPENSSL_VERSION}"
+            )
+          elif [ "${NGINX_PCRE}" = pcre1 ]; then
+            # the distribution's PCRE1 (libpcre3-dev), zlib and OpenSSL
+            lib_opts=(--without-pcre2)
+          else
+            # the distribution's PCRE2, zlib and OpenSSL
+            lib_opts=()
+          fi
+          ./auto/configure --with-ld-opt="-Wl,-rpath,/usr/local/lib" "${lib_opts[@]}" \
+            --with-http_ssl_module --with-http_v2_module --with-http_auth_request_module \
+            --add-module=../ModSecurity-nginx
+          make -j"$(nproc)"
           make modules
           sudo make install
       - name: Check the libraries nginx was built with
@@ -134,10 +168,15 @@ jobs:
           else
             built=pcre1
           fi
-          echo "nginx was built with ${built}, expected ${{ matrix.pcre }}"
-          [ "${built}" = "${{ matrix.pcre }}" ]
-          # the distribution's OpenSSL, the one its openssl command reports
-          objs/nginx -V 2>&1 | grep -F "built with $(openssl version | cut -d' ' -f1-2) "
+          echo "nginx was built with ${built}, expected ${NGINX_PCRE}"
+          [ "${built}" = "${NGINX_PCRE}" ]
+          if [ "${NGINX_LIBS}" = pinned ]; then
+            expected="OpenSSL ${OPENSSL_VERSION}"
+          else
+            # the distribution's OpenSSL, the one its openssl command reports
+            expected="$(openssl version | cut -d' ' -f1-2)"
+          fi
+          objs/nginx -V 2>&1 | grep -F "built with ${expected} "
       - name: Run ModSecurity-nginx tests
         working-directory: nginx/test
         run: |

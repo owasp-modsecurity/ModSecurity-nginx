@@ -398,6 +398,14 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             r->main->count--;
 #endif
 
+            /*
+             * The read can fail within this call as well (a part of the body
+             * came with the headers, the next read brings a bad chunk): the
+             * error_page pass must then enforce its verdict on what was read,
+             * as after a failure while waiting for the body.
+             */
+            ctx->body_read_failed = 1;
+
             return rc;
         }
 

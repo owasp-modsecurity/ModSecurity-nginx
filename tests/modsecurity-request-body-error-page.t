@@ -65,6 +65,7 @@ http {
         server_name  localhost;
 
         client_body_buffer_size 16;
+        client_header_buffer_size 1k;
         error_page 400 = @backend;
 
         location / {
@@ -125,7 +126,7 @@ $t->write_file('error.html', 'CUSTOM-ERROR-PAGE');
 $t->write_file('too-large.html', 'TOO-LARGE-PAGE');
 $t->run();
 
-$t->plan(17);
+$t->plan(18);
 
 ###############################################################################
 
@@ -150,6 +151,22 @@ like(http_late_body('/benign', [chunk('abc'), 'zz' . CRLF], 8081),
 	qr/^HTTP.*200.*BACKEND/s, 'partial body, error_page to backend');
 like(http_late_body('/attack', [chunk('attack'), 'zz' . CRLF], 8081),
 	qr/^HTTP.*403/, 'partial attack body, error_page to backend, denied');
+
+# The same when the read fails within the first call of the access handler:
+# the headers fill the 1k header buffer up to the end of the valid chunk, so
+# it is the preread part of the body, and the read that follows at once
+# brings the invalid chunk.
+
+my $head = 'POST /sync HTTP/1.1' . CRLF
+	. 'Host: localhost' . CRLF
+	. 'Connection: close' . CRLF
+	. 'Transfer-Encoding: chunked' . CRLF
+	. 'X-Pad: ';
+my $tail = CRLF . CRLF . chunk('attack');
+
+like(http($head . ('a' x (1024 - length($head) - length($tail))) . $tail
+	. 'zz' . CRLF, PeerAddr => '127.0.0.1:' . port(8081)),
+	qr/^HTTP.*403/, 'partial attack body, failed at once, denied');
 
 # The same when the body has spilled to a temporary file.  nginx reads a
 # chunked body into a buffer of client_body_buffer_size (16) and writes the

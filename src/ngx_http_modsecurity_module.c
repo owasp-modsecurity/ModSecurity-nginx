@@ -188,6 +188,10 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
 
     if (intervention.url != NULL)
     {
+        u_char           *url;
+        size_t            len;
+        ngx_table_elt_t  *location;
+
         dd("intervention -- redirecting to: %s with status code: %d", intervention.url, intervention.status);
 
         if (r->header_sent)
@@ -196,6 +200,20 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
             free(intervention.url);
             return -1;
         }
+
+        /*
+         * libmodsecurity hands over a malloc()'d URL. The Location header
+         * lives as long as the request, so copy the URL into the request
+         * pool and free the original, as intervention.log above.
+         */
+        len = ngx_strlen(intervention.url);
+        url = ngx_pnalloc(r->pool, len);
+        if (url == NULL) {
+            free(intervention.url);
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        ngx_memcpy(url, intervention.url, len);
+        free(intervention.url);
 
         /**
          * Not sure if it sane to do this indepent of the phase
@@ -209,17 +227,19 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
          *
          */
         ngx_http_clear_location(r);
-        ngx_str_t a = ngx_string("");
 
-        a.data = (unsigned char *)intervention.url;
-        a.len = strlen(intervention.url);
-
-        ngx_table_elt_t *location = NULL;
         location = ngx_list_push(&r->headers_out.headers);
+        if (location == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        location->hash = 1;
         ngx_str_set(&location->key, "Location");
-        location->value = a;
+        location->value.data = url;
+        location->value.len = len;
+#if defined(nginx_version) && nginx_version >= 1023000
+        location->next = NULL;
+#endif
         r->headers_out.location = location;
-        r->headers_out.location->hash = 1;
 
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
         ngx_http_modsecurity_store_ctx_header(r, &location->key, &location->value);

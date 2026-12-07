@@ -398,6 +398,81 @@ ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, o
     return 1;
 }
 
+/*
+ * Replace the response with the redirect that
+ * ngx_http_modsecurity_process_intervention() set up.
+ *
+ * This is ngx_http_filter_finalize_request(), except that the Location
+ * header survives: nginx's ngx_http_clean_header() (static, so it is
+ * copied here) drops every response header, Location included, and the
+ * client would get a 302 without one. Everything else is cleared the
+ * same way, so no header of the replaced response (Set-Cookie,
+ * Cache-Control, ...) reaches the client, and the response then goes
+ * through ngx_http_special_response_handler() like a redirect returned
+ * from the access phase: error_page and msie_refresh apply, and nginx
+ * sends its own redirect page. As for ngx_http_filter_finalize_request(),
+ * filter_finalize and the NGX_ERROR result stop the content handler from
+ * sending the original body.
+ */
+static ngx_int_t
+ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
+{
+    void             *ctx;
+    ngx_int_t         rc;
+    ngx_str_t         url;
+    ngx_table_elt_t  *location;
+
+    url = r->headers_out.location->value;
+
+    ngx_memzero(&r->headers_out.status,
+                sizeof(ngx_http_headers_out_t)
+                    - offsetof(ngx_http_headers_out_t, status));
+
+    r->headers_out.headers.part.nelts = 0;
+    r->headers_out.headers.part.next = NULL;
+    r->headers_out.headers.last = &r->headers_out.headers.part;
+
+#if defined(nginx_version) && nginx_version >= 1013002
+    r->headers_out.trailers.part.nelts = 0;
+    r->headers_out.trailers.part.next = NULL;
+    r->headers_out.trailers.last = &r->headers_out.trailers.part;
+#endif
+
+    r->headers_out.content_length_n = -1;
+    r->headers_out.last_modified_time = -1;
+
+    location = ngx_list_push(&r->headers_out.headers);
+    if (location == NULL) {
+        return NGX_ERROR;
+    }
+    location->hash = 1;
+    ngx_str_set(&location->key, "Location");
+    location->value = url;
+#if defined(nginx_version) && nginx_version >= 1023000
+    location->next = NULL;
+#endif
+    r->headers_out.location = location;
+
+    ctx = r->ctx[ngx_http_modsecurity_module.ctx_index];
+    ngx_memzero(r->ctx, sizeof(void *) * ngx_http_max_module);
+    r->ctx[ngx_http_modsecurity_module.ctx_index] = ctx;
+
+    r->filter_finalize = 1;
+
+    rc = ngx_http_special_response_handler(r, status);
+
+    switch (rc) {
+
+    case NGX_OK:
+    case NGX_DONE:
+        return NGX_ERROR;
+
+    default:
+        return rc;
+    }
+}
+
+
 ngx_int_t
 ngx_http_modsecurity_header_filter_init(void)
 {
@@ -546,6 +621,9 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         return ngx_http_next_header_filter(r);
     }
     if (ret > 0) {
+        if (ctx->intervention_redirect) {
+            return ngx_http_modsecurity_finalize_redirect(r, ret);
+        }
         return ngx_http_filter_finalize_request(r, &ngx_http_modsecurity_module, ret);
     }
 

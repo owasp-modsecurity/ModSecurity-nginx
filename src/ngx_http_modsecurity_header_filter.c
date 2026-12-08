@@ -537,7 +537,11 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
      * response; keep it in memory so that file buffers are inspected too
      */
     if (r != r->main) {
-        if (ngx_http_modsecurity_get_module_ctx(r->main) != NULL) {
+        mcf = ngx_http_get_module_loc_conf(r->main, ngx_http_modsecurity_module);
+
+        if (mcf->response_body
+            && ngx_http_modsecurity_get_module_ctx(r->main) != NULL)
+        {
             r->filter_need_in_memory = 1;
         }
 

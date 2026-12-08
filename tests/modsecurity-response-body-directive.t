@@ -107,6 +107,17 @@ http {
             return 200 "included MARKER";
         }
 
+        location /ssistatic/ {
+            ssi on;
+            ssi_types text/plain;
+            modsecurity_response_body off;
+            error_log %%TESTDIR%%/error-ssistatic.log debug;
+        }
+
+        location /incstatic/ {
+            error_log %%TESTDIR%%/error-ssistatic.log debug;
+        }
+
         location /auth/ {
             sendfile off;
             auth_request /auth-off;
@@ -161,7 +172,7 @@ http {
 
 EOF
 
-for my $d (qw{inspect skip inherit inherit/nested ssi auth deny on off}) {
+for my $d (qw{inspect skip inherit inherit/nested ssi ssistatic incstatic auth deny on off}) {
 	mkdir($t->testdir() . '/' . $d);
 }
 for my $d (qw{inspect skip inherit/nested auth on off}) {
@@ -169,9 +180,12 @@ for my $d (qw{inspect skip inherit/nested auth on off}) {
 }
 $t->write_file('/ssi/page', 'main <!--# include virtual="/include" --> end');
 $t->write_file('/deny/page', 'not sent');
+$t->write_file('/ssistatic/page',
+	'main <!--# include virtual="/incstatic/file" --> end');
+$t->write_file('/incstatic/file', 'included static file');
 
 $t->run();
-$t->plan(39);
+$t->plan(43);
 
 ###############################################################################
 
@@ -185,6 +199,8 @@ like(get_srvoff('/off/page'), qr/MARKER in it/,
 	'server off: body delivered intact');
 like(http_get('/ssi/page'), qr/main included MARKER end/,
 	'off with SSI include: body delivered');
+like(http_get('/ssistatic/page'), qr/main included static file end/,
+	'off with SSI include of a static file: body delivered');
 like(http_get('/auth/page'), qr/MARKER in it/,
 	'auth_request into off: body delivered');
 like(http_get('/deny/page'), qr/403 Forbidden.*error page MARKER/s,
@@ -232,19 +248,19 @@ unlike($deny, qr/\[id "41"\]/,
 like($deny, qr/\[id "42"\]/, 'off with error_page: phase 4 ran');
 
 my %elog;
-for my $n (qw/inspect skip nested srv-on srv-off/) {
+for my $n (qw/inspect skip nested srv-on srv-off ssistatic/) {
 	$elog{$n} = read_file($t->testdir() . "/error-$n.log");
 }
 
 # the per location error_log takes these requests out of the error.log that
 # Test::Nginx scans for alerts, so check them here as well.
-for my $n (qw/inspect skip nested srv-on srv-off/) {
+for my $n (qw/inspect skip nested srv-on srv-off ssistatic/) {
 	unlike($elog{$n}, qr/\[alert\]|\[crit\]|\[emerg\]/, "$n: no alerts");
 }
 
 SKIP: {
-skip 'needs --with-debug', 9 unless $t->has_module('--with-debug');
-skip 'no sendfile on win32', 9 if $^O eq 'MSWin32';
+skip 'needs --with-debug', 11 unless $t->has_module('--with-debug');
+skip 'no sendfile on win32', 11 if $^O eq 'MSWin32';
 
 # nginx keeps the buffer flagged as in-file even when it has to read it into
 # memory, so sendfile() is used either way here; what "t:1 f:1" tells apart is
@@ -270,6 +286,14 @@ like($elog{'srv-off'}, qr/write new buf t:0 f:1 /,
 	'server off: body sent straight from file');
 unlike($elog{'srv-off'}, qr/write new buf t:1 f:1 /,
 	'server off: body not read into memory');
+
+# the included file is a subrequest from a location left at the default "on",
+# but the main request has "off", so it is not read into memory either; the
+# SSI-processed main body goes out in memory buffers without "f:1"
+like($elog{'ssistatic'}, qr/write new buf t:0 f:1 /,
+	'off with SSI include of a static file: include sent straight from file');
+unlike($elog{'ssistatic'}, qr/write new buf t:1 f:1 /,
+	'off with SSI include of a static file: include not read into memory');
 }
 
 ###############################################################################

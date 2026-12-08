@@ -713,20 +713,6 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         return ngx_http_next_header_filter(r);
     }
 
-    /*
-     * Lets ask nginx to keep the response body in memory
-     *
-     * The flag belongs to the request, while ctx->processed belongs to the
-     * transaction, which subrequests share with their parent.  It has to be
-     * set on every request whose output reaches the body filter, otherwise
-     * the file buffers (sendfile) of a subrequest, or of the main request
-     * after an auth_request subrequest, get there unread and are not
-     * inspected.
-     *
-     * FIXME: I don't see a reason to keep it `1' when SecResponseBody is disabled.
-     */
-    r->filter_need_in_memory = 1;
-
 /* XXX: can it happen ?  already processed i mean */
 /* XXX: check behaviour on 'ModSecurity off' */
 
@@ -738,6 +724,13 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         dd("Already processed... going to the next header...");
         return ngx_http_next_header_filter(r);
     }
+
+    /*
+     * Lets ask nginx to keep the response body in memory
+     *
+     * FIXME: I don't see a reason to keep it `1' when SecResponseBody is disabled.
+     */
+    r->filter_need_in_memory = 1;
 
     ctx->processed = 1;
     /*

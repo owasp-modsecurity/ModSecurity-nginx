@@ -209,19 +209,13 @@ like($log, qr/\[id "11"\].*\[uri "\/ssi-off\.html"\]/,
 	'static file in ssi subrequest, modsecurity off there, rule matched');
 
 # The library decides whether to inspect the body from the response headers
-# it was given.  Here the auth subrequest's response, application/json, is
-# the one it gets: the main request's headers are not passed to it after
-# the auth subrequest (public PR #394 changes that).
-
-TODO: {
-local $TODO = 'needs #394';
+# it was given.  These must be the main request's, not the auth subrequest's
+# (here application/json, a type that is not inspected).
 
 unlike(http_get('/auth-json/body.txt'), qr/BAD BODY/,
 	'auth response not inspected');
 like($t->read_file('error.log'),
 	qr/\[id "11"\].*\[uri "\/auth-json\/body\.txt"\]/,
 	'auth response not inspected, rule matched');
-
-}
 
 ###############################################################################

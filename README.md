@@ -246,7 +246,7 @@ phase 3 rule:
 
 ```
 SecRule RESPONSE_HEADERS:Content-Encoding "!@rx ^(?:identity)?$" \
-    "id:1000,phase:3,deny,status:502,log,msg:'Encoded response body not inspected'"
+    "id:1000,phase:3,t:lowercase,deny,status:502,log,msg:'Encoded response body not inspected'"
 ```
 
 # Contributing

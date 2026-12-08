@@ -60,6 +60,7 @@ http {
             SecResponseBodyAccess On
             SecResponseBodyMimeType text/plain
             SecRule RESPONSE_BODY "@contains SECRET-LEAK" "id:911,phase:4,pass,log"
+            SecRule RESPONSE_STATUS "@eq 200" "id:913,phase:4,pass,log"
         ';
 
         proxy_http_version 1.1;
@@ -91,7 +92,7 @@ http {
 
         location /failclosed/ {
             modsecurity_rules '
-                SecRule RESPONSE_HEADERS:Content-Encoding "!@rx ^(?:identity)?$" "id:912,phase:3,deny,status:502,log"
+                SecRule RESPONSE_HEADERS:Content-Encoding "!@rx ^(?:identity)?$" "id:912,phase:3,t:lowercase,deny,status:502,log"
             ';
             proxy_pass http://127.0.0.1:%%PORT_8081%%/;
         }
@@ -123,7 +124,7 @@ $t->write_file('page', $body);
 $t->write_file('identity/page', $body);
 
 $t->run();
-$t->plan(12);
+$t->plan(15);
 
 ###############################################################################
 
@@ -165,6 +166,9 @@ $r = get('/strip/page', 1);
 like($r, qr/^Content-Encoding: gzip/mi, 'stripped Accept-Encoding: client still gets gzip');
 
 like(get('/failclosed/page', 1), qr/^HTTP.*502/, 'phase 3 rule: encoded response refused');
+like(get('/failclosed/page'), qr/^HTTP.*200/, 'phase 3 rule: plain response passed');
+like(get('/failclosed/identity/page'), qr/^HTTP.*200/,
+	'phase 3 rule: identity response passed');
 
 my $log = $t->read_file('error.log');
 ok(matched($log, 911, '/plain/page'), 'plain: rule matched');
@@ -172,6 +176,7 @@ ok(!matched($log, 911, '/gz/page'), 'gzip: rule not matched');
 is(skipped($log, '/gz/page'), 1, 'gzip: logged once as not inspected');
 unlike($t->read_file('debug-gz.log'), qr/Appending response body/,
 	'gzip: body not appended');
+ok(matched($log, 913, '/gz/page'), 'gzip: phase 4 still runs');
 ok(matched($log, 911, '/identity/page'), 'identity: rule matched');
 ok(matched($log, 911, '/strip/page') && !skipped($log, '/strip/page'),
 	'stripped Accept-Encoding: inspected');

@@ -1,6 +1,7 @@
 /*
  * ModSecurity connector for nginx, http://www.modsecurity.org/
  * Copyright (c) 2015 Trustwave Holdings, Inc. (http://www.trustwave.com/)
+ * Copyright (c) 2026 OWASP Foundation (http://www.owasp.org/)
  *
  * You may not use this file except in compliance with
  * the License.  You may obtain a copy of the License at
@@ -156,6 +157,9 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
+    /* reflects only the intervention applied by this call */
+    ctx->intervention_redirect = 0;
+
     if (msc_intervention(transaction, &intervention) == 0) {
         dd("nothing to do");
         return 0;
@@ -187,13 +191,50 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
 
     if (intervention.url != NULL)
     {
+        u_char           *url;
+        size_t            len;
+        ngx_table_elt_t  *location;
+
         dd("intervention -- redirecting to: %s with status code: %d", intervention.url, intervention.status);
+
+        /*
+         * libmodsecurity expands the redirect URL at run time, e.g. from
+         * %{ARGS.to}, whose value is URL-decoded, and does not check it.
+         * nginx writes the Location value into the response as it is, so
+         * a CR or LF would end the header there. Refuse such a URL before
+         * any response header is changed, and do not log it, as it would
+         * carry the CR or LF into the error log. The URL is a C string:
+         * this check, like the strlen() below, sees the bytes up to its
+         * terminating NUL, which are all that can reach the header.
+         */
+        if (strpbrk(intervention.url, "\r\n") != NULL)
+        {
+            ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
+                "ModSecurity: the redirect URL contains CR or LF, not redirecting");
+            free(intervention.url);
+            return r->header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
 
         if (r->header_sent)
         {
             dd("Headers are already sent. Cannot perform the redirection at this point.");
+            free(intervention.url);
             return -1;
         }
+
+        /*
+         * libmodsecurity hands over a malloc()'d URL. The Location header
+         * lives as long as the request, so copy the URL into the request
+         * pool and free the original, as intervention.log above.
+         */
+        len = ngx_strlen(intervention.url);
+        url = ngx_pnalloc(r->pool, len);
+        if (url == NULL) {
+            free(intervention.url);
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        ngx_memcpy(url, intervention.url, len);
+        free(intervention.url);
 
         /**
          * Not sure if it sane to do this indepent of the phase
@@ -207,21 +248,25 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
          *
          */
         ngx_http_clear_location(r);
-        ngx_str_t a = ngx_string("");
 
-        a.data = (unsigned char *)intervention.url;
-        a.len = strlen(intervention.url);
-
-        ngx_table_elt_t *location = NULL;
         location = ngx_list_push(&r->headers_out.headers);
+        if (location == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        location->hash = 1;
         ngx_str_set(&location->key, "Location");
-        location->value = a;
+        location->value.data = url;
+        location->value.len = len;
+#if defined(nginx_version) && nginx_version >= 1023000
+        location->next = NULL;
+#endif
         r->headers_out.location = location;
-        r->headers_out.location->hash = 1;
 
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
         ngx_http_modsecurity_store_ctx_header(r, &location->key, &location->value);
 #endif
+
+        ctx->intervention_redirect = 1;
 
         return intervention.status;
     }
@@ -289,6 +334,25 @@ ngx_http_modsecurity_create_ctx(ngx_http_request_t *r)
         return NULL;
     }
 
+    /*
+     * Allocate everything that can fail before the transaction exists, so
+     * that a failure leaves neither a transaction nobody frees nor a
+     * half-initialised context in r->ctx.
+     */
+    cln = ngx_pool_cleanup_add(r->pool, 0);
+    if (cln == NULL)
+    {
+        dd("failed to create the ModSecurity context cleanup");
+        return NULL;
+    }
+
+#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
+    ctx->sanity_headers_out = ngx_array_create(r->pool, 12, sizeof(ngx_http_modsecurity_header_t));
+    if (ctx->sanity_headers_out == NULL) {
+        return NULL;
+    }
+#endif
+
     mmcf = ngx_http_get_module_main_conf(r, ngx_http_modsecurity_module);
     mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
 
@@ -296,7 +360,7 @@ ngx_http_modsecurity_create_ctx(ngx_http_request_t *r)
 
     if (mcf->transaction_id) {
         if (ngx_http_complex_value(r, mcf->transaction_id, &s) != NGX_OK) {
-            return NGX_CONF_ERROR;
+            return NULL;
         }
         ctx->modsec_transaction = msc_new_transaction_with_id(mmcf->modsec, mcf->rules_set, (char *) s.data, r->connection->log);
 
@@ -304,25 +368,17 @@ ngx_http_modsecurity_create_ctx(ngx_http_request_t *r)
         ctx->modsec_transaction = msc_new_transaction(mmcf->modsec, mcf->rules_set, r->connection->log);
     }
 
+    if (ctx->modsec_transaction == NULL) {
+        dd("failed to create the transaction");
+        return NULL;
+    }
+
     dd("transaction created");
 
-    ngx_http_set_ctx(r, ctx, ngx_http_modsecurity_module);
-
-    cln = ngx_pool_cleanup_add(r->pool, sizeof(ngx_http_modsecurity_ctx_t));
-    if (cln == NULL)
-    {
-        dd("failed to create the ModSecurity context cleanup");
-        return NGX_CONF_ERROR;
-    }
     cln->handler = ngx_http_modsecurity_cleanup;
     cln->data = ctx;
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-    ctx->sanity_headers_out = ngx_array_create(r->pool, 12, sizeof(ngx_http_modsecurity_header_t));
-    if (ctx->sanity_headers_out == NULL) {
-        return NGX_CONF_ERROR;
-    }
-#endif
+    ngx_http_set_ctx(r, ctx, ngx_http_modsecurity_module);
 
     return ctx;
 }
@@ -331,6 +387,12 @@ ngx_inline ngx_http_modsecurity_ctx_t *
 ngx_http_modsecurity_get_module_ctx(ngx_http_request_t *r)
 {
     ngx_http_modsecurity_ctx_t *ctx;
+
+    /* subrequests share r->pool; the cleanup walk would find the parent's ctx */
+    if (r != r->main) {
+        return NULL;
+    }
+
     ctx = ngx_http_get_module_ctx(r, ngx_http_modsecurity_module);
     if (ctx == NULL) {
         /*
@@ -521,7 +583,7 @@ static ngx_command_t ngx_http_modsecurity_commands[] =  {
   },
   {
     ngx_string("modsecurity_transaction_id"),
-    NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_MAIN_CONF|NGX_CONF_1MORE,
+    NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
     ngx_conf_set_transaction_id,
     NGX_HTTP_LOC_CONF_OFFSET,
     0,

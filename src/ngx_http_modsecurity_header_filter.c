@@ -1,6 +1,7 @@
 /*
  * ModSecurity connector for nginx, http://www.modsecurity.org/
  * Copyright (c) 2015 Trustwave Holdings, Inc. (http://www.trustwave.com/)
+ * Copyright (c) 2026 OWASP Foundation (http://www.owasp.org/)
  *
  * You may not use this file except in compliance with
  * the License.  You may obtain a copy of the License at
@@ -157,10 +158,10 @@ ngx_http_modsecurity_resolv_header_server(ngx_http_request_t *r, ngx_str_t name,
     if (r->headers_out.server == NULL) {
         if (clcf->server_tokens) {
             value.data = (u_char *)ngx_http_server_full_string;
-            value.len = sizeof(ngx_http_server_full_string);
+            value.len = sizeof(ngx_http_server_full_string) - 1;
         } else {
             value.data = (u_char *)ngx_http_server_string;
-            value.len = sizeof(ngx_http_server_string);
+            value.len = sizeof(ngx_http_server_string) - 1;
         }
     } else {
         ngx_table_elt_t *h = r->headers_out.server;
@@ -209,6 +210,30 @@ ngx_http_modsecurity_resolv_header_date(ngx_http_request_t *r, ngx_str_t name, o
 }
 
 
+/*
+ * nginx drops Content-Length and Content-Type from a 204 in its terminal
+ * header filters, which run after this one: always for HTTP/2 and HTTP/3,
+ * and for HTTP/1 when it builds the status line itself (a status line passed
+ * through from an upstream keeps the headers as received).  The rules must
+ * not see headers that are not sent.
+ */
+static ngx_int_t
+ngx_http_modsecurity_204_stripped(ngx_http_request_t *r)
+{
+    if (r->headers_out.status != NGX_HTTP_NO_CONTENT) {
+        return 0;
+    }
+
+#if defined(nginx_version) && nginx_version >= 1009005
+    if (r->http_version >= NGX_HTTP_VERSION_20) {
+        return 1;
+    }
+#endif
+
+    return r->headers_out.status_line.len == 0;
+}
+
+
 static ngx_int_t
 ngx_http_modsecurity_resolv_header_content_length(ngx_http_request_t *r, ngx_str_t name, off_t offset)
 {
@@ -218,7 +243,12 @@ ngx_http_modsecurity_resolv_header_content_length(ngx_http_request_t *r, ngx_str
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
-    if (r->headers_out.content_length_n > 0)
+    /* a 204 built by nginx (try_files =204, a DAV PUT) has a zero length */
+    if (ngx_http_modsecurity_204_stripped(r)) {
+        return 1;
+    }
+
+    if (r->headers_out.content_length_n >= 0)
     {
         ngx_sprintf((u_char *)buf, "%O%Z", r->headers_out.content_length_n);
         value.data = (unsigned char *)buf;
@@ -244,6 +274,10 @@ ngx_http_modsecurity_resolv_header_content_type(ngx_http_request_t *r, ngx_str_t
     ngx_http_modsecurity_ctx_t *ctx = NULL;
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
+
+    if (ngx_http_modsecurity_204_stripped(r)) {
+        return 1;
+    }
 
     if (r->headers_out.content_type.len > 0)
     {
@@ -397,6 +431,81 @@ ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, o
     return 1;
 }
 
+/*
+ * Replace the response with the redirect that
+ * ngx_http_modsecurity_process_intervention() set up.
+ *
+ * This is ngx_http_filter_finalize_request(), except that the Location
+ * header survives: nginx's ngx_http_clean_header() (static, so it is
+ * copied here) drops every response header, Location included, and the
+ * client would get a 302 without one. Everything else is cleared the
+ * same way, so no header of the replaced response (Set-Cookie,
+ * Cache-Control, ...) reaches the client, and the response then goes
+ * through ngx_http_special_response_handler() like a redirect returned
+ * from the access phase: error_page and msie_refresh apply, and nginx
+ * sends its own redirect page. As for ngx_http_filter_finalize_request(),
+ * filter_finalize and the NGX_ERROR result stop the content handler from
+ * sending the original body.
+ */
+static ngx_int_t
+ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
+{
+    void             *ctx;
+    ngx_int_t         rc;
+    ngx_str_t         url;
+    ngx_table_elt_t  *location;
+
+    url = r->headers_out.location->value;
+
+    ngx_memzero(&r->headers_out.status,
+                sizeof(ngx_http_headers_out_t)
+                    - offsetof(ngx_http_headers_out_t, status));
+
+    r->headers_out.headers.part.nelts = 0;
+    r->headers_out.headers.part.next = NULL;
+    r->headers_out.headers.last = &r->headers_out.headers.part;
+
+#if defined(nginx_version) && nginx_version >= 1013002
+    r->headers_out.trailers.part.nelts = 0;
+    r->headers_out.trailers.part.next = NULL;
+    r->headers_out.trailers.last = &r->headers_out.trailers.part;
+#endif
+
+    r->headers_out.content_length_n = -1;
+    r->headers_out.last_modified_time = -1;
+
+    location = ngx_list_push(&r->headers_out.headers);
+    if (location == NULL) {
+        return NGX_ERROR;
+    }
+    location->hash = 1;
+    ngx_str_set(&location->key, "Location");
+    location->value = url;
+#if defined(nginx_version) && nginx_version >= 1023000
+    location->next = NULL;
+#endif
+    r->headers_out.location = location;
+
+    ctx = r->ctx[ngx_http_modsecurity_module.ctx_index];
+    ngx_memzero(r->ctx, sizeof(void *) * ngx_http_max_module);
+    r->ctx[ngx_http_modsecurity_module.ctx_index] = ctx;
+
+    r->filter_finalize = 1;
+
+    rc = ngx_http_special_response_handler(r, status);
+
+    switch (rc) {
+
+    case NGX_OK:
+    case NGX_DONE:
+        return NGX_ERROR;
+
+    default:
+        return rc;
+    }
+}
+
+
 ngx_int_t
 ngx_http_modsecurity_header_filter_init(void)
 {
@@ -422,6 +531,18 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
 
 
 /* XXX: if NOT_MODIFIED, do we need to process it at all?  see xslt_header_filter() */
+
+    /*
+     * subrequest output reaches the body filter as part of the main
+     * response; keep it in memory so that file buffers are inspected too
+     */
+    if (r != r->main) {
+        if (ngx_http_modsecurity_get_module_ctx(r->main) != NULL) {
+            r->filter_need_in_memory = 1;
+        }
+
+        return ngx_http_next_header_filter(r);
+    }
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
@@ -538,6 +659,9 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         return ngx_http_next_header_filter(r);
     }
     if (ret > 0) {
+        if (ctx->intervention_redirect) {
+            return ngx_http_modsecurity_finalize_redirect(r, ret);
+        }
         return ngx_http_filter_finalize_request(r, &ngx_http_modsecurity_module, ret);
     }
 

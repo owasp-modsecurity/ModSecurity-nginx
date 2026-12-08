@@ -101,6 +101,13 @@ typedef struct {
     unsigned intervention_triggered:1;
     unsigned request_body_processed:1;
     unsigned response_body:1;
+    /*
+     * Set by ngx_http_modsecurity_process_intervention() when the
+     * intervention it applied was a redirect, i.e. it installed the
+     * Location header. The header filter branches on this, not on
+     * r->headers_out.location, which the response may carry anyway.
+     */
+    unsigned intervention_redirect:1;
 } ngx_http_modsecurity_ctx_t;
 
 

@@ -84,10 +84,11 @@ response.
 
 While ModSecurity is on for a request, the output of its subrequests (SSI
 includes, `slice`) is read into memory instead of being sent with `sendfile`,
-even when its type is not inspected. That output counts toward
-`SecResponseBodyLimit`: with `SecResponseBodyLimitAction Reject`, a response
-with large included or sliced content is cut off once it reaches the limit, so
-check the limit for such setups.
+even when its type is not inspected. When the response's type is inspected
+(its Content-Type is listed in `SecResponseBodyMimeType`), that output counts
+toward `SecResponseBodyLimit`: with `SecResponseBodyLimitAction Reject`, a
+response with large included or sliced content is cut off once it reaches the
+limit, so check the limit for such setups.
 
 modsecurity_rules_file
 ----------------------

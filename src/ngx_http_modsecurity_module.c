@@ -140,7 +140,8 @@ ngx_inline char *ngx_str_to_char(ngx_str_t a, ngx_pool_t *p)
 int
 ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_request_t *r, ngx_int_t early_log)
 {
-    int                           rc, status;
+    int                           rc;
+    int                           status;
     size_t                        len;
     u_char                       *url;
     ngx_table_elt_t              *location;

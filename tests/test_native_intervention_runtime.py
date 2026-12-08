@@ -542,12 +542,17 @@ SANITIZERS = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all",
 class NativeInterventionRuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        compiler = shlex.split(os.environ.get("CC", "cc"))
-        executable = shutil.which(compiler[0]) if compiler else None
+        cc = os.environ.get("CC", "cc")
+        # A complete executable path may contain Windows backslashes or spaces.
+        executable = shutil.which(cc)
+        compiler = [cc] if executable is not None else shlex.split(cc)
+        if executable is None and compiler:
+            executable = shutil.which(compiler[0])
         if executable is None:
             raise RuntimeError("set CC to a GCC, Clang or MSVC C17 compiler")
         msvc = Path(compiler[0]).name.lower() in {"cl", "cl.exe"}
-        compiler[0] = str(Path(executable).resolve())
+        # Keep compiler-wrapper symlink names (e.g. gcc -> ccache).
+        compiler[0] = os.path.abspath(executable)
         temporary = tempfile.TemporaryDirectory(prefix="nginx-native-intervention-")
         cls.addClassCleanup(temporary.cleanup)
         directory = Path(temporary.name)
@@ -556,7 +561,27 @@ class NativeInterventionRuntimeTests(unittest.TestCase):
         suffix = ".exe" if os.name == "nt" else ""
         cls.binaries = {}
         cls.sanitized = {}
+        cls.sanitizer_failures = {}
+        cls.sanitizer_supported = False
         cls.sanitizer_error = "not supported by the native MSVC compiler" if msvc else ""
+
+        if not msvc:
+            # Distinguish unsupported sanitizer toolchains from a failure
+            # compiling this harness with a particular sanity-check mode.
+            probe_source = directory / "sanitizer_probe.c"
+            probe_source.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            probe_binary = directory / f"sanitizer_probe{suffix}"
+            probe_flags = ["-std=c17", "-Wall", "-Wextra", "-Werror",
+                           str(probe_source), *SANITIZERS, "-o", str(probe_binary)]
+            probe = subprocess.run([*compiler, *probe_flags], cwd=directory,
+                                   capture_output=True, text=True, timeout=60, check=False)
+            cls.sanitizer_supported = probe.returncode == 0
+            if not cls.sanitizer_supported:
+                cls.sanitizer_error = (
+                    "compiler/linker cannot build an ASan/UBSan probe:\n"
+                    + probe.stdout + probe.stderr
+                )
+
         for sanity in (0, 1):
             binary = directory / f"native-intervention-{sanity}{suffix}"
             if msvc:
@@ -572,7 +597,7 @@ class NativeInterventionRuntimeTests(unittest.TestCase):
             if build.returncode:
                 raise AssertionError(f"build (sanity={sanity}) failed:\n{build.stdout}{build.stderr}")
             cls.binaries[sanity] = binary
-            if msvc:
+            if not cls.sanitizer_supported:
                 continue
             sanitized = directory / f"native-intervention-asan-{sanity}{suffix}"
             sanitizer_flags = ["-std=c17", "-Wall", "-Wextra", "-Werror",
@@ -581,7 +606,7 @@ class NativeInterventionRuntimeTests(unittest.TestCase):
             build = subprocess.run([*compiler, *sanitizer_flags], cwd=directory,
                                    capture_output=True, text=True, timeout=60, check=False)
             if build.returncode:
-                cls.sanitizer_error = build.stderr
+                cls.sanitizer_failures[sanity] = build.stdout + build.stderr
             else:
                 cls.sanitized[sanity] = sanitized
 
@@ -600,8 +625,15 @@ class NativeInterventionRuntimeTests(unittest.TestCase):
                 self.run_binary([str(binary)], name)
 
     def test_sanitizer_builds(self) -> None:
-        if not self.sanitized:
-            self.skipTest("no AddressSanitizer/UBSan build:\n" + self.sanitizer_error)
+        if not self.sanitizer_supported:
+            self.skipTest("AddressSanitizer/UBSan unavailable:\n" + self.sanitizer_error)
+        for sanity in (0, 1):
+            with self.subTest(sanity=sanity):
+                self.assertIn(
+                    sanity, self.sanitized,
+                    f"sanitizer harness build failed for sanity={sanity}:\n"
+                    + self.sanitizer_failures.get(sanity, "build was not attempted"),
+                )
 
 
 def case_test(name: str):

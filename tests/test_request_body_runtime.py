@@ -17,7 +17,7 @@ through NGINX and libModSecurity.
 
 Run from the repository root with GCC or Clang:
 
-    CC=gcc python3 -m unittest tests/test_request_body_runtime.py -v
+    CC=gcc python3 -m unittest discover -s tests -p test_request_body_runtime.py -v
 """
 
 from __future__ import annotations

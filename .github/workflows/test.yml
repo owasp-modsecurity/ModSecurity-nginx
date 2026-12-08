@@ -90,6 +90,11 @@ jobs:
           persist-credentials: false
           path: ModSecurity-nginx
           fetch-depth: 1
+      - name: Run native intervention regressions
+        working-directory: ModSecurity-nginx
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests -p test_native_intervention_runtime.py -v
       - name: Resolve latest Nginx version
         id: nginx_ref
         shell: bash
@@ -380,6 +385,13 @@ jobs:
           persist-credentials: false
           path: ModSecurity-nginx
           fetch-depth: 1
+      - name: Run native intervention regressions
+        working-directory: ModSecurity-nginx
+        shell: cmd
+        env:
+          CC: cl
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s tests -p test_native_intervention_runtime.py -v
       - name: Resolve latest Nginx version
         id: nginx_ref
         shell: bash

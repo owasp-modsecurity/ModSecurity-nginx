@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
 # Resolves NGINX_VERSION (from the workflow's nginx_version matrix) to the
 # nginx git ref to build, and picks the PCRE2, zlib and OpenSSL versions that
-# nginx is built with (--with-pcre, --with-zlib, --with-openssl) for that ref.
+# nginx is built with on Windows and in the pinned Linux job (--with-pcre,
+# --with-zlib, --with-openssl). Other Linux jobs use distribution packages.
 # Writes the ref to $GITHUB_OUTPUT (as "ref"), and the library versions and
 # their SHA-256 sums to $GITHUB_ENV, for fetch-nginx-libs.sh and the build.
 set -euo pipefail
 
-# The library versions nginx is built with, on Linux and on Windows, and the
-# SHA-256 of each release tarball (fetch-nginx-libs.sh checks them). When
-# bumping a version, update its sum: it is the "digest" GitHub shows for the
-# release asset, and OpenSSL also publishes it as <tarball>.sha256.
+# The library versions nginx is built with on Windows and in the pinned Linux
+# job, and the SHA-256 of each release tarball (fetch-nginx-libs.sh checks them).
+# When bumping a version, update its sum: it is the "digest" GitHub shows for
+# the release asset, and OpenSSL also publishes it as <tarball>.sha256.
 PCRE2_VERSION="10.49"
 PCRE2_SHA256="929f0b20e62879252a15886b06c89f1edef61a363cbd5826fb041080a5e557ae"
 ZLIB_VERSION="1.4"
 ZLIB_SHA256="02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
 # nginx supports OpenSSL 4 since 1.29.8 ("OpenSSL 4.0 compatibility" in
-# CHANGES); older releases are built with the newest OpenSSL 3.
+# CHANGES); older releases use the newest OpenSSL 3 in these pinned builds.
 OPENSSL_VERSION="4.1.0"
 OPENSSL_SHA256="50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd"
 OPENSSL4_MIN_NGINX="1.29.8"

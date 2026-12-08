@@ -1,7 +1,8 @@
 # Build environment for Anthropic's OSS Scanner (https://github.com/anthropics/oss-scanner).
 # The scanner builds this image with the repository checkout as the build context, then
 # analyses it with no network access, so everything the build and the tests need is fetched
-# here. Keep it aligned with the build-linux job in .github/workflows/test.yml.
+# here. The build-linux job in .github/workflows/test.yml also enables SSL and
+# HTTP/3; adding those modules and their dependencies here is a follow-up.
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -38,7 +39,7 @@ RUN tag=$(git ls-remote --tags --refs https://github.com/coreruleset/coreruleset
           | sed 's#.*refs/tags/##' | grep -E '^v4\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1) \
     && git clone --depth 1 --branch "$tag" https://github.com/coreruleset/coreruleset /opt/coreruleset
 
-# nginx with this connector built in, as CI builds it. A failing step fails the build.
+# nginx with this connector built in. A failing step fails the build.
 RUN cd /opt/nginx \
     && ./auto/configure --with-debug --with-http_v2_module --with-http_auth_request_module \
          --with-cc-opt="$DEBUG_FLAGS" --add-module=/src \

@@ -107,6 +107,7 @@ typedef struct {
      * r->headers_out.location, which the response may carry anyway.
      */
     unsigned intervention_redirect:1;
+    unsigned response_body_encoded:1;
 } ngx_http_modsecurity_ctx_t;
 
 

@@ -672,6 +672,28 @@ ngx_http_modsecurity_header_filter_init(void)
 }
 
 
+static ngx_int_t
+ngx_http_modsecurity_response_encoded(ngx_http_request_t *r)
+{
+    ngx_table_elt_t  *ce;
+
+    ce = r->headers_out.content_encoding;
+
+    if (ce == NULL || ce->hash == 0 || ce->value.len == 0) {
+        return 0;
+    }
+
+    if (ce->value.len == sizeof("identity") - 1
+        && ngx_strncasecmp(ce->value.data, (u_char *) "identity",
+                           sizeof("identity") - 1) == 0)
+    {
+        return 0;
+    }
+
+    return 1;
+}
+
+
 ngx_int_t
 ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
 {
@@ -692,7 +714,9 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
      * response; keep it in memory so that file buffers are inspected too
      */
     if (r != r->main) {
-        if (ngx_http_modsecurity_get_module_ctx(r->main) != NULL) {
+        ctx = ngx_http_modsecurity_get_module_ctx(r->main);
+
+        if (ctx != NULL && !ctx->response_body_encoded) {
             r->filter_need_in_memory = 1;
         }
 
@@ -730,7 +754,21 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
      *
      * FIXME: I don't see a reason to keep it `1' when SecResponseBody is disabled.
      */
-    r->filter_need_in_memory = 1;
+    if (ngx_http_modsecurity_response_encoded(r)) {
+        /*
+         * the library would only see compressed bytes; leave the body out
+         * and say so once per request
+         */
+        ctx->response_body_encoded = 1;
+
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                      "ModSecurity: response body not inspected, "
+                      "Content-Encoding is \"%V\"",
+                      &r->headers_out.content_encoding->value);
+
+    } else {
+        r->filter_need_in_memory = 1;
+    }
 
     ctx->processed = 1;
     /*

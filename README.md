@@ -213,6 +213,42 @@ modsecurity_use_error_log
 
 Turns on or off ModSecurity error log functionality.
 
+## Compressed responses
+
+The connector does not decompress response bodies. When a response has a
+`Content-Encoding` other than `identity`, for example from a backend that
+compresses its output, a `gzip_static` file or a cache entry stored
+compressed, its body is not passed to libmodsecurity, so `RESPONSE_BODY` rules
+do not see it. The connector logs this once per request at `info` level.
+Responses that nginx's own gzip filter compresses are not affected: the
+connector sees them before that filter.
+
+To have proxied responses inspected, keep the backend from compressing them in
+the locations you inspect:
+
+```nginx
+location / {
+    modsecurity on;
+    proxy_set_header Accept-Encoding "";
+    proxy_pass http://backend;
+}
+```
+
+This does not change compression towards the client, because nginx's gzip
+filter decides from the client's own `Accept-Encoding`. For `grpc_pass`, use
+`grpc_set_header Accept-Encoding "";`. It does not help for `gzip_static`
+files or cache entries that already hold compressed content. ModSecurity v2
+had `SecDisableBackendCompression` for the proxy case; libmodsecurity v3 does
+not support that directive.
+
+To refuse encoded responses instead of passing them on uninspected, use a
+phase 3 rule:
+
+```
+SecRule RESPONSE_HEADERS:Content-Encoding "!@rx ^(?:identity)?$" \
+    "id:1000,phase:3,deny,status:502,log,msg:'Encoded response body not inspected'"
+```
+
 # Contributing
 
 As an open source project we invite (and encourage) anyone from the community to contribute to our project. This may take the form of: new

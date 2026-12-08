@@ -18,6 +18,11 @@ through NGINX and libModSecurity.
 Run from the repository root with GCC or Clang:
 
     CC=gcc python3 -m unittest discover -s tests -p test_request_body_runtime.py -v
+
+Or from a Visual Studio developer command prompt with MSVC:
+
+    set CC=cl
+    python -m unittest discover -s tests -p test_request_body_runtime.py -v
 """
 
 from __future__ import annotations
@@ -69,17 +74,25 @@ def function_definition(source: str, name: str) -> str:
 
 PREAMBLE = r"""
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _MSC_VER
+/* Match NGINX's Windows file offsets and pointer-sized signed sizes. */
+typedef int64_t off_t;
+typedef intptr_t ssize_t;
+#else
 #include <sys/types.h>
+#endif
 
 #define nginx_version 1031010
 #define dd(...) ((void) 0)
 
 typedef unsigned char u_char;
-typedef long ngx_int_t;
-typedef unsigned long ngx_uint_t;
+typedef intptr_t ngx_int_t;
+typedef uintptr_t ngx_uint_t;
 typedef int ngx_fd_t;
 typedef struct { size_t len; u_char *data; } ngx_str_t;
 typedef struct { int unused; } ngx_pool_t;
@@ -637,8 +650,11 @@ class RequestBodyRuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         compiler = shlex.split(os.environ.get("CC", "cc"))
-        if not compiler or shutil.which(compiler[0]) is None:
-            raise RuntimeError("set CC to a GCC- or Clang-compatible C compiler")
+        executable = shutil.which(compiler[0]) if compiler else None
+        if executable is None:
+            raise RuntimeError("set CC to GCC, Clang or MSVC cl")
+        msvc = Path(compiler[0]).name.lower() in {"cl", "cl.exe"}
+        compiler[0] = str(Path(executable).resolve())
         workspace = tempfile.TemporaryDirectory(prefix="modsec-request-body-")
         cls.addClassCleanup(workspace.cleanup)
         directory = Path(workspace.name)
@@ -646,14 +662,19 @@ class RequestBodyRuntimeTests(unittest.TestCase):
         source.write_text(program(
             (ROOT / "src/ngx_http_modsecurity_access.c").read_text(encoding="utf-8")
         ), encoding="utf-8")
-        cls.binary = directory / "request_body"
+        cls.binary = directory / ("request_body.exe" if os.name == "nt" else "request_body")
+        if msvc:
+            flags = ["/nologo", "/std:c17", "/W4", "/WX", str(source),
+                     f"/Fe{cls.binary}", f"/Fo{directory / 'request_body.obj'}"]
+        else:
+            flags = ["-std=c17", "-Wall", "-Wextra", "-Werror",
+                     str(source), "-o", str(cls.binary)]
         build = subprocess.run(
-            [*compiler, "-std=c17", "-Wall", "-Wextra", "-Werror",
-             str(source), "-o", str(cls.binary)],
+            [*compiler, *flags], cwd=directory,
             capture_output=True, text=True, check=False, timeout=60,
         )
         if build.returncode:
-            raise AssertionError(f"build failed:\n{build.stderr}")
+            raise AssertionError(f"build failed:\n{build.stdout}{build.stderr}")
 
     def case(self, name: str, parameter: int = 0) -> None:
         result = subprocess.run(

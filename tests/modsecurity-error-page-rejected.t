@@ -119,6 +119,24 @@ http {
             root %%TESTDIR%%/http;
         }
     }
+
+    # a phase 1 redirect is logged, not applied: no Location
+    server {
+        listen       127.0.0.1:8083;
+        server_name  localhost;
+
+        error_page 400 /err.html;
+
+        modsecurity on;
+        modsecurity_rules '
+            SecRuleEngine On
+            SecRule REQUEST_URI "@rx ^$" "id:40,phase:1,status:302,redirect:http://www.example.com/r,log,msg:\'redirect\'"
+        ';
+
+        location = /err.html {
+            root %%TESTDIR%%/http;
+        }
+    }
 }
 
 EOF
@@ -128,7 +146,7 @@ my $custom_txt = "This is a custom error page.";
 mkdir($t->testdir() . '/http');
 $t->write_file("/http/err.html", $custom_txt);
 
-$t->run()->plan(21);
+$t->run()->plan(24);
 
 ###############################################################################
 
@@ -178,6 +196,14 @@ like(http("GET /../x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
 like(http("GET /../x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
 	socket => IO::Socket::INET->new('127.0.0.1:' . port(8082))),
 	qr/^HTTP\/1\.1 406 /, 'rejected request line: phase 3 rule enforced');
+
+# a phase 1 redirect: nginx's 400 with the custom page, no Location
+
+my $r = http("GET /../x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+	socket => IO::Socket::INET->new('127.0.0.1:' . port(8083)));
+like($r, qr/^HTTP\/1\.1 400 .*$custom_txt/s,
+	'rejected request line: redirect not applied');
+unlike($r, qr/^Location:/mi, 'rejected request line: no Location');
 
 # the request line was accepted: a missing Host header is blocked
 
@@ -237,5 +263,7 @@ like($log, qr/id "30".*empty URI.*not enforced.*request: "GET \/\.\.\/x /,
 like($log, qr/id "31".*response rule.*request: "GET \/\.\.\/x /,
 	'phase 3 rule: logged');
 unlike($log, qr/id "31".*not enforced/, 'phase 3 rule: enforced, not marked');
+like($log, qr/id "40".*redirect.*not enforced.*request: "GET \/\.\.\/x /,
+	'rejected request line: redirect logged, not enforced');
 
 ###############################################################################

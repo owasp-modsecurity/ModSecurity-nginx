@@ -519,6 +519,7 @@ ngx_http_modsecurity_header_filter_init(void)
 ngx_int_t
 ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
 {
+    ngx_flag_t response_body;
     ngx_http_modsecurity_ctx_t *ctx;
     ngx_http_modsecurity_conf_t *mcf;
     ngx_list_part_t *part = &r->headers_out.headers.part;
@@ -537,12 +538,21 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
      * response; keep it in memory so that file buffers are inspected too
      */
     if (r != r->main) {
-        mcf = ngx_http_get_module_loc_conf(r->main, ngx_http_modsecurity_module);
+        ctx = ngx_http_modsecurity_get_module_ctx(r->main);
 
-        if (mcf->response_body
-            && ngx_http_modsecurity_get_module_ctx(r->main) != NULL)
-        {
-            r->filter_need_in_memory = 1;
+        if (ctx != NULL) {
+            if (ctx->processed) {
+                response_body = ctx->response_body;
+
+            } else {
+                mcf = ngx_http_get_module_loc_conf(r->main,
+                                                   ngx_http_modsecurity_module);
+                response_body = mcf->response_body;
+            }
+
+            if (response_body) {
+                r->filter_need_in_memory = 1;
+            }
         }
 
         return ngx_http_next_header_filter(r);

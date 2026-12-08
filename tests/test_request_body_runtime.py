@@ -194,8 +194,8 @@ static int interventions_before_p2, finalized_status;
 /* NGINX: the temporary file, its descriptor and the request pool */
 static u_char disk[3 * CHUNK + 16], scratch[CHUNK];
 static off_t disk_size;
-static int fd_info_calls, fd_info_fails, not_regular, shrink_after_read;
-static int read_calls, fail_read_at, short_read_at;
+static int fd_info_calls, fd_info_fails, not_regular, shrink_after_final_read;
+static int read_calls, fail_read_at, short_read_at, final_read_completed;
 static size_t largest_read;
 static int alloc_calls, fail_alloc, freed, error_logs;
 
@@ -321,7 +321,8 @@ static int ngx_fd_info(ngx_fd_t fd, ngx_file_info_t *fi)
 {
     ++fd_info_calls;
     if (fd != FILE_FD || fd_info_fails) return NGX_FILE_ERROR;
-    fi->size = disk_size - (shrink_after_read && read_calls > 0 ? 1 : 0);
+    fi->size = disk_size
+               - (shrink_after_final_read && final_read_completed ? 1 : 0);
     fi->regular = !not_regular;
     return 0;
 }
@@ -338,6 +339,10 @@ static ssize_t ngx_read_file(ngx_file_t *file, u_char *buf, size_t size, off_t o
     if ((off_t) n > disk_size - offset) n = (size_t) (disk_size - offset);
     memcpy(buf, disk + offset, n);
     file->offset += (off_t) n;
+    /* Only the metadata check after the last read observes the shrink. */
+    if (shrink_after_final_read && offset + (off_t) n == disk_size) {
+        final_read_completed = 1;
+    }
     return (ssize_t) n;
 }
 
@@ -607,7 +612,7 @@ int main(int argc, char **argv)
         case 4: disk_size = 3 * CHUNK - 1; break;
         case 5: short_read_at = 2; break;
         case 6: fail_read_at = 3; break;
-        case 7: shrink_after_read = 1; break;
+        case 7: shrink_after_final_read = 1; break;
         case 8: fail_alloc = 1; break;
         default: return 2;
         }
@@ -616,6 +621,10 @@ int main(int argc, char **argv)
         CHECK(freed == (parameter >= 5 && parameter != 8 ? 1 : 0));
         if (parameter >= 5) CHECK(temp_file.file.offset == 3 * CHUNK);
         if (parameter == 5 || parameter == 6) CHECK(append_calls == read_calls - 1);
+        if (parameter == 7) {
+            CHECK(final_read_completed && read_calls == 3);
+            CHECK(append_calls == 3 && fd_info_calls == 2);
+        }
 
     } else {
         return 2;
@@ -649,12 +658,17 @@ def program(access: str) -> str:
 class RequestBodyRuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        compiler = shlex.split(os.environ.get("CC", "cc"))
-        executable = shutil.which(compiler[0]) if compiler else None
+        cc = os.environ.get("CC", "cc")
+        # A complete executable path may contain Windows backslashes or spaces.
+        executable = shutil.which(cc)
+        compiler = [cc] if executable is not None else shlex.split(cc)
+        if executable is None and compiler:
+            executable = shutil.which(compiler[0])
         if executable is None:
             raise RuntimeError("set CC to GCC, Clang or MSVC cl")
         msvc = Path(compiler[0]).name.lower() in {"cl", "cl.exe"}
-        compiler[0] = str(Path(executable).resolve())
+        # Preserve invocation names such as gcc -> ccache symlinks.
+        compiler[0] = os.path.abspath(executable)
         workspace = tempfile.TemporaryDirectory(prefix="modsec-request-body-")
         cls.addClassCleanup(workspace.cleanup)
         directory = Path(workspace.name)

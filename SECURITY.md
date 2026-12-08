@@ -22,6 +22,14 @@ If you cannot use GitHub, email modsecurity@owasp.org instead.
 When reporting, include the versions of the connector, libmodsecurity and
 nginx you are running, and the relevant nginx and ModSecurity configuration.
 
+### Third-Party Bug Bounty Platforms
+
+The ModSecurity project has not authorized any third-party platform to accept
+vulnerability reports or pay bounties on its behalf. Reports submitted
+through such platforms may never reach us, and their terms may allow them to
+sell your findings to others. Please report vulnerabilities to us directly,
+as described above.
+
 ## Scope
 
 This repository covers the nginx connector only. Please report issues in the

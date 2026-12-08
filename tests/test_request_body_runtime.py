@@ -5,7 +5,10 @@ src/ngx_http_modsecurity_access.c with small NGINX and libModSecurity
 doubles. The doubles model what the connector relies on: libModSecurity
 enforces SecRequestBodyLimit while the body is appended, ProcessPartial
 returns 0, and Reject returns 1 and leaves an intervention in the
-transaction until it is read.
+transaction. The connector must check that intervention before appending
+another chunk or running phase 2: a later small chunk can otherwise be
+stored past a rejected chunk, and the first phase 2 rule can replace the
+pending rejection.
 
 These cases cover what a native test cannot provoke: invalid descriptors,
 failed and short reads, a file that changes while it is read and failed
@@ -272,13 +275,16 @@ static int msc_append_request_body(Transaction *t, const u_char *data, size_t le
     return 1;
 }
 
-/* a phase 2 rule: deny with p2_status if the kept body contains "BAD" */
+/*
+ * The first phase 2 rule matches "BAD" and can replace a pending Reject.
+ * RulesSet::evaluate() checks for disruption only after evaluating a rule.
+ */
 static int msc_process_request_body(Transaction *t)
 {
     size_t i;
     (void) t;
     ++p2_calls;
-    if (pending_status == 0 && p2_status != 0) {
+    if (p2_status != 0) {
         for (i = 0; i + 3 <= kept_len; i++) {
             if (memcmp(kept + i, "BAD", 3) == 0) { pending_status = p2_status; break; }
         }
@@ -293,7 +299,7 @@ static int ngx_http_modsecurity_process_intervention(Transaction *t,
     int status = pending_status;
     (void) t; (void) r; (void) early_log;
     if (p2_calls > 0) ++interventions_after_p2;
-    else if (append_calls > 0) ++interventions_before_p2;
+    else if (append_calls > 0 && status > 0) ++interventions_before_p2;
     pending_status = 0;
     return status;
 }
@@ -351,8 +357,8 @@ static ngx_http_core_loc_conf_t core = {NGX_HTTP_SATISFY_ALL};
 static ngx_http_request_body_t body;
 static ngx_temp_file_t temp_file;
 static ngx_http_request_t request;
-static ngx_buf_t buffers[3];
-static ngx_chain_t chain[3];
+static ngx_buf_t buffers[4];
+static ngx_chain_t chain[4];
 
 static void fill_disk(off_t size)
 {
@@ -383,12 +389,12 @@ static void setup(int kind, off_t size)
 }
 
 /* the body in memory as one data buffer per piece and a last_buf marker */
-static void memory_body(const char *first, const char *second)
+static void memory_body(const char *first, const char *second, const char *third)
 {
     int n = 0;
-    const char *piece[2] = {first, second};
+    const char *piece[3] = {first, second, third};
     int i;
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 3; i++) {
         if (piece[i] == NULL) continue;
         buffers[n].pos = (u_char *) piece[i];
         buffers[n].last = (u_char *) piece[i] + strlen(piece[i]);
@@ -413,6 +419,19 @@ static void inspected(ngx_int_t rc, ngx_int_t expected)
     CHECK(!context.request_body_failed);
     CHECK(interventions_before_p2 == 0 && interventions_after_p2 == 1);
     CHECK(run() == NGX_DECLINED && p2_calls == 1);
+}
+
+/* Reject stops feeding the body and cannot be replaced by a phase 2 rule. */
+static void rejected(ngx_int_t rc, ngx_int_t expected)
+{
+    int appends = append_calls, reads = read_calls;
+    CHECK(rc == expected);
+    CHECK(context.intervention_triggered && !context.request_body_processed);
+    CHECK(!context.request_body_failed && p2_calls == 0);
+    CHECK(interventions_before_p2 == 1 && interventions_after_p2 == 0);
+    CHECK(pending_status == 0);
+    CHECK(run() == NGX_DECLINED);
+    CHECK(append_calls == appends && read_calls == reads && p2_calls == 0);
 }
 
 /* a technical failure: 500, P2 never runs, and the failure sticks */
@@ -444,16 +463,16 @@ int main(int argc, char **argv)
     parameter = atoi(argv[2]);
 
     if (strcmp(name, "memory") == 0) {
-        setup(MEMORY, 0); memory_body("GOOD ", "BODY");
+        setup(MEMORY, 0); memory_body("GOOD ", "BODY", NULL);
         inspected(run(), NGX_DECLINED);
         CHECK(append_calls == 2 && kept_len == 9 && memcmp(kept, "GOOD BODY", 9) == 0);
 
     } else if (strcmp(name, "memory-deny") == 0) {
-        setup(MEMORY, 0); memory_body("VERY ", "BAD BODY"); p2_status = 418;
+        setup(MEMORY, 0); memory_body("VERY ", "BAD BODY", NULL); p2_status = 418;
         inspected(run(), 418);
 
     } else if (strcmp(name, "memory-invalid") == 0) {
-        setup(MEMORY, 0); memory_body("GOOD", NULL);
+        setup(MEMORY, 0); memory_body("GOOD", NULL, NULL);
         if (parameter == 0) chain[0].buf = NULL;
         if (parameter == 1) { buffers[0].pos += 2; buffers[0].last = buffers[0].pos - 1; }
         if (parameter == 2) buffers[0].pos = NULL;
@@ -462,7 +481,7 @@ int main(int argc, char **argv)
 
     } else if (strcmp(name, "append-result") == 0) {
         setup(parameter < 10 ? MEMORY : FILE_BODY, 3 * CHUNK);
-        if (parameter < 10) memory_body("GOOD ", "BODY");
+        if (parameter < 10) memory_body("GOOD ", "BODY", NULL);
         forced_append_at = 2; forced_append_result = parameter % 10 - 1;
         if (forced_append_result == 0 || forced_append_result == 1) {
             inspected(run(), NGX_DECLINED);
@@ -475,7 +494,7 @@ int main(int argc, char **argv)
     } else if (strcmp(name, "partial") == 0) {
         /* the kept prefix is inspected, the rest is not, no error */
         setup(parameter ? FILE_BODY : MEMORY, 2 * CHUNK + 10);
-        if (!parameter) memory_body("0123456789", "BAD BODY");
+        if (!parameter) memory_body("0123456789", "BAD BODY", NULL);
         limit = parameter ? CHUNK + 5 : 10; p2_status = 418;
         if (parameter) memcpy(disk + CHUNK + 5, "BAD", 3);
         inspected(run(), NGX_DECLINED);
@@ -487,27 +506,66 @@ int main(int argc, char **argv)
 
     } else if (strcmp(name, "partial-deny") == 0) {
         setup(parameter ? FILE_BODY : MEMORY, 2 * CHUNK + 10);
-        if (!parameter) memory_body("01BAD6789", "tail");
+        if (!parameter) memory_body("01BAD6789", "tail", NULL);
         limit = parameter ? CHUNK + 5 : 10; p2_status = 418;
         if (parameter) memcpy(disk + CHUNK, "BAD", 3);
         inspected(run(), 418);
 
     } else if (strcmp(name, "reject") == 0) {
-        /* Reject: the intervention waits in the transaction until after P2 */
+        /* A later small chunk would fit after a discarded oversized chunk. */
+        ngx_int_t rc;
         setup(parameter ? FILE_BODY : MEMORY, 3 * CHUNK + 1);
-        if (!parameter) memory_body("0123456789", "abcdef");
-        limit = parameter ? CHUNK + 5 : 12; reject_limit = 1;
-        inspected(run(), 403);
+        if (!parameter) memory_body("0123456789", "abcdef", "Z");
+        limit = parameter ? 40000 : 12; reject_limit = 1;
+        disk[3 * CHUNK] = 'Z';
+        rc = run();
+        CHECK(kept_len == (parameter ? CHUNK : 10));
+        CHECK(memcmp(kept, parameter ? disk : (u_char *) "0123456789", kept_len) == 0);
+        CHECK(append_calls == 2);
+        rejected(rc, 403);
         if (parameter) {
-            CHECK(append_calls == 4 && read_calls == 4);
+            CHECK(read_calls == 2);
+            file_untouched(3 * CHUNK + 1);
+        }
+
+    } else if (strcmp(name, "reject-redirect") == 0) {
+        int in_file = parameter % 2, satisfy_any = parameter / 2;
+        ngx_int_t rc;
+        setup(in_file ? FILE_BODY : MEMORY, 3 * CHUNK + 1);
+        if (!in_file) memory_body("BAD BODY", "overflow", "Z");
+        else memcpy(disk, "BAD", 3);
+        limit = in_file ? 40000 : 10; reject_limit = 1; p2_status = 302;
+        core.satisfy = satisfy_any ? NGX_HTTP_SATISFY_ANY : NGX_HTTP_SATISFY_ALL;
+        rc = run();
+        CHECK(finalized_status == (satisfy_any ? 403 : 0));
+        rejected(rc, satisfy_any ? NGX_DONE : 403);
+        CHECK(append_calls == 2);
+        if (in_file) {
+            CHECK(read_calls == 2);
             file_untouched(3 * CHUNK + 1);
         }
 
     } else if (strcmp(name, "reject-satisfy-any") == 0) {
-        setup(FILE_BODY, 2 * CHUNK); limit = 10; reject_limit = 1;
-        core.satisfy = NGX_HTTP_SATISFY_ANY;
-        inspected(run(), NGX_DONE);
-        CHECK(finalized_status == 403);
+        setup(parameter ? FILE_BODY : MEMORY, 2 * CHUNK);
+        if (!parameter) memory_body("BAD BODY", "tail", NULL);
+        limit = 2; reject_limit = 1; core.satisfy = NGX_HTTP_SATISFY_ANY;
+        rejected(run(), NGX_DONE);
+        CHECK(finalized_status == 403 && append_calls == 1 && kept_len == 0);
+        if (parameter) {
+            CHECK(read_calls == 1);
+            file_untouched(2 * CHUNK);
+        }
+
+    } else if (strcmp(name, "redirect") == 0) {
+        int in_file = parameter % 2, satisfy_any = parameter / 2;
+        setup(in_file ? FILE_BODY : MEMORY, CHUNK + 10);
+        if (!in_file) memory_body("BAD ", "BODY", NULL);
+        else memcpy(disk, "BAD", 3);
+        limit = in_file ? 40000 : 10; reject_limit = 1; p2_status = 302;
+        core.satisfy = satisfy_any ? NGX_HTTP_SATISFY_ANY : NGX_HTTP_SATISFY_ALL;
+        inspected(run(), satisfy_any ? NGX_DONE : 302);
+        CHECK(finalized_status == (satisfy_any ? 302 : 0));
+        if (in_file) file_untouched(CHUNK + 10);
 
     } else if (strcmp(name, "file") == 0) {
         /* bounded reads at increasing offsets: the engine gets the file */
@@ -627,13 +685,26 @@ class RequestBodyRuntimeTests(unittest.TestCase):
                 self.case("partial", in_file)
                 self.case("partial-deny", in_file)
 
-    def test_reject_is_dispatched_after_the_request_body_phase(self):
+    def test_reject_stops_appending_before_a_later_small_chunk(self):
         for in_file in (0, 1):
             with self.subTest(in_file=in_file):
                 self.case("reject", in_file)
 
-    def test_reject_is_enforced_under_satisfy_any(self):
-        self.case("reject-satisfy-any")
+    def test_reject_is_not_replaced_by_a_phase_two_redirect(self):
+        # Memory and file bodies, with satisfy all and satisfy any.
+        for parameter in range(4):
+            with self.subTest(parameter=parameter):
+                self.case("reject-redirect", parameter)
+
+    def test_reject_at_the_first_chunk_is_enforced_under_satisfy_any(self):
+        for in_file in (0, 1):
+            with self.subTest(in_file=in_file):
+                self.case("reject-satisfy-any", in_file)
+
+    def test_phase_two_redirect_still_runs_below_the_reject_limit(self):
+        for parameter in range(4):
+            with self.subTest(parameter=parameter):
+                self.case("redirect", parameter)
 
     def test_file_is_read_in_bounded_chunks(self):
         for size in (0, 1, 32767, 32768, 32769, 65536, 3 * 32768 + 1):

@@ -35,7 +35,34 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http proxy/);
+my $t = Test::Nginx->new()->has(qw/http proxy access/);
+
+my $redirect_locations = '';
+
+for my $storage (qw/file memory/) {
+	for my $satisfy (qw/all any/) {
+		my $file_only = $storage eq 'file' ? 'clean' : 'off';
+		$redirect_locations .= <<EOF;
+        location /redirect-$storage-$satisfy {
+            client_body_in_file_only $file_only;
+            client_body_buffer_size 128k;
+            satisfy $satisfy;
+            allow 127.0.0.1;
+            deny all;
+            modsecurity_rules '
+                SecRuleEngine On
+                SecRequestBodyAccess On
+                SecRequestBodyLimit 40000
+                SecRequestBodyLimitAction Reject
+                SecAction "id:51,phase:2,nolog,status:302,redirect:http://example.com/redirected"
+            ';
+            proxy_pass http://127.0.0.1:%%PORT_8081%%;
+        }
+EOF
+	}
+}
+
+$t->write_file_expand('redirect-limits.conf', $redirect_locations);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -56,6 +83,8 @@ http {
         modsecurity on;
         client_body_buffer_size 1k;
         client_max_body_size 1m;
+
+        include %%TESTDIR%%/redirect-limits.conf;
 
         location /file {
             client_body_in_file_only clean;
@@ -96,6 +125,8 @@ http {
                 SecRequestBodyAccess On
                 SecRequestBodyLimit 40000
                 SecRequestBodyLimitAction Reject
+                SecRule REQUEST_HEADERS:X-Phase2 "@streq rejected" "id:41,phase:2,pass,log,msg:REJECTED-PHASE2-RAN"
+                SecRule REQUEST_HEADERS:X-Phase2 "@streq allowed" "id:42,phase:2,pass,log,msg:ALLOWED-PHASE2-RAN"
             ';
             proxy_pass http://127.0.0.1:%%PORT_8081%%;
         }
@@ -106,7 +137,7 @@ EOF
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
-$t->plan(23);
+$t->plan(44);
 
 ###############################################################################
 
@@ -144,11 +175,48 @@ blocked('/partial', body(30000) . $bad . body(30000), 403,
 passed('/partial', body(50000) . $bad . body(10000),
 	'process partial, match beyond the limit, pass');
 
-# Reject denies a body above SecRequestBodyLimit after the request body phase.
+# Reject denies a body above SecRequestBodyLimit before the request body phase.
 
 passed('/reject', body(40000), 'reject, body at the limit');
 blocked('/reject', body(40001), 403, 'reject, body above the limit, block');
 blocked('/reject', body(100000), 403, 'reject, body of four chunks, block');
+
+# The first phase 2 rule must not replace an append-time rejection with a
+# redirect.  Below the limit, the same rule must still redirect.  An allowed
+# client under satisfy any must not bypass the body limit either.
+
+for my $storage (qw/file memory/) {
+	for my $satisfy (qw/all any/) {
+		my $uri = "/redirect-$storage-$satisfy";
+		my $name = "$storage, satisfy $satisfy";
+		my $r = post($uri, body(39999));
+		like($r, qr/^HTTP\/1\.[01] 302/,
+			"$name, body below the limit redirects");
+		like($r, qr/^Location: http:\/\/example\.com\/redirected\r?$/mi,
+			"$name, redirect target is preserved");
+
+		$r = post($uri, body(40001));
+		like($r, qr/^HTTP\/1\.[01] 403/,
+			"$name, body above the limit stays rejected");
+		unlike($r, qr/^Location:/mi,
+			"$name, rejected body does not redirect");
+	}
+}
+
+# After rejecting the second chunk, the engine must not receive the one-byte
+# tail at offset 98304 or run phase 2 on a body spliced from the first and last
+# chunks.  A positive control verifies that the phase 2 logging rule works.
+
+passed('/reject', body(100), 'body below the limit runs phase 2',
+	'X-Phase2: allowed');
+blocked('/reject', body(3 * $chunk) . 'Z', 403,
+	'reject, three chunks and a one-byte tail', 'X-Phase2: rejected');
+
+$t->stop();
+
+my $log = $t->read_file('error.log');
+like($log, qr/ALLOWED-PHASE2-RAN/, 'phase 2 ran below the body limit');
+unlike($log, qr/REJECTED-PHASE2-RAN/, 'phase 2 did not run after body rejection');
 
 ###############################################################################
 
@@ -172,8 +240,8 @@ sub post {
 
 # Checks the response, and that the upstream got the body unchanged.
 sub passed {
-	my ($uri, $body, $name) = @_;
-	my $r = post($uri, $body);
+	my ($uri, $body, $name, $header) = @_;
+	my $r = post($uri, $body, $header);
 	like($r, qr/^HTTP\/1\.[01] 200.*TEST-OK-IF-YOU-SEE-THIS/s, "$name, pass");
 	my $expected = 'LENGTH=' . length($body) . ' MD5=' . md5_hex($body);
 	like($r, qr/\Q$expected\E/, "$name, forwarded unchanged");

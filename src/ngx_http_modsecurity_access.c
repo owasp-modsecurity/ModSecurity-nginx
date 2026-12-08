@@ -36,8 +36,10 @@
  * is enforced by libModSecurity, and neither of its limit actions is a
  * failure: with Reject, msc_append_request_body() returns 1 and leaves a
  * disruptive intervention in the transaction, with ProcessPartial it keeps
- * the body up to the limit and returns 0.  Either way the request body phase
- * runs on what was kept.  No other result is defined.
+ * the body up to the limit and returns 0.  Check for an intervention before
+ * appending another chunk or running phase 2, which could replace Reject's
+ * decision.  Without an intervention, phase 2 runs on what was kept.
+ * No other append result is defined.
  */
 static ngx_int_t
 ngx_http_modsecurity_append_request_chunk(ngx_http_request_t *r,
@@ -54,7 +56,8 @@ ngx_http_modsecurity_append_request_chunk(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    return NGX_OK;
+    return ngx_http_modsecurity_process_intervention(ctx->modsec_transaction,
+                                                     r, 0);
 }
 
 
@@ -63,6 +66,7 @@ ngx_http_modsecurity_append_request_body(ngx_http_request_t *r,
     ngx_http_modsecurity_ctx_t *ctx)
 {
     ngx_buf_t    *b;
+    ngx_int_t    rc;
     ngx_chain_t  *cl;
 
     if (r->request_body == NULL) {
@@ -72,20 +76,20 @@ ngx_http_modsecurity_append_request_body(ngx_http_request_t *r,
     for (cl = r->request_body->bufs; cl; cl = cl->next) {
         b = cl->buf;
 
-        if (b == NULL) {
-            goto invalid;
+        if (b == NULL
+            || (!ngx_buf_special(b)
+                && (b->pos == NULL || b->last == NULL || b->last < b->pos)))
+        {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "ModSecurity: invalid request body buffer");
+            return NGX_ERROR;
         }
 
         if (!ngx_buf_special(b)) {
-            if (b->pos == NULL || b->last == NULL || b->last < b->pos) {
-                goto invalid;
-            }
-
-            if (ngx_http_modsecurity_append_request_chunk(r, ctx, b->pos,
-                    (size_t) (b->last - b->pos))
-                != NGX_OK)
-            {
-                return NGX_ERROR;
+            rc = ngx_http_modsecurity_append_request_chunk(r, ctx, b->pos,
+                                            (size_t) (b->last - b->pos));
+            if (rc != NGX_OK) {
+                return rc;
             }
         }
 
@@ -95,13 +99,6 @@ ngx_http_modsecurity_append_request_body(ngx_http_request_t *r,
     }
 
     return NGX_OK;
-
-invalid:
-
-    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                  "ModSecurity: invalid request body buffer");
-
-    return NGX_ERROR;
 }
 
 
@@ -149,7 +146,9 @@ static ngx_int_t
 ngx_http_modsecurity_inspect_request_body_file(ngx_http_request_t *r,
     ngx_http_modsecurity_ctx_t *ctx)
 {
-    off_t        size, offset, file_offset;
+    off_t        size;
+    off_t        offset;
+    off_t        file_offset;
     size_t       amount;
     u_char      *buf;
     ssize_t      n;
@@ -196,10 +195,11 @@ ngx_http_modsecurity_inspect_request_body_file(ngx_http_request_t *r,
                           "request body file \"%V\" returned %z",
                           amount, offset, &file->name, n);
             rc = NGX_ERROR;
-            break;
+
+        } else {
+            rc = ngx_http_modsecurity_append_request_chunk(r, ctx, buf, amount);
         }
 
-        rc = ngx_http_modsecurity_append_request_chunk(r, ctx, buf, amount);
         if (rc != NGX_OK) {
             break;
         }
@@ -210,7 +210,7 @@ ngx_http_modsecurity_inspect_request_body_file(ngx_http_request_t *r,
     ngx_pfree(r->pool, buf);
 
     if (rc != NGX_OK) {
-        return NGX_ERROR;
+        return rc;
     }
 
     /* the body must not have changed while it was read */
@@ -694,13 +694,10 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
          */
 
         /*
-         * The whole body goes to ModSecurity before an intervention is
-         * looked for.  Rules see the body only in the request body phase,
-         * so the only intervention appending it can raise is that of
-         * SecRequestBodyLimitAction Reject, and the transaction keeps it
-         * for the check after msc_process_request_body() below.  A failure
-         * to hand the body over is an error of the connector, not a rule
-         * decision, and fails the request.
+         * Each append checks for an intervention so a body-limit Reject
+         * stops further appends and cannot be replaced by a phase 2 rule.
+         * A failure to hand the body over is an error of the connector,
+         * not a rule decision, and fails the request.
          */
         if (r->request_body != NULL && r->request_body->temp_file != NULL) {
             dd("inspecting the request body in its temporary file");
@@ -709,6 +706,11 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         } else {
             dd("inspecting the request body in memory");
             rc = ngx_http_modsecurity_append_request_body(r, ctx);
+        }
+
+        if (rc > 0) {
+            ctx->intervention_triggered = 1;
+            return ngx_http_modsecurity_access_intervention(r, rc);
         }
 
         if (rc != NGX_OK) {

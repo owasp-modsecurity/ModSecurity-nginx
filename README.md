@@ -73,6 +73,18 @@ Turns on or off ModSecurity functionality.
 Note that this configuration directive is no longer related to the SecRule state.
 Instead, it now serves solely as an nginx flag to enable or disable the module.
 
+With `modsecurity on`, nginx does not answer range requests. Once the request
+headers have been inspected, the connector removes the client's `Range` and
+`If-Range`, so static files, cached responses and the slice module send the
+complete response that the library inspects, and no `Accept-Ranges` header is
+sent. The connector cannot see `SecResponseBodyAccess` or
+`SecResponseBodyMimeType`, so this also applies to responses whose body the
+library does not inspect: clients that rely on ranges (video seeking, download
+resume) get the whole response. An uncached `proxy_pass` still forwards the
+client's `Range` and `If-Range`, and the backend may answer `206` itself; add
+`proxy_set_header Range "";` and `proxy_set_header If-Range "";` in locations
+whose responses are inspected.
+
 modsecurity_rules_file
 ----------------------
 **syntax:** *modsecurity_rules_file &lt;path to rules file&gt;*

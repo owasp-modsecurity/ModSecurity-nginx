@@ -663,11 +663,10 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     r->filter_need_in_memory = 1;
 
     /*
-     * The library has to see the whole response, and the status and length
-     * it is given have to match what goes out: do not let the range filter,
-     * which runs after this filter, cut the body down to the requested range.
+     * The access handler dropped the client's range; do not advertise
+     * Accept-Ranges for a response the library inspects either.
      */
-    r->allow_ranges = 0;
+    ngx_http_clear_accept_ranges(r);
 
     ctx->processed = 1;
     /*

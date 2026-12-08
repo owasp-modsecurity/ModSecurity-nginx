@@ -33,7 +33,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http/);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -49,22 +49,49 @@ http {
 
     default_type text/plain;
 
+    proxy_cache_path %%TESTDIR%%/cache levels=1:2 keys_zone=range:1m;
+
     server {
         listen       127.0.0.1:8080;
         server_name  localhost;
 
+        modsecurity on;
+        modsecurity_rules '
+            SecRuleEngine On
+            SecResponseBodyAccess On
+            SecResponseBodyMimeType text/plain
+            SecRule RESPONSE_BODY "@contains SECRET-LEAK" "id:911,phase:4,pass,log"
+        ';
+
         location /inspect/ {
-            modsecurity on;
-            modsecurity_rules '
-                SecRuleEngine On
-                SecResponseBodyAccess On
-                SecResponseBodyMimeType text/plain
-                SecRule RESPONSE_BODY "@contains SECRET-LEAK" "id:911,phase:4,pass,log"
-            ';
+        }
+
+        location /cached/ {
+            proxy_pass http://127.0.0.1:%%PORT_8081%%/;
+            proxy_cache range;
+            proxy_cache_valid 200 1h;
+        }
+
+        location /force/ {
+            proxy_pass http://127.0.0.1:%%PORT_8081%%/;
+            proxy_force_ranges on;
+        }
+
+        location /bodyoff/ {
+            modsecurity_rules 'SecResponseBodyAccess Off';
         }
 
         location /off/ {
             modsecurity off;
+        }
+    }
+
+    server {
+        listen       127.0.0.1:8081;
+        server_name  localhost;
+
+        location / {
+            max_ranges 0;
         }
     }
 }
@@ -73,13 +100,16 @@ EOF
 # the matched string sits at bytes 100-110
 my $body = ('a' x 100) . 'SECRET-LEAK' . ('b' x 100);
 
-mkdir($t->testdir() . '/inspect');
-mkdir($t->testdir() . '/off');
+for my $d (qw/inspect bodyoff off/) {
+	mkdir($t->testdir() . "/$d");
+}
 $t->write_file("inspect/$_", $body) for qw/plain before after multi/;
+$t->write_file($_, $body) for qw/cachefile forcefile/;
+$t->write_file('bodyoff/file', $body);
 $t->write_file('off/file', $body);
 
 $t->run();
-$t->plan(10);
+$t->plan(17);
 
 ###############################################################################
 
@@ -98,12 +128,15 @@ sub matched {
 	return $log =~ /\[id "911"\][^\n]*\[uri "\Q$uri\E"\]/;
 }
 
-like(http_get('/inspect/plain'), qr/^HTTP.*200.*SECRET-LEAK/s, 'plain: 200');
+my $r = http_get('/inspect/plain');
+like($r, qr/^HTTP.*200.*SECRET-LEAK/s, 'plain: 200');
+unlike($r, qr/^Accept-Ranges/mi, 'plain: no Accept-Ranges');
 
 # a range that leaves out the matched string
-my $r = get_range('/inspect/before', '0-99');
+$r = get_range('/inspect/before', '0-99');
 like($r, qr/^HTTP\/1\.1 200/, 'range before the match: full response');
-like($r, qr/SECRET-LEAK/, 'range before the match: whole body sent');
+like($r, qr/\r\n\r\na{100}SECRET-LEAK/, 'range before the match: body from byte 0');
+unlike($r, qr/^Accept-Ranges/mi, 'range before the match: no Accept-Ranges');
 
 $r = get_range('/inspect/after', '111-210');
 like($r, qr/^HTTP\/1\.1 200/, 'range after the match: full response');
@@ -113,12 +146,28 @@ $r = get_range('/inspect/multi', '0-104,105-210');
 like($r, qr/^HTTP\/1\.1 200/, 'multipart range: full response');
 unlike($r, qr/multipart\/byteranges/, 'multipart range: no byteranges');
 
+# a cached proxied response; the first request fills the cache
+http_get('/cached/cachefile');
+like(get_range('/cached/cachefile', '0-99'), qr/^HTTP\/1\.1 200.*\r\n\r\na{100}SECRET-LEAK/s,
+	'cached: full response from byte 0');
+
+# the upstream ignores ranges, nginx would apply them with proxy_force_ranges
+like(get_range('/force/forcefile', '0-99'), qr/^HTTP\/1\.1 200.*\r\n\r\na{100}SECRET-LEAK/s,
+	'proxy_force_ranges: full response from byte 0');
+
+# the connector cannot see SecResponseBodyAccess through the C API, so ranges
+# are off in every location with modsecurity on
+like(get_range('/bodyoff/file', '0-99'), qr/^HTTP\/1\.1 200/,
+	'SecResponseBodyAccess Off: ranges off as well');
+
 # locations without ModSecurity keep range support
 like(get_range('/off/file', '0-99'), qr/^HTTP\/1\.1 206/, 'off: 206');
 
 my $log = $t->read_file('error.log');
+ok(matched($log, '/inspect/plain'), 'plain: rule matched');
 ok(matched($log, '/inspect/before'), 'range before the match: rule matched');
 ok(matched($log, '/inspect/after'), 'range after the match: rule matched');
 ok(matched($log, '/inspect/multi'), 'multipart range: rule matched');
+ok(matched($log, '/cached/cachefile'), 'cached: rule matched');
 
 ###############################################################################

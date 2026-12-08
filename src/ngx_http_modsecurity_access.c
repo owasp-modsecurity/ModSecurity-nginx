@@ -318,6 +318,14 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
+
+        /*
+         * The library has seen the request headers, Range included. Drop the
+         * client's range, so that the range filter, slice and the cache all
+         * answer with the complete response the library inspects.
+         */
+        r->headers_in.range = NULL;
+        r->headers_in.if_range = NULL;
     }
 
 #if 1

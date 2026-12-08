@@ -16,9 +16,11 @@
 # Tests for ModSecurity module with error_page for a request whose request
 # line nginx did not accept (400, 414): the rules run and log on the error
 # page pass, but their phase 1 and 2 interventions are not enforced, and the
-# client gets nginx's response with the custom error page.  A request whose
-# request line nginx accepted and that it rejected later (no Host header, a
-# "return" in the rewrite phase) is inspected and blocked like any other.
+# client gets nginx's response with the custom error page.  The rules of
+# phases 3 and 4 inspect that response and are enforced as for any other
+# response.  A request whose request line nginx accepted and that it
+# rejected later (no Host header, a "return" in the rewrite phase) is
+# inspected and blocked like any other.
 
 ###############################################################################
 
@@ -97,6 +99,26 @@ http {
             root %%TESTDIR%%/http;
         }
     }
+
+    # a phase 3 rule on the error page response is enforced
+    server {
+        listen       127.0.0.1:8082;
+        server_name  localhost;
+
+        error_page 400 /err.html;
+
+        modsecurity on;
+        modsecurity_rules '
+            SecRuleEngine On
+            SecRule REQUEST_URI "@rx ^$" "id:30,phase:2,deny,status:403,log,msg:\'empty URI\'"
+            SecRule RESPONSE_HEADERS:X-Leak "@contains leak" "id:31,phase:3,deny,status:406,log,msg:\'response rule\'"
+        ';
+
+        location = /err.html {
+            add_header X-Leak leak always;
+            root %%TESTDIR%%/http;
+        }
+    }
 }
 
 EOF
@@ -106,7 +128,7 @@ my $custom_txt = "This is a custom error page.";
 mkdir($t->testdir() . '/http');
 $t->write_file("/http/err.html", $custom_txt);
 
-$t->run()->plan(17);
+$t->run()->plan(21);
 
 ###############################################################################
 
@@ -148,6 +170,14 @@ like(http("DELETE /x Y\r\nHost: localhost\r\n\r\n"),
 like(http("GET /../x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
 	socket => IO::Socket::INET->new('127.0.0.1:' . port(8081))),
 	qr/^HTTP\/1\.1 400 .*$custom_txt/s, 'recursive_error_pages: 400');
+
+# the phase 1 and 2 interventions are not enforced, but a phase 3 rule on
+# the response of the error page is (its own status shows which rule
+# answered)
+
+like(http("GET /../x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+	socket => IO::Socket::INET->new('127.0.0.1:' . port(8082))),
+	qr/^HTTP\/1\.1 406 /, 'rejected request line: phase 3 rule enforced');
 
 # the request line was accepted: a missing Host header is blocked
 
@@ -202,5 +232,10 @@ like($log, qr/id "12".*method \[GET\].*request: "DELETE \/x Y"/,
 like($log, qr/id "12".*request: "DELETE \/x HTTP\/2\.0"/,
 	'unsupported version: logged');
 like($log, qr/id "20".*recursive.*not enforced/, 'recursive_error_pages: logged');
+like($log, qr/id "30".*empty URI.*not enforced.*request: "GET \/\.\.\/x /,
+	'phase 3 server: phase 2 rule not enforced');
+like($log, qr/id "31".*response rule.*request: "GET \/\.\.\/x /,
+	'phase 3 rule: logged');
+unlike($log, qr/id "31".*not enforced/, 'phase 3 rule: enforced, not marked');
 
 ###############################################################################

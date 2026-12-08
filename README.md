@@ -82,10 +82,17 @@ run and log on the error page, but their phase 1 and phase 2 interventions are
 not enforced (the error log line says "not enforced"): the rules see neither
 the URI nor the headers the client sent, and the error page is served as
 configured. This holds even for a phase 1 or phase 2 rule that matches on
-the client address alone, such as an IP block list. A request that nginx
-rejects after it has stored the URI (an invalid host in the request line, an
-invalid or too large header: 400, 494) can still be blocked, with a 403, by
-rules that match only because of what nginx did not read, such as a rule on a
+the client address alone, such as an IP block list. The phase 3 and phase 4
+rules inspect the response nginx sends for such a request, and their
+interventions are enforced as for any other response: a phase 3 rule that
+matches on the client address or on a value set in phase 1 or 2 can still
+replace the error page. With CRS, a custom response rule on the inbound
+anomaly score would do so for every such request, since the rule on a
+missing `Host` header always matches there. A phase 4 rule can only cut the
+response off, as its headers are already sent. A request that nginx rejects
+after it has stored the URI (an invalid host in the request line, an invalid
+or too large header: 400, 494) can still be blocked, with a 403, by rules
+that match only because of what nginx did not read, such as a rule on a
 missing `Host` header.
 
 modsecurity_rules_file

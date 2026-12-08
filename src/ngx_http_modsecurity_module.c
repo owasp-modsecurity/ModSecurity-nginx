@@ -209,8 +209,10 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
          */
         if (strpbrk(intervention.url, "\r\n") != NULL)
         {
-            ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
-                "ModSecurity: the redirect URL contains CR or LF, not redirecting");
+            if (mcf->use_error_log) {
+                ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
+                    "ModSecurity: the redirect URL contains CR or LF, not redirecting");
+            }
             free(intervention.url);
             return r->header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
         }

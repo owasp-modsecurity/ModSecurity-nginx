@@ -43,6 +43,7 @@ http {
         server_name  localhost;
 
         modsecurity on;
+        modsecurity_use_error_log on;
 
         location /phase1 {
             modsecurity_rules '
@@ -92,6 +93,15 @@ http {
                 SecAction "id:7,phase:1,status:302,redirect:/target?x=1#top"
             ';
         }
+
+        location /no-error-log {
+            modsecurity_use_error_log off;
+            error_log %%TESTDIR%%/error-off.log;
+            modsecurity_rules '
+                SecRuleEngine On
+                SecRule ARGS:to "@rx ." "id:8,phase:1,status:302,redirect:http://www.example.com/%{ARGS.to}"
+            ';
+        }
     }
 }
 EOF
@@ -99,7 +109,8 @@ EOF
 $t->write_file("/phase1", "phase 1 content");
 $t->write_file("/phase3", "phase 3 content");
 $t->write_file("/status307", "status 307 content");
-$t->run()->plan(30);
+$t->write_file("/no-error-log", "error log off content");
+$t->run()->plan(45);
 
 ###############################################################################
 
@@ -181,10 +192,30 @@ like(http_get('/phase1?to=again'),
 	qr!^Location: http://www\.example\.com/again\x0d?$!m,
 	'valid redirect after a rejected one');
 
+# Disabling the error log must not disable validation or valid redirects.
+
+for my $case (['CRLF', $crlf], ['CR', $cr], ['LF', $lf]) {
+	my ($name, $value) = @$case;
+	$r = http_get("/no-error-log?to=$value");
+	like($r, qr!^HTTP/1\.1 500 !, "error log off $name - status");
+	unlike($r, qr!^Location:!mi, "error log off $name - no location");
+	unlike($r, qr!^X-Injected:!mi, "error log off $name - no injected header");
+	unlike($r, qr!error log off content!, "error log off $name - content not served");
+}
+
+$r = http_get('/no-error-log?to=again');
+like($r, qr!^HTTP/1\.1 302 !, 'error log off valid redirect - status');
+like($r, qr!^Location: http://www\.example\.com/again\x0d?$!m,
+	'error log off valid redirect - location');
+
 $t->stop();
 
 like($t->read_file('error.log'),
 	qr/ModSecurity: the redirect URL contains CR or LF/,
 	'rejection logged');
+
+unlike($t->read_file('error-off.log'),
+	qr/ModSecurity: the redirect URL contains CR or LF/,
+	'rejection not logged with error log off');
 
 ###############################################################################

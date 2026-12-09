@@ -159,6 +159,21 @@ http {
             proxy_pass http://127.0.0.1:8081;
         }
 
+        location /ep3r/ {
+            modsecurity_rules '
+                SecRule RESPONSE_HEADERS:X-Debug "@streq on" "id:63,phase:3,redirect:/elsewhere"
+            ';
+            error_page 302 /err3r/302.html;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location /err3r/ {
+            modsecurity_rules '
+                SecRule REQUEST_URI "@rx ." "id:64,phase:1,pass,log,msg:ERRLOC-REDIRECT"
+            ';
+            alias %%TESTDIR%%/;
+        }
+
         location /err3/ {
             modsecurity_rules '
                 SecRule REQUEST_URI "@rx ." "id:62,phase:1,pass,log,msg:ERRLOC-PHASE1"
@@ -199,11 +214,12 @@ EOF
 
 $t->write_file('file', 'FILE');
 $t->write_file('403.html', 'CUSTOM 403');
+$t->write_file('302.html', 'CUSTOM 302');
 mkdir($t->testdir() . '/dir');
 $t->write_file('dir/index.php', '');
 
 $t->run();
-$t->plan(27);
+$t->plan(29);
 
 ###############################################################################
 
@@ -305,6 +321,15 @@ like(http_get('/ep3/x?debug=on'), qr/^HTTP.* 403 .*CUSTOM 403/s,
 	'phase 3 deny, error_page into a location with rules');
 unlike($t->read_file('error.log'), qr/ERRLOC-PHASE1/,
 	'phase 3 deny, error_page: no new transaction');
+
+# the same for a phase 3 redirect: the page error_page serves for the 302 does
+# not start a new transaction either
+
+like(http_get('/ep3r/x?debug=on'),
+	qr/^HTTP.* 302 .*^Location: \S*\/elsewhere\r?\n.*CUSTOM 302/ms,
+	'phase 3 redirect, error_page into a location with rules');
+unlike($t->read_file('error.log'), qr/ERRLOC-REDIRECT/,
+	'phase 3 redirect, error_page: no new transaction');
 
 ###############################################################################
 

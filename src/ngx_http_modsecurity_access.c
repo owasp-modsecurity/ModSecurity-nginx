@@ -123,10 +123,6 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
          * body was already read and is inspected again.  The rules both
          * locations inherit are evaluated once in each transaction.
          *
-         * Not ctx->processed: the header filter also sets it for the
-         * response of a subrequest (auth_request) that shares this
-         * transaction.
-         *
          * The old transaction is finished first: its audit log record is
          * written (what it matched without an intervention would be lost
          * otherwise), and it is freed, so that the filters and the log

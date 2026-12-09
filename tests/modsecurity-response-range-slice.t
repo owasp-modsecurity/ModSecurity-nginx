@@ -71,6 +71,12 @@ http {
             proxy_set_header Range $slice_range;
             proxy_cache_valid 200 206 1h;
         }
+
+        location /gone/ {
+            modsecurity on;
+            error_page 404 = /file2;
+            return 404;
+        }
     }
 
     server {
@@ -88,9 +94,10 @@ my $size = 3 * 1024 * 1024;
 my $body = ('x' x 1500000) . 'SECRET-LEAK';
 $body .= 'y' x ($size - length($body));
 $t->write_file('file', $body);
+$t->write_file('file2', $body);
 
 $t->run();
-$t->plan(4);
+$t->plan(7);
 
 ###############################################################################
 
@@ -106,7 +113,22 @@ like($r, qr/^Content-Length: $size\r?$/mi, 'slice: full length');
 my ($got) = $r =~ /\r\n\r\n(.*)/s;
 ok(defined $got && $got eq $body, 'slice: whole body from byte 0');
 
+# error_page into the slice location: the access handler runs there with
+# r->error_page set
+$r = http(<<EOF);
+GET /gone/x HTTP/1.0
+Host: localhost
+Range: bytes=1500000-1500010
+
+EOF
+
+like($r, qr/^HTTP\/1\.1 200/, 'slice after error_page: full response');
+($got) = $r =~ /\r\n\r\n(.*)/s;
+ok(defined $got && $got eq $body, 'slice after error_page: whole body from byte 0');
+
 my $log = $t->read_file('error.log');
-like($log, qr/\[id "911"\]/, 'slice: rule matched');
+like($log, qr/\[id "911"\][^\n]*\[uri "\/file"\]/, 'slice: rule matched');
+like($log, qr/\[id "911"\][^\n]*\[uri "\/gone\/x"\]/,
+	'slice after error_page: rule matched');
 
 ###############################################################################

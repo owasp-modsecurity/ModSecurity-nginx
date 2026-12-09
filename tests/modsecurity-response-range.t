@@ -67,7 +67,7 @@ http {
         }
 
         location /cached/ {
-            proxy_pass http://127.0.0.1:%%PORT_8081%%/;
+            proxy_pass http://127.0.0.1:%%PORT_8081%%/ranges/;
             proxy_cache range;
             proxy_cache_valid 200 1h;
         }
@@ -77,12 +77,26 @@ http {
             proxy_force_ranges on;
         }
 
+        location /proxy/ {
+            proxy_pass http://127.0.0.1:%%PORT_8081%%/ranges/;
+        }
+
+        location /proxyoff/ {
+            proxy_pass http://127.0.0.1:%%PORT_8081%%/ranges/;
+            proxy_set_header Range "";
+            proxy_set_header If-Range "";
+        }
+
         location /bodyoff/ {
             modsecurity_rules 'SecResponseBodyAccess Off';
         }
 
         location /off/ {
             modsecurity off;
+        }
+
+        location /redir/ {
+            try_files /nonexistent /off/file;
         }
     }
 
@@ -92,6 +106,10 @@ http {
 
         location / {
             max_ranges 0;
+        }
+
+        location /ranges/ {
+            alias %%TESTDIR%%/;
         }
     }
 }
@@ -103,13 +121,13 @@ my $body = ('a' x 100) . 'SECRET-LEAK' . ('b' x 100);
 for my $d (qw/inspect bodyoff off/) {
 	mkdir($t->testdir() . "/$d");
 }
-$t->write_file("inspect/$_", $body) for qw/plain before after multi/;
-$t->write_file($_, $body) for qw/cachefile forcefile/;
+$t->write_file("inspect/$_", $body) for qw/plain before after multi ifrange/;
+$t->write_file($_, $body) for qw/cachefile forcefile proxyfile proxyofffile/;
 $t->write_file('bodyoff/file', $body);
 $t->write_file('off/file', $body);
 
 $t->run();
-$t->plan(17);
+$t->plan(25);
 
 ###############################################################################
 
@@ -125,7 +143,8 @@ EOF
 
 sub matched {
 	my ($log, $uri) = @_;
-	return $log =~ /\[id "911"\][^\n]*\[uri "\Q$uri\E"\]/;
+	my @m = $log =~ /\[id "911"\][^\n]*\[uri "\Q$uri\E"\]/g;
+	return scalar @m;
 }
 
 my $r = http_get('/inspect/plain');
@@ -146,6 +165,18 @@ $r = get_range('/inspect/multi', '0-104,105-210');
 like($r, qr/^HTTP\/1\.1 200/, 'multipart range: full response');
 unlike($r, qr/multipart\/byteranges/, 'multipart range: no byteranges');
 
+# Range with a matching If-Range (the HEAD response has no body to match)
+my ($etag) = http_head('/inspect/ifrange') =~ /^ETag: (.*?)\r?$/mi;
+$r = http(<<EOF);
+GET /inspect/ifrange HTTP/1.0
+Host: localhost
+Range: bytes=0-99
+If-Range: $etag
+
+EOF
+like($r, qr/^HTTP\/1\.1 200.*\r\n\r\na{100}SECRET-LEAK/s,
+	'Range with If-Range: full response from byte 0');
+
 # a cached proxied response; the first request fills the cache
 http_get('/cached/cachefile');
 like(get_range('/cached/cachefile', '0-99'), qr/^HTTP\/1\.1 200.*\r\n\r\na{100}SECRET-LEAK/s,
@@ -155,6 +186,13 @@ like(get_range('/cached/cachefile', '0-99'), qr/^HTTP\/1\.1 200.*\r\n\r\na{100}S
 like(get_range('/force/forcefile', '0-99'), qr/^HTTP\/1\.1 200.*\r\n\r\na{100}SECRET-LEAK/s,
 	'proxy_force_ranges: full response from byte 0');
 
+# an uncached proxy_pass forwards the client's Range unless told not to
+like(get_range('/proxy/proxyfile', '0-99'), qr/^HTTP\/1\.1 206/,
+	'uncached proxy: the backend answers 206');
+like(get_range('/proxyoff/proxyofffile', '0-99'),
+	qr/^HTTP\/1\.1 200.*\r\n\r\na{100}SECRET-LEAK/s,
+	'proxy_set_header Range "": full response from byte 0');
+
 # the connector cannot see SecResponseBodyAccess through the C API, so ranges
 # are off in every location with modsecurity on
 like(get_range('/bodyoff/file', '0-99'), qr/^HTTP\/1\.1 200/,
@@ -163,11 +201,20 @@ like(get_range('/bodyoff/file', '0-99'), qr/^HTTP\/1\.1 200/,
 # locations without ModSecurity keep range support
 like(get_range('/off/file', '0-99'), qr/^HTTP\/1\.1 206/, 'off: 206');
 
+# unless the request was redirected there from a location with modsecurity on
+like(get_range('/redir/x', '0-99'), qr/^HTTP\/1\.1 200.*\r\n\r\na{100}SECRET-LEAK/s,
+	'redirected to off: full response from byte 0');
+
 my $log = $t->read_file('error.log');
 ok(matched($log, '/inspect/plain'), 'plain: rule matched');
 ok(matched($log, '/inspect/before'), 'range before the match: rule matched');
 ok(matched($log, '/inspect/after'), 'range after the match: rule matched');
 ok(matched($log, '/inspect/multi'), 'multipart range: rule matched');
-ok(matched($log, '/cached/cachefile'), 'cached: rule matched');
+ok(matched($log, '/inspect/ifrange'), 'Range with If-Range: rule matched');
+is(matched($log, '/cached/cachefile'), 2,
+	'cached: rule matched for the ranged request as well');
+ok(matched($log, '/force/forcefile'), 'proxy_force_ranges: rule matched');
+ok(matched($log, '/proxyoff/proxyofffile'), 'proxy_set_header Range "": rule matched');
+ok(matched($log, '/redir/x'), 'redirected to off: rule matched');
 
 ###############################################################################

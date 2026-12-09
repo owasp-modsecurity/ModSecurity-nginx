@@ -80,10 +80,30 @@ complete response that the library inspects, and no `Accept-Ranges` header is
 sent. The connector cannot see `SecResponseBodyAccess` or
 `SecResponseBodyMimeType`, so this also applies to responses whose body the
 library does not inspect: clients that rely on ranges (video seeking, download
-resume) get the whole response. An uncached `proxy_pass` still forwards the
-client's `Range` and `If-Range`, and the backend may answer `206` itself; add
-`proxy_set_header Range "";` and `proxy_set_header If-Range "";` in locations
-whose responses are inspected.
+resume) get the whole response.
+
+Upstream modules still forward the client's `Range` and `If-Range`, and the
+backend may answer `206` itself: an uncached `proxy_pass`, `fastcgi_pass`,
+`uwsgi_pass` and `scgi_pass` (as `HTTP_RANGE` and `HTTP_IF_RANGE`), and
+`grpc_pass`. So does a cached location that sets
+`proxy_set_header Range $http_range;` to cache ranges. In locations whose
+responses are inspected, do not forward `$http_range`, and stop the client's
+headers:
+
+```nginx
+proxy_set_header Range "";
+proxy_set_header If-Range "";
+
+fastcgi_param HTTP_RANGE "";
+fastcgi_param HTTP_IF_RANGE "";
+# the same with uwsgi_param and scgi_param
+
+grpc_set_header Range "";
+grpc_set_header If-Range "";
+```
+
+nginx inherits each of these directives only into levels that define none of
+their own, so add them next to the existing ones.
 
 modsecurity_rules_file
 ----------------------

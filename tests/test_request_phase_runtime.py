@@ -81,6 +81,7 @@ typedef struct {
     unsigned intervention_triggered:1;
     unsigned request_body_processed:1;
     unsigned intervention_redirect:1;
+    unsigned response_body_processed:1;
 } ngx_http_modsecurity_ctx_t;
 typedef struct { int enable; } ngx_http_modsecurity_conf_t;
 typedef struct { ngx_uint_t satisfy; } ngx_http_core_loc_conf_t;
@@ -123,6 +124,7 @@ struct ngx_http_request_s {
 #define MODSECURITY_CHECK_VERSION(a) (MODSECURITY_VERSION_NUM <= a)
 #define NGX_LOG_ALERT 2
 #define NGX_LOG_ERR 4
+#define NGX_LOG_WARN 5
 #define dd(...) ((void)0)
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; \

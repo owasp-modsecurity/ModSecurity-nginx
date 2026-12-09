@@ -76,13 +76,18 @@ Instead, it now serves solely as an nginx flag to enable or disable the module.
 A request that nginx rejects before the access phase (for example a missing
 `Host` header, or a `return` in the rewrite phase) is inspected when nginx
 serves an `error_page` for it, and the rules can block it there. When nginx
-did not accept the request line itself (an invalid or too long request line,
-an invalid URI, an unsupported HTTP version: 400, 414, 505), the rules still
-run and log on the error page, but their phase 1 and phase 2 interventions are
-not enforced (the error log line says "not enforced"): the rules see neither
-the URI nor the headers the client sent, and the error page is served as
-configured. This holds even for a phase 1 or phase 2 rule that matches on
-the client address alone, such as an IP block list. The phase 3 and phase 4
+did not accept the request line of an HTTP/1.x request itself (an invalid or
+too long request line, an invalid URI, an unsupported HTTP version: 400, 414,
+505), the rules still run and log on the error page, but their phase 1 and
+phase 2 interventions are not enforced (with `modsecurity_use_error_log on`,
+the error log line says "not enforced"): the rules see neither the URI nor
+the headers the client sent, and the error page is served as configured.
+This holds even for a phase 1 or phase 2 rule that matches on the client
+address alone, such as an IP block list. It does not apply to HTTP/2 and
+HTTP/3, where nginx may have read the headers already when it rejects the
+pseudo-headers: there the interventions are enforced, and a request that
+nginx rejected before it stored `:path` gets a 500 before the rules see its
+headers. The phase 3 and phase 4
 rules inspect the response nginx sends for such a request, and their
 interventions are enforced as for any other response: a phase 3 rule that
 matches on the client address or on a value set in phase 1 or 2 can still
@@ -93,7 +98,12 @@ response off, as its headers are already sent. A request that nginx rejects
 after it has stored the URI (an invalid host in the request line, an invalid
 or too large header: 400, 494) can still be blocked, with a 403, by rules
 that match only because of what nginx did not read, such as a rule on a
-missing `Host` header.
+missing `Host` header. When nginx refused the body of an HTTP/1.x request
+(`Content-Length` together with `Transfer-Encoding`, `Transfer-Encoding` on
+HTTP/1.0, an unknown `Transfer-Encoding`, a `TRACE` or `CONNECT` request
+with a body: 400, 405, 501), the body is not read on the error page, and,
+when the module is on where the error page is served, it does not reach the
+error page's target either; the phase 2 rules run without it.
 
 modsecurity_rules_file
 ----------------------

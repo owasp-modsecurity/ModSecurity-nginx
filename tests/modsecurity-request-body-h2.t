@@ -92,6 +92,21 @@ http {
             proxy_pass http://127.0.0.1:8081;
         }
 
+        # an internal redirect, as on an error_page pass
+        location = /internalbody {
+            error_page 404 = @internalbody;
+            return 404;
+        }
+
+        location @internalbody {
+            modsecurity_rules '
+                SecRuleEngine On
+                SecRequestBodyAccess On
+                SecRule REQUEST_BODY "@rx BAD BODY" "id:51,phase:request,deny,log,status:403"
+            ';
+            proxy_pass http://127.0.0.1:8081;
+        }
+
         location = /auth {
             return 200;
         }
@@ -111,7 +126,7 @@ EOF
 
 $t->run();
 
-$t->plan(36);
+$t->plan(37);
 
 ###############################################################################
 
@@ -220,5 +235,23 @@ $frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
 like($frame->{data}, qr/TEST-OK-IF-YOU-SEE-THIS/, "POST with auth_request (request size > client_header_buffer_size), no preread");
 
 }
+
+# before nginx 1.31.0, nginx accepts a Transfer-Encoding header over HTTP/2
+# and reads the body by its Content-Length: the body is inspected, also on
+# an internal redirect (since 1.31.0, nginx rejects the request with 400)
+
+$s = Test::Nginx::HTTP2->new();
+$sid = $s->new_stream({ headers => [
+	{ name => ':method', value => 'POST' },
+	{ name => ':scheme', value => 'http' },
+	{ name => ':path', value => '/internalbody' },
+	{ name => ':authority', value => 'localhost' },
+	{ name => 'content-length', value => '13' },
+	{ name => 'transfer-encoding', value => 'chunked' }], 'body_more' => 1 });
+$s->h2_body('VERY BAD BODY');
+$frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
+($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
+is($frame->{headers}->{':status'}, $t->has_version('1.31.0') ? 400 : 403,
+	'Transfer-Encoding with Content-Length: body inspected');
 
 ###############################################################################

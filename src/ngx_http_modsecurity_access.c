@@ -95,18 +95,96 @@ ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
  * nginx stores r->unparsed_uri only once it has accepted the request line,
  * and it is never empty then: an absolute URI with an empty path keeps the
  * "/".  r->http_protocol is no sign of it: nginx sets it before it checks
- * the URI.  HTTP/2 and HTTP/3 have no r->request_start.  For such a request
- * the phases run only through an internal redirect: r->internal, not
- * r->error_page, which nginx does not set with recursive_error_pages.  A
- * request that nginx rejects after it has stored the URI (an invalid host
- * in the request line, no Host header, an invalid or too large header: 400,
- * 494) is inspected and blocked as any other.
+ * the URI.  For such a request the phases run only through an internal
+ * redirect: r->internal, not r->error_page, which nginx does not set with
+ * recursive_error_pages.  A request that nginx rejects after it has stored
+ * the URI (an invalid host in the request line, no Host header, an invalid
+ * or too large header: 400, 494) is inspected and blocked as any other.
+ *
+ * HTTP/2 and HTTP/3 have no r->request_start, and their interventions stay
+ * enforced: nginx may have read the headers of a request whose
+ * pseudo-headers it rejects, and an error_page to a proxied URI would pass
+ * them on.
  */
 static ngx_uint_t
 ngx_http_modsecurity_request_line_rejected(ngx_http_request_t *r)
 {
     return r->internal && r->request_start != NULL
            && r->unparsed_uri.len == 0;
+}
+
+
+/*
+ * nginx refused the body of an HTTP/1.x request after it had parsed its
+ * Content-Length, in ngx_http_process_request_header(): its framing (a
+ * Content-Length together with Transfer-Encoding, Transfer-Encoding on
+ * HTTP/1.0: 400; an unknown Transfer-Encoding: 501), or the request itself
+ * (TRACE: 405; CONNECT with a body: 405 unless the tunnel module allows
+ * it, 400 then since nginx 1.31.3), whether its body comes by
+ * Content-Length or chunked.  It serves the error_page of such a request
+ * without discarding the body
+ * (ngx_http_special_response_handler() does so only when there is no
+ * error_page), and r->headers_in.content_length_n still holds the length
+ * it has refused: reading that body would wait, with no response, until
+ * client_body_timeout, for a body the client may never send in that form.
+ *
+ * An HTTP/1.x request with a Transfer-Encoding nginx accepts is chunked:
+ * r->headers_in.transfer_encoding without r->headers_in.chunked is left
+ * only by these requests, and by those that nginx rejected before it
+ * checked Transfer-Encoding (no Host header, an invalid Content-Length, a
+ * bad header line), which have no length to read.  Not so before nginx
+ * 1.17.9, which accepts "Transfer-Encoding: identity".  The method is
+ * taken from the request line, as an error_page to a URI changes r->method
+ * to GET; nginx refuses TRACE in every version, and CONNECT since 1.21.1
+ * (before, it serves it as any other method).  The body of a CONNECT that
+ * nginx 1.31.0 to 1.31.2 accepts through the tunnel module is dropped too
+ * on an internal redirect: it is not passed on uninspected.  HTTP/2 and
+ * HTTP/3 frame the body themselves, and before nginx 1.31.0 they accept a
+ * Transfer-Encoding header and read the body by its Content-Length: keep
+ * reading the body there.
+ */
+static ngx_uint_t
+ngx_http_modsecurity_body_refused(ngx_http_request_t *r)
+{
+    ngx_str_t         line;
+    ngx_table_elt_t  *te;
+
+    if (!r->internal || r->http_version > NGX_HTTP_VERSION_11) {
+        return 0;
+    }
+
+    te = r->headers_in.transfer_encoding;
+
+    if (te != NULL && !r->headers_in.chunked
+#if defined(nginx_version) && nginx_version < 1017009
+        && !(te->value.len == 8
+             && ngx_strncasecmp(te->value.data, (u_char *) "identity", 8)
+                == 0)
+#endif
+       )
+    {
+        return 1;
+    }
+
+    if ((r->headers_in.content_length_n <= 0 && !r->headers_in.chunked)
+        || r->request_start == NULL || r->http_protocol.len == 0)
+    {
+        return 0;
+    }
+
+    line = r->request_line;
+
+    if (line.len > 6 && ngx_strncmp(line.data, "TRACE ", 6) == 0) {
+        return 1;
+    }
+
+#if defined(nginx_version) && nginx_version >= 1021001
+    if (line.len > 8 && ngx_strncmp(line.data, "CONNECT ", 8) == 0) {
+        return 1;
+    }
+#endif
+
+    return 0;
 }
 
 
@@ -432,6 +510,39 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
+    if (!ctx->body_requested
+        && r->request_body == NULL && !r->discard_body
+        && ngx_http_modsecurity_body_refused(r))
+    {
+        /*
+         * Drop the length of the body nginx refused, so that neither this
+         * module nor the error_page target reads a body by it: a proxied
+         * named location would send the refused Content-Length upstream,
+         * with a body that may never come.  The rules of phase 2 run
+         * without a body.  ngx_http_discard_request_body() is no help: it
+         * keeps r->headers_in.content_length_n until it has read the body.
+         * This is done before the checks below, so that it also covers a
+         * further error_page pass (recursive_error_pages) after an
+         * intervention.  Only while nobody has read the body or discards
+         * it: nginx discards it by content_length_n (the 413 of
+         * client_max_body_size on a recursive error_page pass), and a body
+         * already read keeps the length it was read with.
+         *
+         * As nginx does when it serves no error_page, no "100 Continue" is
+         * sent.  The connection is not kept alive, and the lingering close
+         * reads and drops what the client still sends, instead of a reset
+         * over the unread body: this overrides nginx, which does not linger
+         * after a 400 (ngx_http_special_response_handler()).
+         */
+        ctx->body_requested = 1;
+        r->expect_tested = 1;
+        r->keepalive = 0;
+        r->headers_in.content_length = NULL;
+        r->headers_in.content_length_n = -1;
+        r->headers_in.chunked = 0;
+        r->lingering_close = 1;
+    }
+
     if (ctx->request_body_processed) {
         // should we use r->internal or r->filter_finalize?
         return NGX_DECLINED;
@@ -531,7 +642,10 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
              * ngx_http_read_client_request_body() returns NGX_OK without
              * allocating r->request_body while nginx is already discarding
              * the body (r->discard_body), e.g. when the error_page of a 413
-             * raised on Content-Length is processed. Nothing to inspect.
+             * raised on Content-Length is processed; nor is there a body
+             * once this module has dropped the length of a body nginx
+             * refused (ngx_http_modsecurity_body_refused()).  Nothing to
+             * inspect.
              */
             dd("request body is being discarded, nothing to inspect.");
 

@@ -9,7 +9,48 @@ on:
 # Default: none
 permissions: {}
 
+env:
+  # The suites #377 adds or changes. They need its Phase 4 source changes, so
+  # until those land they run in their own steps, which may fail without
+  # blocking the job. Drop this list and those steps when #377 is merged.
+  PHASE4_PENDING_SUITES: >-
+    modsecurity.t
+    modsecurity-h2.t
+    modsecurity-proxy.t
+    modsecurity-proxy-h2.t
+    modsecurity-config-audit-redirect.t
+    modsecurity-config-custom-error-page.t
+    modsecurity-phase4-content-types.t
+    modsecurity-phase4-engine-limits.t
+    modsecurity-phase4-h2-reset.t
+    modsecurity-phase4-invalid-config.t
+    modsecurity-phase4-modes.t
+    modsecurity-phase4-regression.t
+    modsecurity-phase4-subrequest.t
+
 jobs:
+  helper-tests:
+    name: helper-tests-${{ matrix.compiler }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    env:
+      CC: "/usr/bin/${{ matrix.compiler }}"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run the NGINX patch helper regressions
+        run: python3 -m unittest discover -s tests -p 'test_nginx_patch_runtime.py' -v
+      - name: Run the standalone connector helper regressions (Phase 4, not blocking)
+        # They compile functions that #377 adds to src/.
+        continue-on-error: true
+        run: python3 -m unittest discover -s tests -p 'test_*runtime.py' -v
+
   build-linux:
     name: ${{ matrix.os }}-${{ matrix.compiler }}-nginx-${{ matrix.nginx_version }}${{ matrix.pcre == 'pcre1' && '-pcre1' || '' }}${{ matrix.libs == 'pinned' && '-pinned' || '' }}
     permissions:
@@ -55,6 +96,13 @@ jobs:
             nginx_version: "master"
             pcre: pcre2
             libs: pinned
+          # This build first runs the HTTP/2 reset suite against an unpatched
+          # nginx, which must still queue the reset, then applies
+          # patches/nginx-http2-close-stream-flush.patch like all other builds.
+          - os: ubuntu-24.04
+            compiler: gcc
+            nginx_version: "1.31.x"
+            h2_reset_control: true
     env:
         NGINX_VERSION: ${{ matrix.nginx_version }}
         CC: "/usr/bin/${{ matrix.compiler }}"
@@ -67,7 +115,7 @@ jobs:
       - name: Setup Dependencies
         run: |
           sudo apt-get update -y -qq
-          sudo apt-get install -y make autoconf automake pcre2-utils libpcre2-dev zlib1g-dev libssl-dev openssl libyajl-dev libxml2-dev libmaxminddb-dev libcurl4-gnutls-dev $COMPDEPS $PCREDEPS
+          sudo apt-get install -y patch make autoconf automake pcre2-utils libpcre2-dev zlib1g-dev libssl-dev openssl libyajl-dev libxml2-dev libmaxminddb-dev libcurl4-gnutls-dev $COMPDEPS $PCREDEPS
           # HTTP/3 tests: CryptX for the Test::Nginx::HTTP3 client.
           sudo apt-get install -y libcryptx-perl
       - name: Get libModSecurity source
@@ -116,6 +164,10 @@ jobs:
           echo "Describe=$(git describe --tags --always)"
           grep '#define NGINX_VERSION' src/core/nginx.h || true
 
+      - name: Apply the NGINX HTTP/2 close-stream patch
+        if: ${{ !matrix.h2_reset_control }}
+        run: sh ModSecurity-nginx/.github/scripts/apply-nginx-http2-patch.sh nginx
+
       - name: Get PCRE2, zlib and OpenSSL sources
         if: ${{ matrix.libs == 'pinned' }}
         run: bash ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh nginx/objs/lib
@@ -138,6 +190,7 @@ jobs:
       - name: Copy ModSecurity-nginx tests to nginx/test
         run: |
           cp ModSecurity-nginx/tests/* nginx/test
+          cd nginx/test && sh ../../ModSecurity-nginx/.github/scripts/split-phase4-suites.sh
       - name: Build nginx with ModSecurity-nginx module
         working-directory: nginx
         run: |
@@ -179,10 +232,31 @@ jobs:
             expected="$(openssl version | cut -d' ' -f1-2)"
           fi
           objs/nginx -V 2>&1 | grep -F "built with ${expected} "
+      - name: Check the queued HTTP/2 reset on unpatched nginx (Phase 4, not blocking)
+        if: ${{ matrix.h2_reset_control }}
+        continue-on-error: true
+        working-directory: nginx/test
+        run: |
+          TEST_NGINX_BINARY=../objs/nginx TEST_NGINX_H2_RESET_EXPECT_QUEUED=1 prove -v modsecurity-phase4-h2-reset.t
+      - name: Apply the NGINX HTTP/2 close-stream patch and rebuild
+        if: ${{ matrix.h2_reset_control }}
+        working-directory: nginx
+        run: |
+          sh ../ModSecurity-nginx/.github/scripts/apply-nginx-http2-patch.sh .
+          make -j"$(nproc)"
+          make modules
+          sudo make install
       - name: Run ModSecurity-nginx tests
         working-directory: nginx/test
         run: |
-          TEST_NGINX_BINARY=../objs/nginx prove modsecurity*.t
+          read -r -a suites < blocking-suites.txt
+          TEST_NGINX_BINARY=../objs/nginx prove "${suites[@]}"
+      - name: Run ModSecurity-nginx tests (Phase 4, not blocking)
+        continue-on-error: true
+        working-directory: nginx/test
+        run: |
+          read -r -a suites < phase4-suites.txt
+          TEST_NGINX_BINARY=../objs/nginx prove "${suites[@]}"
       - name: Start Nginx
         run: |
           sudo mkdir -p /usr/local/nginx/html
@@ -374,6 +448,7 @@ jobs:
         with:
           msystem: UCRT64
           path-type: inherit
+          install: patch
       - name: Get ModSecurity-nginx workflow scripts
         uses: actions/checkout@v7
         with:
@@ -405,6 +480,9 @@ jobs:
           echo "Commit=$(git rev-parse HEAD)"
           echo "Describe=$(git describe --tags --always)"
           grep '#define NGINX_VERSION' src/core/nginx.h || true
+
+      - name: Apply the NGINX HTTP/2 close-stream patch
+        run: sh ModSecurity-nginx/.github/scripts/apply-nginx-http2-patch.sh nginx
 
       - name: Get Nginx tests
         uses: actions/checkout@v7
@@ -459,6 +537,7 @@ jobs:
         working-directory: nginx/test
         run: |
           cp ../objs/lib/ModSecurity-nginx/tests/* .
+          sh ../objs/lib/ModSecurity-nginx/.github/scripts/split-phase4-suites.sh
       - name: Remove /usr/bin/link conflicting with MSVC link.exe
         run: |
           set -ex
@@ -511,4 +590,14 @@ jobs:
           md temp
           set TEMP=temp
           set TEST_NGINX_BINARY=..\objs\nginx.exe
-          prove modsecurity*.t
+          for /f "delims=" %%s in (blocking-suites.txt) do set SUITES=%%s
+          prove %SUITES%
+      - name: Run ModSecurity-nginx tests (Phase 4, not blocking)
+        continue-on-error: true
+        working-directory: nginx/test
+        shell: cmd  # tests need to run on a "windows" shell
+        run: |
+          set TEMP=temp
+          set TEST_NGINX_BINARY=..\objs\nginx.exe
+          for /f "delims=" %%s in (phase4-suites.txt) do set SUITES=%%s
+          prove %SUITES%

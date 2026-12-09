@@ -22,6 +22,7 @@ use warnings;
 use strict;
 
 use Test::More;
+use IO::Select;
 use Socket qw/ CRLF /;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
@@ -114,8 +115,9 @@ $t->plan(3);
 
 ###############################################################################
 
-# the body arrives late, so nginx is still discarding it (r->discard_body)
-# when the access phase runs for the error page
+# the body is sent only after the error page has been answered, so nginx
+# is still discarding it (r->discard_body) when the access phase runs for
+# the error page, however slow nginx is
 
 like(http_too_large('try_files'), qr/^HTTP.*413.*SEE-THIS/s,
 	'413 error page, try_files fallback');
@@ -128,15 +130,45 @@ like(http_too_large('recursive'), qr/^HTTP.*413.*SEE-THIS/s,
 
 sub http_too_large {
 	my ($host) = @_;
+	my ($reply, $buf) = ('', '');
 
-	return http(
+	local $SIG{PIPE} = 'IGNORE';
+
+	my $s = http(
 		'POST /upload HTTP/1.1' . CRLF
 		. "Host: $host" . CRLF
 		. 'Connection: close' . CRLF
 		. 'Content-Length: 17' . CRLF . CRLF,
-		sleep => 0.2,
-		body => 'x' x 17
-	);
+		start => 1
+	) or return undef;
+
+	# read the error page, then send the body: without the body, nginx
+	# keeps the connection open for lingering_timeout; with no error page,
+	# the body is not sent, so a pass always comes from the discarding path
+
+	my $sel = IO::Select->new($s);
+	while ($reply !~ /SEE-THIS/ && $sel->can_read(5)) {
+		last unless $s->sysread($buf, 4096);
+		$reply .= $buf;
+	}
+
+	if ($reply !~ /SEE-THIS/) {
+		$s->close();
+		log_in($reply);
+		return $reply;
+	}
+
+	$s->syswrite('x' x 17);
+
+	while ($sel->can_read(5)) {
+		last unless $s->sysread($buf, 4096);
+		$reply .= $buf;
+	}
+
+	$s->close();
+
+	log_in($reply);
+	return $reply;
 }
 
 ###############################################################################

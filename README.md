@@ -215,13 +215,22 @@ Turns on or off ModSecurity error log functionality.
 
 ## Compressed responses
 
-The connector does not decompress response bodies. When a response has a
-`Content-Encoding` other than `identity`, for example from a backend that
-compresses its output, a `gzip_static` file or a cache entry stored
-compressed, its body is not passed to libmodsecurity, so `RESPONSE_BODY` rules
-do not see it. The connector logs this once per request at `info` level.
-Responses that nginx's own gzip filter compresses are not affected: the
-connector sees them before that filter.
+The connector does not decompress response bodies. When a response's
+`Content-Encoding` names a compression coding (`gzip`, `x-gzip`, `deflate`,
+`br`, `zstd`, `compress` or `x-compress`, also as one element of a list), its
+body is not passed to libmodsecurity. Examples are a backend that compresses
+its output, a `gzip_static` file, `add_header Content-Encoding` on a
+pre-compressed file and a cache entry stored compressed. For these responses:
+
+- `RESPONSE_BODY` rules do not see the body; phase 4 runs with an empty body;
+- `SecResponseBodyLimit` and `SecResponseBodyLimitAction` do not apply;
+- the audit log has no response body (part E).
+
+The connector logs this once per request at `info` level, after phase 3, for
+responses that have a body. Other `Content-Encoding` values, such as
+`identity` or `none`, are inspected as before. Responses that nginx's own gzip
+filter compresses are not affected: the connector sees them before that
+filter.
 
 To have proxied responses inspected, keep the backend from compressing them in
 the locations you inspect:
@@ -235,18 +244,21 @@ location / {
 ```
 
 This does not change compression towards the client, because nginx's gzip
-filter decides from the client's own `Accept-Encoding`. For `grpc_pass`, use
-`grpc_set_header Accept-Encoding "";`. It does not help for `gzip_static`
-files or cache entries that already hold compressed content. ModSecurity v2
-had `SecDisableBackendCompression` for the proxy case; libmodsecurity v3 does
-not support that directive.
+filter decides from the client's own `Accept-Encoding`. It does not help for
+`gzip_static` files, pre-compressed files or cache entries that already hold
+compressed content. gRPC message compression (`grpc-encoding`) is not covered
+either. ModSecurity v2 had `SecDisableBackendCompression` for the proxy case;
+libmodsecurity v3 does not support that directive.
 
-To refuse encoded responses instead of passing them on uninspected, use a
-phase 3 rule:
+To refuse compressed responses instead of passing them on uninspected, use a
+phase 3 rule. It leaves out `HEAD` requests and `304` responses, which have no
+body:
 
 ```
-SecRule RESPONSE_HEADERS:Content-Encoding "!@rx ^(?:identity)?$" \
-    "id:1000,phase:3,t:lowercase,deny,status:502,log,msg:'Encoded response body not inspected'"
+SecRule RESPONSE_HEADERS:Content-Encoding "@rx (?:^|,)[ \t]*(?:x-gzip|gzip|deflate|br|zstd|x-compress|compress)[ \t]*(?:,|$)" \
+    "id:1000,phase:3,t:lowercase,deny,status:502,log,msg:'Compressed response body not inspected',chain"
+    SecRule REQUEST_METHOD "!@streq HEAD" "chain"
+        SecRule RESPONSE_STATUS "!@streq 304"
 ```
 
 # Contributing

@@ -22,6 +22,7 @@ use warnings;
 use strict;
 
 use Test::More;
+use IO::Compress::Gzip qw(gzip);
 use IO::Uncompress::Gunzip qw(gunzip);
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
@@ -81,6 +82,22 @@ http {
             proxy_pass http://127.0.0.1:%%PORT_8081%%/identity/;
         }
 
+        location /none/ {
+            proxy_pass http://127.0.0.1:%%PORT_8081%%/none/;
+        }
+
+        location /dup/ {
+            proxy_pass http://127.0.0.1:%%PORT_8081%%/dup/;
+        }
+
+        location /static/ {
+            add_header Content-Encoding gzip;
+        }
+
+        location /upper/ {
+            add_header Content-Encoding GZIP;
+        }
+
         location /strip/ {
             gzip on;
             gzip_types text/plain;
@@ -92,9 +109,20 @@ http {
 
         location /failclosed/ {
             modsecurity_rules '
-                SecRule RESPONSE_HEADERS:Content-Encoding "!@rx ^(?:identity)?$" "id:912,phase:3,t:lowercase,deny,status:502,log"
+                SecRule RESPONSE_HEADERS:Content-Encoding "@rx (?:^|,)[ \t]*(?:x-gzip|gzip|deflate|br|zstd|x-compress|compress)[ \t]*(?:,|$)" "id:912,phase:3,t:lowercase,deny,status:502,log,chain"
+                SecRule REQUEST_METHOD "!@streq HEAD" "chain"
+                SecRule RESPONSE_STATUS "!@streq 304"
             ';
             proxy_pass http://127.0.0.1:%%PORT_8081%%/;
+        }
+
+        location /fcstatic/ {
+            add_header Content-Encoding gzip;
+            modsecurity_rules '
+                SecRule RESPONSE_HEADERS:Content-Encoding "@rx (?:^|,)[ \t]*(?:x-gzip|gzip|deflate|br|zstd|x-compress|compress)[ \t]*(?:,|$)" "id:914,phase:3,t:lowercase,deny,status:502,log,chain"
+                SecRule REQUEST_METHOD "!@streq HEAD" "chain"
+                SecRule RESPONSE_STATUS "!@streq 304"
+            ';
         }
     }
 
@@ -111,6 +139,18 @@ http {
         }
 
         location /identity/ {
+            gzip off;
+            add_header Content-Encoding Identity;
+        }
+
+        location /none/ {
+            gzip off;
+            add_header Content-Encoding none;
+        }
+
+        location /dup/ {
+            gzip off;
+            add_header Content-Encoding gzip;
             add_header Content-Encoding identity;
         }
     }
@@ -118,26 +158,39 @@ http {
 EOF
 
 my $body = ('a' x 100) . 'SECRET-LEAK' . ('b' x 100);
+my $gz;
+gzip(\$body => \$gz);
 
-mkdir($t->testdir() . '/identity');
-$t->write_file('page', $body);
-$t->write_file('identity/page', $body);
+for my $d (qw/identity none dup static upper fcstatic/) {
+	mkdir($t->testdir() . "/$d");
+}
+$t->write_file($_, $body) for qw(page identity/page none/page);
+$t->write_file($_, $gz) for qw(dup/page static/page upper/page fcstatic/page);
 
 $t->run();
-$t->plan(15);
+$t->plan(30);
 
 ###############################################################################
 
 sub get {
-	my ($uri, $gzip) = @_;
+	my ($uri, $gzip, $method, $extra) = @_;
 	my $ae = $gzip ? "Accept-Encoding: gzip\r\n" : '';
-	return http("GET $uri HTTP/1.0\r\nHost: localhost\r\n$ae\r\n");
+	$method //= 'GET';
+	$extra //= '';
+	return http("$method $uri HTTP/1.0\r\nHost: localhost\r\n$ae$extra\r\n");
 }
 
 sub resp_body {
 	my ($r) = @_;
 	my ($b) = $r =~ /\r\n\r\n(.*)/s;
 	return $b;
+}
+
+sub gunzipped {
+	my ($r) = @_;
+	my ($in, $out) = (resp_body($r), '');
+	gunzip(\$in => \$out);
+	return $out;
 }
 
 sub matched {
@@ -147,7 +200,7 @@ sub matched {
 
 sub skipped {
 	my ($log, $uri) = @_;
-	my @l = $log =~ /ModSecurity: response body not inspected, Content-Encoding is "gzip"[^\n]*request: "GET \Q$uri\E /g;
+	my @l = $log =~ /ModSecurity: response body not inspected, Content-Encoding is "[^"]*"[^\n]*request: "[A-Z]+ \Q$uri\E /g;
 	return scalar @l;
 }
 
@@ -155,20 +208,44 @@ like(get('/plain/page'), qr/^HTTP.*200.*SECRET-LEAK/s, 'plain: delivered');
 
 my $r = get('/gz/page', 1);
 like($r, qr/^Content-Encoding: gzip/mi, 'gzip: encoded response passed on');
-my ($in, $out) = (resp_body($r), '');
-gunzip(\$in => \$out);
-is($out, $body, 'gzip: body unchanged');
+is(gunzipped($r), $body, 'gzip: body unchanged');
 
-like(get('/identity/page'), qr/^Content-Encoding: identity.*SECRET-LEAK/ms,
-	'identity: delivered');
+like(get('/identity/page'), qr/^Content-Encoding: Identity.*SECRET-LEAK/ms,
+	'Identity: delivered');
+like(get('/none/page'), qr/^Content-Encoding: none.*SECRET-LEAK/ms,
+	'unknown coding: delivered');
+
+# add_header on a pre-compressed file: not in headers_out.content_encoding
+$r = get('/static/page');
+like($r, qr/^Content-Encoding: gzip/mi, 'add_header: encoded response passed on');
+my ($lm) = $r =~ /^Last-Modified: (.*?)\r?$/mi;
+is(gunzipped(get('/upper/page')), $body, 'add_header GZIP: body unchanged');
+
+# a backend that sends gzip, then identity
+$r = get('/dup/page');
+like($r, qr/^Content-Encoding: gzip.*^Content-Encoding: identity/ms,
+	'two Content-Encoding headers: both passed on');
+
+# no body, no log line
+like(get('/static/page', 0, 'HEAD'), qr/^HTTP.*200/, 'add_header: HEAD');
+like(get('/static/page', 0, 'GET', "If-Modified-Since: $lm\r\n"), qr/^HTTP.*304/,
+	'add_header: 304');
 
 $r = get('/strip/page', 1);
 like($r, qr/^Content-Encoding: gzip/mi, 'stripped Accept-Encoding: client still gets gzip');
 
-like(get('/failclosed/page', 1), qr/^HTTP.*502/, 'phase 3 rule: encoded response refused');
-like(get('/failclosed/page'), qr/^HTTP.*200/, 'phase 3 rule: plain response passed');
+like(get('/failclosed/page', 1), qr/^HTTP.*502/, 'phase 3 rule: gzip refused');
+like(get('/failclosed/page'), qr/^HTTP.*200/, 'phase 3 rule: plain passed');
 like(get('/failclosed/identity/page'), qr/^HTTP.*200/,
-	'phase 3 rule: identity response passed');
+	'phase 3 rule: Identity passed');
+like(get('/failclosed/none/page'), qr/^HTTP.*200/,
+	'phase 3 rule: unknown coding passed');
+like(get('/fcstatic/page'), qr/^HTTP.*502/, 'phase 3 rule: add_header gzip refused');
+$r = get('/fcstatic/page', 0, 'HEAD');
+like($r, qr/^HTTP.*200/, 'phase 3 rule: HEAD passed');
+($lm) = $r =~ /^Last-Modified: (.*?)\r?$/mi;
+like(get('/fcstatic/page', 0, 'GET', "If-Modified-Since: $lm\r\n"), qr/^HTTP.*304/,
+	'phase 3 rule: 304 passed');
 
 my $log = $t->read_file('error.log');
 ok(matched($log, 911, '/plain/page'), 'plain: rule matched');
@@ -177,8 +254,14 @@ is(skipped($log, '/gz/page'), 1, 'gzip: logged once as not inspected');
 unlike($t->read_file('debug-gz.log'), qr/Appending response body/,
 	'gzip: body not appended');
 ok(matched($log, 913, '/gz/page'), 'gzip: phase 4 still runs');
-ok(matched($log, 911, '/identity/page'), 'identity: rule matched');
+ok(matched($log, 911, '/identity/page'), 'Identity: rule matched');
+ok(matched($log, 911, '/none/page') && !skipped($log, '/none/page'),
+	'unknown coding: inspected');
+is(skipped($log, '/static/page'), 1, 'add_header: logged once, not for HEAD or 304');
+is(skipped($log, '/upper/page'), 1, 'add_header GZIP: logged once');
+is(skipped($log, '/dup/page'), 1, 'two Content-Encoding headers: logged once');
 ok(matched($log, 911, '/strip/page') && !skipped($log, '/strip/page'),
 	'stripped Accept-Encoding: inspected');
+is(skipped($log, '/failclosed/page'), 0, 'phase 3 rule: refused response not logged');
 
 ###############################################################################

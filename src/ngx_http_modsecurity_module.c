@@ -548,6 +548,13 @@ char *ngx_conf_set_transaction_id(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
 }
 
 
+static ngx_conf_enum_t ngx_http_modsecurity_early_hints[] = {
+    { ngx_string("drop"), NGX_HTTP_MODSECURITY_EARLY_HINTS_DROP },
+    { ngx_string("pass"), NGX_HTTP_MODSECURITY_EARLY_HINTS_PASS },
+    { ngx_null_string, 0 }
+};
+
+
 static ngx_command_t ngx_http_modsecurity_commands[] =  {
   {
     ngx_string("modsecurity"),
@@ -596,6 +603,14 @@ static ngx_command_t ngx_http_modsecurity_commands[] =  {
     NGX_HTTP_LOC_CONF_OFFSET,
     offsetof(ngx_http_modsecurity_conf_t, use_error_log),
     NULL
+  },
+  {
+    ngx_string("modsecurity_early_hints"),
+    NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
+    ngx_conf_set_enum_slot,
+    NGX_HTTP_LOC_CONF_OFFSET,
+    offsetof(ngx_http_modsecurity_conf_t, early_hints),
+    &ngx_http_modsecurity_early_hints
   },
   ngx_null_command
 };
@@ -792,6 +807,7 @@ ngx_http_modsecurity_create_conf(ngx_conf_t *cf)
     conf->pool = cf->pool;
     conf->transaction_id = NGX_CONF_UNSET_PTR;
     conf->use_error_log = NGX_CONF_UNSET;
+    conf->early_hints = NGX_CONF_UNSET_UINT;
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     conf->sanity_checks_enabled = NGX_CONF_UNSET;
 #endif
@@ -832,6 +848,8 @@ ngx_http_modsecurity_merge_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(c->enable, p->enable, 0);
     ngx_conf_merge_ptr_value(c->transaction_id, p->transaction_id, NULL);
     ngx_conf_merge_value(c->use_error_log, p->use_error_log, 1);
+    ngx_conf_merge_uint_value(c->early_hints, p->early_hints,
+                              NGX_HTTP_MODSECURITY_EARLY_HINTS_DROP);
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     ngx_conf_merge_value(c->sanity_checks_enabled, p->sanity_checks_enabled, 0);
 #endif

@@ -213,6 +213,43 @@ modsecurity_use_error_log
 
 Turns on or off ModSecurity error log functionality.
 
+modsecurity_early_hints
+-----------------------
+**syntax:** *modsecurity_early_hints drop | pass*
+
+**context:** *http, server, location*
+
+**default:** *drop*
+
+Sets what happens to a `103 Early Hints` response that a proxied server
+sends before its final response (nginx 1.29.0 or later, with nginx's
+`early_hints` directive enabled). nginx sends the headers of a 103 to the
+client before the final response arrives, and ModSecurity never sees
+them: phase 3 (`RESPONSE_HEADERS`) inspects the final response only, and
+the 103 headers are not in the audit log.
+
+- `drop`: the 103 is not forwarded. The final response is not affected.
+  With `modsecurity on`, this turns Early Hints off for the location.
+- `pass`: the 103 is forwarded to the client uninspected, as nginx does
+  without ModSecurity. Any header the proxied server puts into a 103 then
+  reaches the client past the rules and the audit log. Set it only if the
+  proxied server is trusted to send nothing in a 103 that the rules would
+  block.
+
+The setting applies whenever the request has a ModSecurity transaction,
+so `drop` also drops the 103 under `SecRuleEngine DetectionOnly` and
+`SecRuleEngine Off`: the connector cannot read the rule engine state,
+which `ctl:ruleEngine` can change per request. Set `pass` explicitly
+where you want Early Hints with these modes. A request without a
+transaction (`modsecurity off` in the location where it started)
+forwards the 103 as usual. After an internal redirect (`try_files`,
+`error_page`, `X-Accel-Redirect`) the request keeps its transaction, and
+the `modsecurity_early_hints` setting of the location that proxies the
+request applies, even if that location has `modsecurity off`.
+
+On nginx versions before 1.29.0 the directive is accepted and has no
+effect.
+
 # Contributing
 
 As an open source project we invite (and encourage) anyone from the community to contribute to our project. This may take the form of: new

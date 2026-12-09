@@ -24,6 +24,11 @@
 #include "ngx_http_modsecurity_common.h"
 
 static ngx_http_output_header_filter_pt ngx_http_next_header_filter;
+#if defined(nginx_version) && nginx_version >= 1029000
+static ngx_http_output_header_filter_pt ngx_http_next_early_hints_filter;
+
+static ngx_int_t ngx_http_modsecurity_early_hints_filter(ngx_http_request_t *r);
+#endif
 
 static ngx_int_t ngx_http_modsecurity_resolv_header_server(ngx_http_request_t *r, ngx_str_t name, off_t offset);
 static ngx_int_t ngx_http_modsecurity_resolv_header_date(ngx_http_request_t *r, ngx_str_t name, off_t offset);
@@ -668,8 +673,60 @@ ngx_http_modsecurity_header_filter_init(void)
     ngx_http_next_header_filter = ngx_http_top_header_filter;
     ngx_http_top_header_filter = ngx_http_modsecurity_header_filter;
 
+#if defined(nginx_version) && nginx_version >= 1029000
+    ngx_http_next_early_hints_filter = ngx_http_top_early_hints_filter;
+    ngx_http_top_early_hints_filter = ngx_http_modsecurity_early_hints_filter;
+#endif
+
     return NGX_OK;
 }
+
+
+#if defined(nginx_version) && nginx_version >= 1029000
+/*
+ * A 103 (Early Hints) response leaves nginx through its own filter chain,
+ * not through the header filter, and nginx clears r->headers_out after
+ * sending it: phase 3 and the audit log never see its headers.  Phase 3
+ * describes the final response, and libmodsecurity cannot inspect an
+ * interim response on its own, so by default a request with a transaction
+ * does not forward the 103.  "modsecurity_early_hints pass" forwards it
+ * uninspected, as nginx does without ModSecurity.
+ *
+ * The connector cannot read the effective rule engine state (ctl:ruleEngine
+ * can change it per transaction), so "drop" applies under DetectionOnly and
+ * SecRuleEngine Off as well, whenever a transaction exists.
+ */
+static ngx_int_t
+ngx_http_modsecurity_early_hints_filter(ngx_http_request_t *r)
+{
+    ngx_http_modsecurity_ctx_t   *ctx;
+    ngx_http_modsecurity_conf_t  *mcf;
+
+    /* nginx sends no 103 for a subrequest */
+    if (r != r->main) {
+        return ngx_http_next_early_hints_filter(r);
+    }
+
+    ctx = ngx_http_modsecurity_get_module_ctx(r);
+
+    dd("early hints filter, recovering ctx: %p", ctx);
+
+    if (ctx == NULL) {
+        return ngx_http_next_early_hints_filter(r);
+    }
+
+    mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
+
+    if (mcf->early_hints == NGX_HTTP_MODSECURITY_EARLY_HINTS_PASS) {
+        dd("forwarding the early hints response uninspected");
+        return ngx_http_next_early_hints_filter(r);
+    }
+
+    dd("not forwarding the early hints response");
+
+    return NGX_OK;
+}
+#endif
 
 
 ngx_int_t

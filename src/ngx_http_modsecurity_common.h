@@ -131,7 +131,14 @@ typedef struct {
 #endif
 
     ngx_http_complex_value_t  *transaction_id;
+
+    /* modsecurity_early_hints: NGX_HTTP_MODSECURITY_EARLY_HINTS_* */
+    ngx_uint_t                 early_hints;
 } ngx_http_modsecurity_conf_t;
+
+
+#define NGX_HTTP_MODSECURITY_EARLY_HINTS_DROP  0
+#define NGX_HTTP_MODSECURITY_EARLY_HINTS_PASS  1
 
 
 typedef ngx_int_t (*ngx_http_modsecurity_resolv_header_pt)(ngx_http_request_t *r, ngx_str_t name, off_t offset);

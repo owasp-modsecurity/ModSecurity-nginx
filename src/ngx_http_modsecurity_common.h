@@ -108,6 +108,12 @@ typedef struct {
      * r->headers_out.location, which the response may carry anyway.
      */
     unsigned intervention_redirect:1;
+    /*
+     * Set by the header filter when a phase 3 intervention has replaced
+     * the response with an error or redirect page that could not be sent
+     * at once, and the content handler goes on: the body filter drops the
+     * body of the original response.
+     */
     unsigned response_replaced:1;
 } ngx_http_modsecurity_ctx_t;
 

@@ -602,7 +602,8 @@ ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, o
  * from the access phase: error_page and msie_refresh apply, and nginx
  * sends its own redirect page. As for ngx_http_filter_finalize_request(),
  * filter_finalize and the NGX_ERROR result stop the content handler from
- * sending the original body.
+ * sending the original body; the caller handles NGX_AGAIN the same way for
+ * both.
  */
 static ngx_int_t
 ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
@@ -878,32 +879,35 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         return ngx_http_next_header_filter(r);
     }
     if (ret > 0) {
-        if (ctx->intervention_redirect) {
-            return ngx_http_modsecurity_finalize_redirect(r, ret);
-        }
-
         /* the error page is not inspected */
         ctx->intervention_triggered = 1;
 
-        rc = ngx_http_filter_finalize_request(r, &ngx_http_modsecurity_module, ret);
+        if (ctx->intervention_redirect) {
+            rc = ngx_http_modsecurity_finalize_redirect(r, ret);
+
+        } else {
+            rc = ngx_http_filter_finalize_request(r,
+                                                  &ngx_http_modsecurity_module,
+                                                  ret);
+        }
 
         /*
-         * The response has been replaced by the error page, and the contexts
-         * of the other modules are gone.  If the page could not be written
-         * at once (HTTP/2 flow control, a full socket, limit_rate), this is
-         * NGX_AGAIN, and the rest of the page is sent later; NGX_ERROR would
-         * drop it.  But the content handler goes on after
-         * ngx_http_send_header(), and one that uses its own context there
-         * (fastcgi, grpc, njs) would crash.
+         * The response has been replaced by the error page (or the redirect
+         * page), and the contexts of the other modules are gone.  If the
+         * page could not be written at once (HTTP/2 flow control, a full
+         * socket, limit_rate), this is NGX_AGAIN, and the rest of the page
+         * is sent later; NGX_ERROR would drop it.  But the content handler
+         * goes on after ngx_http_send_header(), and one that uses its own
+         * context there (fastcgi, grpc, njs) would crash.
          *
          * Keep NGX_AGAIN only for handlers known to stop on r->header_only
          * and not to use a module context: the content phase handlers of
          * nginx (static, index, random_index, autoindex, gzip_static, dav:
-         * no r->content_handler) and a
-         * cache hit of the current upstream.  Any other handler is stopped
-         * with NGX_ERROR, and the client may get the page cut short; for an
-         * upstream response nginx closes the connection (with HTTP/2, the
-         * stream) at its end after the page anyway.
+         * no r->content_handler) and a cache hit of the current upstream.
+         * Any other handler is stopped with NGX_ERROR, and the client may
+         * get the page cut short; for an upstream response nginx closes the
+         * connection (with HTTP/2, the stream) at its end after the page
+         * anyway.
          *
          * Two cases still take the NGX_AGAIN path although the context of
          * the module that sends the response is gone: a third-party phase
@@ -915,10 +919,10 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
          *
          * The body filter drops the body of the original response only on
          * the NGX_AGAIN path, where its handler goes on.  On NGX_ERROR (also
-         * NGX_OK and NGX_DONE, which ngx_http_filter_finalize_request() maps
-         * to it) the handler is stopped, and a response that still comes is
-         * the one of the error page: an error_page to a proxied location
-         * answers after this returns, and must be sent whole.
+         * NGX_OK and NGX_DONE, which both calls above map to it) the handler
+         * is stopped, and a response that still comes is the one of the
+         * error page: an error_page to a proxied location answers after
+         * this returns, and must be sent whole.
          */
         if (rc == NGX_AGAIN) {
             if (r->content_handler == NULL

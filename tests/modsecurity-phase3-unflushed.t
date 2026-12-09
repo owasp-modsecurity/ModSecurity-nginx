@@ -15,7 +15,8 @@
 
 
 # Tests for ModSecurity-nginx connector (phase 3 intervention while the error
-# page cannot be flushed at once: the denied response body must not follow it).
+# or redirect page cannot be flushed at once: the denied response body must
+# not follow it).
 
 ###############################################################################
 
@@ -63,9 +64,21 @@ http {
         modsecurity_rules '
             SecRuleEngine On
             SecRule ARGS "@streq block403" "id:1,phase:3,deny,log,status:403"
+            SecRule ARGS "@streq redirect302" "id:2,phase:3,log,status:302,redirect:http://www.example.com/blocked"
         ';
 
         location / {
+        }
+
+        # phase 4 sees the original response, never the page that
+        # replaces it
+        location /inspect/ {
+            alias %%TESTDIR%%/;
+            modsecurity_rules '
+                SecResponseBodyAccess On
+                SecRule RESPONSE_BODY "@rx 403 Forbidden|302 Found" "id:3,phase:4,log,pass"
+                SecRule RESPONSE_BODY "@contains should be blocked" "id:4,phase:4,log,pass"
+            ';
         }
 
         location /limit_rate/ {
@@ -157,11 +170,11 @@ if ($^O ne 'MSWin32' && open(my $fh, '>', $big)) {
 
 $t->run_daemon(\&fastcgi_daemon, port(8083));
 $t->run()->waitforsocket('127.0.0.1:' . port(8083));
-$t->plan(48);
+$t->plan(94);
 
 ###############################################################################
 
-my ($uri, $window, $status, $data, $frames);
+my ($uri, $window, $status, $data, $frames, $headers);
 
 for $uri ('/phase3', '/limit_rate/phase3', '/proxy/phase3') {
 	$data = http_get("$uri?what=block403");
@@ -203,18 +216,68 @@ for $uri ('/proxy/phase3', '/fastcgi/x', '/gif') {
 	unlike($data, qr/should be blocked|GIF89a/, "no body - $uri, window 0");
 }
 
+# a redirect in phase 3 replaces the response the same way
+
+for $uri ('/phase3', '/limit_rate/phase3', '/proxy/phase3') {
+	$data = http_get("$uri?what=redirect302");
+	like($data, qr/^HTTP.*302/, "redirect 302 - $uri");
+	like($data, qr!^Location: http://www\.example\.com/blocked\x0d?$!mi,
+		"redirect location - $uri");
+	like($data, qr/302 Found.*<\/html>/s, "full redirect page - $uri");
+	unlike($data, qr/should be blocked/, "no body, redirect - $uri");
+}
+
+for $uri ('/phase3', '/cache/phase3') {
+	for $window (65535, 0) {
+		($status, $data, $frames, $headers) =
+			h2_block("$uri?what=redirect302", $window);
+		is($status, 302, "redirect 302 - $uri, window $window");
+		is($headers->{location}, 'http://www.example.com/blocked',
+			"redirect location - $uri, window $window");
+		like($data, qr/302 Found.*<\/html>/s,
+			"full redirect page - $uri, window $window");
+		unlike($data, qr/should be blocked/,
+			"no body, redirect - $uri, window $window");
+		ok(!grep({ $_->{type} eq "RST_STREAM" } @$frames)
+			&& grep({ $_->{type} eq "DATA" && $_->{flags} & 1 } @$frames),
+			"stream ended, not reset, redirect - $uri, window $window");
+	}
+}
+
+for $uri ('/proxy/phase3', '/fastcgi/x', '/gif') {
+	($status, $data) = h2_block("$uri?what=redirect302", 0);
+	is($status, 302, "redirect 302 - $uri, window 0");
+	unlike($data, qr/should be blocked|GIF89a/,
+		"no body, redirect - $uri, window 0");
+}
+
+# the replacing page is not inspected in phase 4
+
+for $uri ('/inspect/phase3?what=block403', '/inspect/phase3?what=redirect302') {
+	like(http_get($uri), qr/^HTTP.*(403|302)/, "replaced - $uri");
+	($status) = h2_block($uri, 0);
+	like($status, qr/^(403|302)$/, "replaced - $uri, window 0");
+}
+
+like(http_get('/inspect/phase3'), qr/should be blocked/, 'not replaced');
+
 # the master has logged a crash by the time the next request is served
 
 http_get('/');
 unlike($t->read_file('error.log'), qr/exited on signal/, 'no worker crash');
 unlike($t->read_file('error.log'), qr/output chain is empty/,
 	'no empty output chain');
+like($t->read_file('error.log'), qr/\[id "4"\]/, 'phase 4 inspects');
+unlike($t->read_file('error.log'), qr/\[id "3"\]/, 'page not inspected');
 
 # by now, the denied cache requests are logged as well
 
 like($t->read_file('cache.log'),
 	qr!^/cache/phase3\?what=block403 HIT\n.*^/cache/phase3\?what=block403 HIT$!ms,
 	'denied responses were cache hits');
+like($t->read_file('cache.log'),
+	qr!^/cache/phase3\?what=redirect302 HIT\n.*^/cache/phase3\?what=redirect302 HIT$!ms,
+	'redirected responses were cache hits');
 
 # the worker is free while a large denied file waits for the window
 
@@ -252,7 +315,7 @@ sub h2_block {
 	my $data = join '', map { $_->{data} } grep { $_->{type} eq "DATA" }
 		@$frames;
 
-	return ($frame->{headers}->{':status'}, $data, $frames);
+	return ($frame->{headers}->{':status'}, $data, $frames, $frame->{headers});
 }
 
 # answers every request with a 200 and a body that must not be sent, once

@@ -61,8 +61,9 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
     if (ctx->response_replaced) {
         /*
-         * The header filter has replaced this response with an error page:
-         * drop its body, and let the pending part of the page be sent.
+         * The header filter has replaced this response with an error page
+         * or a redirect page: drop its body, and let the pending part of
+         * the page be sent.
          */
         for (chain = in; chain; chain = chain->next) {
             chain->buf->pos = chain->buf->last;

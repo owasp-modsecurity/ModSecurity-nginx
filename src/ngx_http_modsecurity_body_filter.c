@@ -104,6 +104,14 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
             s1 = &data[i];
 
             /*
+             * A deleted header (hash 0) is not sent, and the header filter
+             * does not give it to the library either.
+             */
+            if (s1->hash == 0) {
+                continue;
+            }
+
+            /*
              * Headers that were inspected by ModSecurity.
              */
             while (j < ctx->sanity_headers_out->nelts)

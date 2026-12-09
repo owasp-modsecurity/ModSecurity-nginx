@@ -90,7 +90,8 @@ jobs:
           sudo apt-get update -y -qq
           sudo apt-get install -y make autoconf automake pcre2-utils libpcre2-dev zlib1g-dev libssl-dev openssl libyajl-dev libxml2-dev libmaxminddb-dev libcurl4-gnutls-dev $COMPDEPS $PCREDEPS
           # HTTP/3 tests: CryptX for the Test::Nginx::HTTP3 client.
-          sudo apt-get install -y libcryptx-perl
+          # SSL tests: IO::Socket::SSL for Test::Nginx's socket_ssl check.
+          sudo apt-get install -y libcryptx-perl libio-socket-ssl-perl
       - name: Get libModSecurity source
         uses: actions/checkout@v7
         with:

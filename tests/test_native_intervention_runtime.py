@@ -483,7 +483,7 @@ int main(int argc, char **argv)
         result = ngx_http_modsecurity_process_intervention(argument, &request, 1);
         CHECK(result == (request.header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR));
         /* a context that exists no longer reports an earlier redirect */
-        CHECK(ctx.intervention_redirect == (request.ctx == NULL));
+        CHECK((ctx.intervention_redirect != 0) == (request.ctx == NULL));
         CHECK(native_calls == 0 && error_calls == 1 && log_calls == 0);
         CHECK(strncmp(last_error, "ModSecurity: no context", 23) == 0);
         NO_ACTION();

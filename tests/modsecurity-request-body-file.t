@@ -201,6 +201,13 @@ like(http_end($s), qr/^HTTP.*403/, 'no free descriptors, block');
 
 close $_ for @holders;
 
+# with the descriptors exhausted, nginx disables accepting for a while and
+# sets a timer; before 1.30.6 the timer was left set on worker shutdown and
+# its expiry logged an accept4() "Bad file descriptor" alert: let it expire
+# while the worker runs
+
+select undef, undef, undef, 1;
+
 ###############################################################################
 
 sub post {

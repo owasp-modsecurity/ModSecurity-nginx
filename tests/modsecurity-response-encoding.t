@@ -102,6 +102,10 @@ http {
             add_header Content-Encoding dcb;
         }
 
+        location /dcz/ {
+            add_header Content-Encoding dcz;
+        }
+
         location /pack/ {
             add_header Content-Encoding pack200-gzip;
         }
@@ -174,15 +178,16 @@ my $body = ('a' x 100) . 'SECRET-LEAK' . ('b' x 100);
 my $gz;
 gzip(\$body => \$gz);
 
-for my $d (qw/identity none dup static upper dcb pack fcstatic/) {
+for my $d (qw/identity none dup static upper dcb dcz pack fcstatic/) {
 	mkdir($t->testdir() . "/$d");
 }
 $t->write_file($_, $body) for qw(page identity/page none/page);
 $t->write_file($_, $gz)
-	for qw(dup/page static/page upper/page dcb/page pack/page fcstatic/page);
+	for qw(dup/page static/page upper/page dcb/page dcz/page pack/page
+		fcstatic/page);
 
 $t->run();
-$t->plan(36);
+$t->plan(38);
 
 ###############################################################################
 
@@ -236,6 +241,7 @@ my ($lm) = $r =~ /^Last-Modified: (.*?)\r?$/mi;
 is(gunzipped(get('/upper/page')), $body, 'add_header GZIP: body unchanged');
 
 like(get('/dcb/page'), qr/^Content-Encoding: dcb/mi, 'add_header dcb: passed on');
+like(get('/dcz/page'), qr/^Content-Encoding: dcz/mi, 'add_header dcz: passed on');
 like(get('/pack/page'), qr/^Content-Encoding: pack200-gzip/mi,
 	'add_header pack200-gzip: passed on');
 
@@ -279,6 +285,7 @@ ok(matched($log, 911, '/none/page') && !skipped($log, '/none/page'),
 is(skipped($log, '/static/page'), 1, 'add_header: logged once, not for HEAD or 304');
 is(skipped($log, '/upper/page'), 1, 'add_header GZIP: logged once');
 is(skipped($log, '/dcb/page'), 1, 'add_header dcb: logged once');
+is(skipped($log, '/dcz/page'), 1, 'add_header dcz: logged once');
 is(skipped($log, '/pack/page'), 1, 'add_header pack200-gzip: logged once');
 is(skipped($log, '/dup/page'), 1, 'two Content-Encoding headers: logged once');
 ok(matched($log, 911, '/strip/page') && !skipped($log, '/strip/page'),

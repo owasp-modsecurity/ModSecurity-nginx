@@ -1,11 +1,11 @@
 #!/usr/bin/perl
 
-# Tests for ModSecurity module (request rejected with 400 before nginx
-# stored its method name or its URI, sent on by an error_page: an HTTP/2
-# request without :method through one to a named location, a request
-# without a URI, HTTP/2 or HTTP/1.x, through one to a URI, and an HTTP/1.x
-# HEAD request with neither; and an HTTP/2 request without :method sent on
-# by a post_action).
+# Tests for ModSecurity module with an incomplete request line (request
+# rejected with 400 before nginx stored its method name or its URI, sent on
+# by an error_page: an HTTP/2 request without :method through one to a
+# named location, a request without a URI, HTTP/2 or HTTP/1.x, through one
+# to a URI, and an HTTP/1.x HEAD request with neither; and an HTTP/2
+# request without :method sent on by a post_action).
 
 ###############################################################################
 
@@ -25,7 +25,7 @@ use Test::Nginx::HTTP2;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http http_v2 proxy/)->plan(15);
+my $t = Test::Nginx->new()->has(qw/http http_v2 proxy/)->plan(16);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -72,6 +72,26 @@ http {
         modsecurity_rules '
             SecRuleEngine On
             SecAction "id:2,phase:1,pass,log,msg:\'uri [%{REQUEST_URI}] method [%{REQUEST_METHOD}] %{REQUEST_PROTOCOL}\'"
+        ';
+
+        error_page 400 /error;
+
+        location /error {
+            proxy_pass http://127.0.0.1:8081;
+        }
+    }
+
+    # the same for an HTTP/2 :path that does not parse, with its own rule,
+    # so that its log line cannot be taken for another case's
+
+    server {
+        listen       127.0.0.1:8085 http2;
+        server_name  localhost;
+
+        modsecurity on;
+        modsecurity_rules '
+            SecRuleEngine On
+            SecAction "id:4,phase:1,pass,log,msg:\'bad path uri [%{REQUEST_URI}] method [%{REQUEST_METHOD}] %{REQUEST_PROTOCOL}\'"
         ';
 
         error_page 400 /error;
@@ -136,9 +156,12 @@ is(h2_response_port(8082, $method, grep { $_->{name} ne ':path' } @request),
 like($t->read_file('error.log'),
 	qr/\[id "2"\] \[rev "[^"]*"\] \[msg "uri \[\] method \[GET\] HTTP\/2\.0"\]/,
 	'no :path, REQUEST_URI is empty, not the error_page target');
-is(h2_response_port(8082, $method,
+is(h2_response_port(8085, $method,
 	(map { $_->{name} eq ':path' ? { %$_, value => '/../x' } : $_ } @request)),
 	'400 error page', ':path that does not parse, error_page to a URI');
+like($t->read_file('error.log'),
+	qr/\[id "4"\] \[rev "[^"]*"\] \[msg "bad path uri \[\] method \[GET\] HTTP\/2\.0"\]/,
+	':path that does not parse, REQUEST_URI is empty');
 
 # the same over HTTP/1.x: a URI that does not parse
 

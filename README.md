@@ -167,7 +167,10 @@ redirected to. The rules of that location apply to the response (phases 3 and
 4) and to logging: response rules that only the first location defines do not
 run, so put response rules in the location that serves the request, or at
 `server` or `http` level. No new transaction is started after an intervention
-or once the response headers were sent.
+or once the response headers were sent. Nor is one started when the location
+the request is redirected to has `modsecurity off`: the current transaction
+goes on, and unless it raised an intervention, its rules apply to the response
+there (phases 3 and 4) and to logging.
 
 Rules that both locations inherit run once in each transaction. Counters in
 persistent collections (`ip`, `global`, `session`, `user`), such as those of

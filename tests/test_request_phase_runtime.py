@@ -406,9 +406,14 @@ int main(int argc, char **argv)
     }
     else if (strcmp(state, "none") != 0) return 2;
 
-    failed = strcmp(scenario, "native") == 0;
-    intervened = strcmp(scenario, "intervention") == 0;
-    if (failed) native_results[phase] = value;
+    /* "native": the phase returns value; "intervention": a rule of the
+     * phase asks for status value; "native-intervention": both, the phase
+     * returns 0 after a rule asked for status value. */
+    failed = strcmp(scenario, "native") == 0 || strcmp(scenario, "native-intervention") == 0;
+    intervened = strcmp(scenario, "intervention") == 0
+                 || strcmp(scenario, "native-intervention") == 0;
+    if (strcmp(scenario, "native") == 0) native_results[phase] = value;
+    else if (failed) { native_results[phase] = 0; intervention_results[phase] = value; }
     else if (intervened) intervention_results[phase] = value;
     else if (strcmp(scenario, "empty-uri") == 0) request.unparsed_uri.len = 0;
     else if (strcmp(scenario, "allow") != 0) return 2;
@@ -451,7 +456,7 @@ int main(int argc, char **argv)
     CHECK(body_reads == 0 && body_appends == 0 && body_files == 0);
     CHECK(!created.request_body_processed);
 
-    if (intervened && request.error_page && phase == REQUEST_HEADERS) {
+    if (intervened && !failed && request.error_page && phase == REQUEST_HEADERS) {
         /* Unchanged: a request headers rule does not block an error page. */
         CHECK(result == NGX_DECLINED && outcome == SERVED && finalize_calls == 0);
         CHECK(intervention_calls[phase] == 1 && !created.intervention_triggered);
@@ -459,30 +464,30 @@ int main(int argc, char **argv)
     }
 
     CHECK(created.intervention_triggered);
+    /* The phase is asked for its intervention once, a failed one too: a rule
+     * may have matched before the failure. */
+    CHECK(intervention_calls[phase] == 1);
 
     if (failed) {
-        /* A failed phase is final under both "satisfy" modes and on an error
-         * page; its intervention is not looked at. */
-        CHECK(intervention_calls[phase] == 0);
-        CHECK(result == (request.header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR));
-        CHECK(outcome == result && finalize_calls == 0);
-        /* The audit log gets the 500; after the header, the sent status
-         * stands. */
-        if (request.header_sent) CHECK(status_updates == 0);
-        else CHECK(status_updates == 1 && updated_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
         CHECK(error_log_calls == 1 && error_log_level == NGX_LOG_ERR);
-        if (value == 0) {
+        if (native_results[phase] == 0) {
             snprintf(expected, sizeof(expected),
                      "ModSecurity: %s phase processing failed", phase_names[phase]);
         } else {
             snprintf(expected, sizeof(expected),
                      "ModSecurity: %s phase processing returned an unexpected result: %d",
-                     phase_names[phase], value);
+                     phase_names[phase], native_results[phase]);
         }
         CHECK(strcmp(error_log_message, expected) == 0);
     } else {
-        /* ngx_http_modsecurity_process_intervention() records the status. */
-        CHECK(intervention_calls[phase] == 1 && error_log_calls == 0 && status_updates == 0);
+        CHECK(error_log_calls == 0);
+    }
+
+    if (intervened) {
+        /* The rule's verdict is enforced, after a failure too (and then also
+         * on an error page); ngx_http_modsecurity_process_intervention()
+         * records its status. */
+        CHECK(status_updates == 0);
         if (core_conf.satisfy == NGX_HTTP_SATISFY_ANY) {
             /* #410: under "satisfy any" the handler finalizes it itself. */
             CHECK(result == NGX_DONE && finalize_calls == 1 && finalized_with == value);
@@ -490,6 +495,14 @@ int main(int argc, char **argv)
             CHECK(result == value && finalize_calls == 0);
         }
         CHECK(outcome == value);
+    } else {
+        /* A failed phase without a verdict ends with a 500 under both
+         * "satisfy" modes and on an error page; after the header NGX_ERROR
+         * closes the request and the sent status stands. */
+        CHECK(result == (request.header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR));
+        CHECK(outcome == result && finalize_calls == 0);
+        if (request.header_sent) CHECK(status_updates == 0);
+        else CHECK(status_updates == 1 && updated_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
     }
 
     /* A later run of the handler for this request, for an error page after
@@ -552,6 +565,19 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
             for satisfy in SATISFY:
                 with self.subTest(state=state, satisfy=satisfy):
                     self.case("allow", 0, 0, satisfy, state)
+
+    def test_intervention_before_a_native_failure_is_enforced(self):
+        for name, phase in PHASES.items():
+            for status in (302, 403):
+                for satisfy in SATISFY:
+                    with self.subTest(phase=name, status=status, satisfy=satisfy):
+                        self.case("native-intervention", phase, status, satisfy)
+
+    def test_intervention_before_a_native_failure_on_an_error_page(self):
+        for satisfy in SATISFY:
+            with self.subTest(satisfy=satisfy):
+                self.case("native-intervention", PHASES["request headers"], 403, satisfy,
+                          "error-page")
 
     def test_native_failure_ends_the_request_with_500(self):
         for name, phase in PHASES.items():

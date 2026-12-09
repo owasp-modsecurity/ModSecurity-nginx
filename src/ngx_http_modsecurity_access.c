@@ -83,18 +83,23 @@ ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
  * msc_process_connection(), msc_process_uri() and
  * msc_process_request_headers() return 1 when they processed the phase and
  * 0 when they failed; no other value is defined.  Anything but 1 means the
- * request was not inspected, so it must not be served.  Mark the
+ * request was not inspected, so it must not be served.  A rule of the phase
+ * may have matched before the failure: enforce its intervention, with its
+ * message, status and Location, on an error page too, as that is not served
+ * either.  Otherwise end the request with a 500.  Either way mark the
  * transaction the way an intervention does, so that neither a later run of
  * this handler nor the header and body filters process it; the log phase
- * still runs and logs the 500.  The access phase checker finalizes a 500
- * or NGX_ERROR under "satisfy any" as well: it takes only a 401, 403 or 407
- * as a vote.  Once the response header is sent no 500 can follow,
- * NGX_ERROR closes the request instead.
+ * still runs.  The access phase checker finalizes a 500 or NGX_ERROR under
+ * "satisfy any" as well: it takes only a 401, 403 or 407 as a vote.  Once
+ * the response header is sent no 500 can follow, NGX_ERROR closes the
+ * request instead.
  */
 static ngx_int_t
 ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
     ngx_http_modsecurity_ctx_t *ctx, const char *phase, int ret)
 {
+    int  status;
+
     if (ret == 0) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "ModSecurity: %s phase processing failed", phase);
@@ -106,6 +111,12 @@ ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
     }
 
     ctx->intervention_triggered = 1;
+
+    status = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction,
+                                                       r, 1);
+    if (status > 0) {
+        return ngx_http_modsecurity_access_intervention(r, status);
+    }
 
     if (r->header_sent) {
         return NGX_ERROR;

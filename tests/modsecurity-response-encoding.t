@@ -98,6 +98,14 @@ http {
             add_header Content-Encoding GZIP;
         }
 
+        location /dcb/ {
+            add_header Content-Encoding dcb;
+        }
+
+        location /pack/ {
+            add_header Content-Encoding pack200-gzip;
+        }
+
         location /strip/ {
             gzip on;
             gzip_types text/plain;
@@ -109,9 +117,9 @@ http {
 
         location /failclosed/ {
             modsecurity_rules '
-                SecRule RESPONSE_HEADERS:Content-Encoding "@rx (?:^|,)[ \t]*(?:x-gzip|gzip|deflate|br|zstd|x-compress|compress)[ \t]*(?:,|$)" "id:912,phase:3,t:lowercase,deny,status:502,log,chain"
+                SecRule RESPONSE_HEADERS:Content-Encoding "@rx (?:^|,)[ \t]*(?:x-gzip|gzip|deflate|br|zstd|dcb|dcz|pack200-gzip|x-compress|compress)[ \t]*(?:,|$)" "id:912,phase:3,t:lowercase,deny,status:502,log,chain"
                 SecRule REQUEST_METHOD "!@streq HEAD" "chain"
-                SecRule RESPONSE_STATUS "!@streq 304"
+                SecRule RESPONSE_STATUS "!@rx ^(?:204|304)$"
             ';
             proxy_pass http://127.0.0.1:%%PORT_8081%%/;
         }
@@ -119,9 +127,9 @@ http {
         location /fcstatic/ {
             add_header Content-Encoding gzip;
             modsecurity_rules '
-                SecRule RESPONSE_HEADERS:Content-Encoding "@rx (?:^|,)[ \t]*(?:x-gzip|gzip|deflate|br|zstd|x-compress|compress)[ \t]*(?:,|$)" "id:914,phase:3,t:lowercase,deny,status:502,log,chain"
+                SecRule RESPONSE_HEADERS:Content-Encoding "@rx (?:^|,)[ \t]*(?:x-gzip|gzip|deflate|br|zstd|dcb|dcz|pack200-gzip|x-compress|compress)[ \t]*(?:,|$)" "id:914,phase:3,t:lowercase,deny,status:502,log,chain"
                 SecRule REQUEST_METHOD "!@streq HEAD" "chain"
-                SecRule RESPONSE_STATUS "!@streq 304"
+                SecRule RESPONSE_STATUS "!@rx ^(?:204|304)$"
             ';
         }
     }
@@ -153,6 +161,11 @@ http {
             add_header Content-Encoding gzip;
             add_header Content-Encoding identity;
         }
+
+        location /nocontent/ {
+            add_header Content-Encoding gzip;
+            return 204;
+        }
     }
 }
 EOF
@@ -161,14 +174,15 @@ my $body = ('a' x 100) . 'SECRET-LEAK' . ('b' x 100);
 my $gz;
 gzip(\$body => \$gz);
 
-for my $d (qw/identity none dup static upper fcstatic/) {
+for my $d (qw/identity none dup static upper dcb pack fcstatic/) {
 	mkdir($t->testdir() . "/$d");
 }
 $t->write_file($_, $body) for qw(page identity/page none/page);
-$t->write_file($_, $gz) for qw(dup/page static/page upper/page fcstatic/page);
+$t->write_file($_, $gz)
+	for qw(dup/page static/page upper/page dcb/page pack/page fcstatic/page);
 
 $t->run();
-$t->plan(30);
+$t->plan(36);
 
 ###############################################################################
 
@@ -221,6 +235,10 @@ like($r, qr/^Content-Encoding: gzip/mi, 'add_header: encoded response passed on'
 my ($lm) = $r =~ /^Last-Modified: (.*?)\r?$/mi;
 is(gunzipped(get('/upper/page')), $body, 'add_header GZIP: body unchanged');
 
+like(get('/dcb/page'), qr/^Content-Encoding: dcb/mi, 'add_header dcb: passed on');
+like(get('/pack/page'), qr/^Content-Encoding: pack200-gzip/mi,
+	'add_header pack200-gzip: passed on');
+
 # a backend that sends gzip, then identity
 $r = get('/dup/page');
 like($r, qr/^Content-Encoding: gzip.*^Content-Encoding: identity/ms,
@@ -240,6 +258,7 @@ like(get('/failclosed/identity/page'), qr/^HTTP.*200/,
 	'phase 3 rule: Identity passed');
 like(get('/failclosed/none/page'), qr/^HTTP.*200/,
 	'phase 3 rule: unknown coding passed');
+like(get('/failclosed/nocontent/'), qr/^HTTP.*204/, 'phase 3 rule: 204 passed');
 like(get('/fcstatic/page'), qr/^HTTP.*502/, 'phase 3 rule: add_header gzip refused');
 $r = get('/fcstatic/page', 0, 'HEAD');
 like($r, qr/^HTTP.*200/, 'phase 3 rule: HEAD passed');
@@ -259,9 +278,12 @@ ok(matched($log, 911, '/none/page') && !skipped($log, '/none/page'),
 	'unknown coding: inspected');
 is(skipped($log, '/static/page'), 1, 'add_header: logged once, not for HEAD or 304');
 is(skipped($log, '/upper/page'), 1, 'add_header GZIP: logged once');
+is(skipped($log, '/dcb/page'), 1, 'add_header dcb: logged once');
+is(skipped($log, '/pack/page'), 1, 'add_header pack200-gzip: logged once');
 is(skipped($log, '/dup/page'), 1, 'two Content-Encoding headers: logged once');
 ok(matched($log, 911, '/strip/page') && !skipped($log, '/strip/page'),
 	'stripped Accept-Encoding: inspected');
 is(skipped($log, '/failclosed/page'), 0, 'phase 3 rule: refused response not logged');
+is(skipped($log, '/failclosed/nocontent/'), 0, '204: not logged');
 
 ###############################################################################

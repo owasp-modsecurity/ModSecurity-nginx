@@ -217,8 +217,8 @@ Turns on or off ModSecurity error log functionality.
 
 The connector does not decompress response bodies. When a response's
 `Content-Encoding` names a compression coding (`gzip`, `x-gzip`, `deflate`,
-`br`, `zstd`, `compress` or `x-compress`, also as one element of a list), its
-body is not passed to libmodsecurity. Examples are a backend that compresses
+`br`, `zstd`, `dcb`, `dcz`, `pack200-gzip`, `compress` or `x-compress`, also
+as one element of a list), its body is not passed to libmodsecurity. Examples are a backend that compresses
 its output, a `gzip_static` file, `add_header Content-Encoding` on a
 pre-compressed file and a cache entry stored compressed. For these responses:
 
@@ -251,14 +251,14 @@ either. ModSecurity v2 had `SecDisableBackendCompression` for the proxy case;
 libmodsecurity v3 does not support that directive.
 
 To refuse compressed responses instead of passing them on uninspected, use a
-phase 3 rule. It leaves out `HEAD` requests and `304` responses, which have no
-body:
+phase 3 rule. It leaves out `HEAD` requests and `204` and `304` responses,
+which have no body:
 
 ```
-SecRule RESPONSE_HEADERS:Content-Encoding "@rx (?:^|,)[ \t]*(?:x-gzip|gzip|deflate|br|zstd|x-compress|compress)[ \t]*(?:,|$)" \
+SecRule RESPONSE_HEADERS:Content-Encoding "@rx (?:^|,)[ \t]*(?:x-gzip|gzip|deflate|br|zstd|dcb|dcz|pack200-gzip|x-compress|compress)[ \t]*(?:,|$)" \
     "id:1000,phase:3,t:lowercase,deny,status:502,log,msg:'Compressed response body not inspected',chain"
     SecRule REQUEST_METHOD "!@streq HEAD" "chain"
-        SecRule RESPONSE_STATUS "!@streq 304"
+        SecRule RESPONSE_STATUS "!@rx ^(?:204|304)$"
 ```
 
 # Contributing

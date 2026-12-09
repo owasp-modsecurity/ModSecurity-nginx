@@ -687,6 +687,9 @@ ngx_http_modsecurity_response_encoding(ngx_http_request_t *r)
         ngx_string("deflate"),
         ngx_string("br"),
         ngx_string("zstd"),
+        ngx_string("dcb"),
+        ngx_string("dcz"),
+        ngx_string("pack200-gzip"),
         ngx_string("compress"),
         ngx_string("x-compress"),
         ngx_null_string

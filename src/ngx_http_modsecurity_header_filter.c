@@ -722,7 +722,8 @@ ngx_http_modsecurity_early_hints_filter(ngx_http_request_t *r)
         return ngx_http_next_early_hints_filter(r);
     }
 
-    dd("not forwarding the early hints response");
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "modsecurity: early hints not forwarded");
 
     return NGX_OK;
 }

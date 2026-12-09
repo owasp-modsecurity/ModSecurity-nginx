@@ -242,10 +242,13 @@ so `drop` also drops the 103 under `SecRuleEngine DetectionOnly` and
 which `ctl:ruleEngine` can change per request. Set `pass` explicitly
 where you want Early Hints with these modes. A request without a
 transaction (`modsecurity off` in the location where it started)
-forwards the 103 as usual. After an internal redirect (`try_files`,
-`error_page`, `X-Accel-Redirect`) the request keeps its transaction, and
-the `modsecurity_early_hints` setting of the location that proxies the
-request applies, even if that location has `modsecurity off`.
+forwards the 103 as usual. The transaction is created in the access
+phase. After an internal redirect (`try_files`, `error_page`,
+`X-Accel-Redirect`) the request keeps a transaction created before the
+redirect, and the `modsecurity_early_hints` setting of the location that
+proxies the request applies, even if that location has `modsecurity off`.
+A redirect before the access phase (`return` or `rewrite` into a
+`modsecurity off` location) leaves the request without a transaction.
 
 On nginx versions before 1.29.0 the directive is accepted and has no
 effect.

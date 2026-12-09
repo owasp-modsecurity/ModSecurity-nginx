@@ -82,12 +82,41 @@ http {
             proxy_pass http://127.0.0.1:8081;
             proxy_http_version 1.1;
         }
+
+        location /redirect-drop/ {
+            modsecurity on;
+            try_files $uri @modsecurity-off-drop;
+        }
+
+        location @modsecurity-off-drop {
+            modsecurity off;
+            proxy_pass http://127.0.0.1:8081;
+            proxy_http_version 1.1;
+        }
+
+        location /redirect-before-access/ {
+            modsecurity on;
+            error_page 404 = @modsecurity-off-drop;
+            return 404;
+        }
+
+        location /redirect-pass/ {
+            modsecurity on;
+            try_files $uri @modsecurity-off-pass;
+        }
+
+        location @modsecurity-off-pass {
+            modsecurity off;
+            modsecurity_early_hints pass;
+            proxy_pass http://127.0.0.1:8081;
+            proxy_http_version 1.1;
+        }
     }
 }
 EOF
 
 $t->run_daemon(\&http_daemon);
-$t->try_run('no early_hints')->plan(11);
+$t->try_run('no early_hints')->plan(16);
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
 ###############################################################################
@@ -124,6 +153,25 @@ unlike(get('/engine-off/in-early-hints'), qr/^HTTP\/1\.1 103/m,
 
 like(get('/modsecurity-off/in-early-hints'),
 	qr/^HTTP\/1\.1 103.*s3cr3t-token/ms, 'modsecurity off: early hints');
+
+# internal redirect: the transaction is kept, and the setting of the
+# location that proxies the request applies, even with "modsecurity off"
+
+$r = get('/redirect-drop/in-early-hints');
+unlike($r, qr/^HTTP\/1\.1 103/m,
+	'internal redirect: drop in modsecurity off location');
+unlike($r, qr/s3cr3t-token/, 'internal redirect: header in early hints not sent');
+like($r, qr/^HTTP\/1\.1 200.*TEST-OK-IF-YOU-SEE-THIS/s,
+	'internal redirect: final response');
+like(get('/redirect-pass/in-early-hints'),
+	qr/^HTTP\/1\.1 103.*s3cr3t-token.*^HTTP\/1\.1 200/ms,
+	'internal redirect: pass in modsecurity off location');
+
+# a redirect before the access phase: no transaction, the 103 is forwarded
+
+like(get('/redirect-before-access/in-early-hints'),
+	qr/^HTTP\/1\.1 103.*s3cr3t-token.*^HTTP\/1\.1 200/ms,
+	'redirect before access phase: early hints');
 
 # control: nginx itself sends no 103 to HTTP/1.0 clients
 

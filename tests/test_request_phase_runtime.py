@@ -153,7 +153,7 @@ static int pcre_inits, pcre_dones, pcre_misuse, bad_arguments;
 static int native_results[PHASES] = {1, 1, 1, 1};
 static int native_calls[PHASES], intervention_results[PHASES], intervention_calls[PHASES];
 static int active_phase = -1, headers_added, body_reads, body_appends, body_files;
-static int finalize_calls, run_phases_calls, error_log_calls, error_log_level;
+static int finalize_calls, error_log_calls, error_log_level;
 static ngx_int_t finalized_with;
 static size_t expected_body_size = sizeof(REQUEST_BODY) - 1;
 static const char *expected_host = REQUEST_HOST, *expected_version = REQUEST_VERSION;
@@ -168,7 +168,7 @@ static void *loc_conf(ngx_http_request_t *r, int *module)
 #define ngx_http_get_module_loc_conf(r, module) loc_conf((r), &(module))
 #define ngx_http_get_module_srv_conf(r, module) ((r)->core_srv_conf)
 
-static void ngx_http_core_run_phases(ngx_http_request_t *r) { (void)r; ++run_phases_calls; }
+static void ngx_http_core_run_phases(ngx_http_request_t *r) { (void)r; }
 static void ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 {
     (void)r; ++finalize_calls; finalized_with = rc;

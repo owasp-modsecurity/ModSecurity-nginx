@@ -629,7 +629,8 @@ ngx_http_modsecurity_location(ngx_http_request_t *r, ngx_str_t *value)
     ngx_http_core_srv_conf_t  *cscf;
     ngx_connection_t          *c;
     ngx_str_t                  host;
-    ngx_uint_t                 port, https;
+    ngx_uint_t                 port;
+    ngx_uint_t                 https;
     u_char                    *p;
     u_char                     addr[NGX_SOCKADDR_STRLEN];
 
@@ -727,7 +728,8 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     ngx_http_modsecurity_ctx_t *ctx;
     ngx_list_part_t *part = &r->headers_out.headers.part;
     ngx_table_elt_t *data = part->elts;
-    ngx_str_t key, value;
+    ngx_str_t key;
+    ngx_str_t value;
     ngx_uint_t i = 0;
     int ret = 0;
     ngx_uint_t status;

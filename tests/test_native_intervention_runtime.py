@@ -515,7 +515,8 @@ int main(int argc, char **argv)
         CHECK(native_initialized && log_calls == 0);
         arm(403, NULL, message);
         CHECK(ngx_http_modsecurity_process_intervention(&transaction, &request, 0) == 403);
-        CHECK(native_initialized && native_url == 0 && free_calls == 1);
+        /* the rule has no URL: the one copy freed is the log */
+        CHECK(native_initialized && native_url == 0 && native_log != 0 && free_calls == 1);
         CHECK(request.headers_out.location == &previous && push_calls == 0);
     } else {
         return 2;

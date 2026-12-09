@@ -67,18 +67,24 @@ typedef struct { ngx_temp_file_t *temp_file; ngx_chain_t *bufs; } ngx_http_reque
 typedef struct {
     ngx_sockaddr_t *sockaddr, *local_sockaddr; void *log; ngx_str_t addr_text;
 } ngx_connection_t;
+/* A copy of ngx_http_modsecurity_ctx_t in src/ngx_http_modsecurity_common.h
+ * (without the sanity check headers): the handler is compiled against it,
+ * so add a field here when the handler starts to use a new one. */
 typedef struct {
     ngx_http_request_t *r;
     Transaction *modsec_transaction;
+    void *delayed_intervention;
     unsigned waiting_more_body:1;
     unsigned body_requested:1;
     unsigned processed:1;
     unsigned logged:1;
     unsigned intervention_triggered:1;
     unsigned request_body_processed:1;
+    unsigned intervention_redirect:1;
 } ngx_http_modsecurity_ctx_t;
 typedef struct { int enable; } ngx_http_modsecurity_conf_t;
 typedef struct { ngx_uint_t satisfy; } ngx_http_core_loc_conf_t;
+typedef struct { ngx_str_t server_name; } ngx_http_core_srv_conf_t;
 struct ngx_http_request_s {
     ngx_pool_t *pool; ngx_connection_t *connection; ngx_http_request_t *main;
     int count, http_version, header_sent, error_page;
@@ -91,6 +97,7 @@ struct ngx_http_request_s {
     ngx_http_modsecurity_ctx_t *ctx;
     ngx_http_modsecurity_conf_t *modsecurity_conf;
     ngx_http_core_loc_conf_t *core_conf;
+    ngx_http_core_srv_conf_t *core_srv_conf;
 };
 #define NGX_OK 0
 #define NGX_ERROR (-1)
@@ -107,7 +114,13 @@ struct ngx_http_request_s {
 #define NGX_HTTP_VERSION_9 9
 #define NGX_HTTP_VERSION_10 1000
 #define NGX_HTTP_VERSION_11 1001
+#define NGX_HTTP_VERSION_20 2000
 #define NGX_SOCKADDR_STRLEN 64
+/* As nginx.h and modsecurity.h define them in a current build, so that the
+ * handler is compiled with the same conditional code as there. */
+#define nginx_version 1030000
+#define MODSECURITY_VERSION_NUM 30140100
+#define MODSECURITY_CHECK_VERSION(a) (MODSECURITY_VERSION_NUM <= a)
 #define NGX_LOG_ALERT 2
 #define NGX_LOG_ERR 4
 #define dd(...) ((void)0)
@@ -124,6 +137,8 @@ struct ngx_http_request_s {
 #define REQUEST_URI "/index.html?a=b"
 #define REQUEST_METHOD "POST"
 #define REQUEST_VERSION "1.1"
+#define REQUEST_HOST "localhost"
+#define SERVER_NAME "example.test"
 #define REQUEST_BODY "a=b"
 
 enum { CONNECTION, URI, REQUEST_HEADERS, REQUEST_BODY_PHASE, PHASES };
@@ -141,6 +156,8 @@ static int active_phase = -1, headers_added, body_reads, body_appends, body_file
 static int finalize_calls, run_phases_calls, error_log_calls, error_log_level;
 static ngx_int_t finalized_with;
 static size_t expected_body_size = sizeof(REQUEST_BODY) - 1;
+static const char *expected_host = REQUEST_HOST, *expected_version = REQUEST_VERSION;
+static int hostnames_set;
 static char error_log_message[256];
 
 static void *loc_conf(ngx_http_request_t *r, int *module)
@@ -149,6 +166,7 @@ static void *loc_conf(ngx_http_request_t *r, int *module)
     return r->modsecurity_conf;
 }
 #define ngx_http_get_module_loc_conf(r, module) loc_conf((r), &(module))
+#define ngx_http_get_module_srv_conf(r, module) ((r)->core_srv_conf)
 
 static void ngx_http_core_run_phases(ngx_http_request_t *r) { (void)r; ++run_phases_calls; }
 static void ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
@@ -212,6 +230,12 @@ static int native(int phase)
     active_phase = phase; ++native_calls[phase];
     return native_results[phase];
 }
+static int msc_set_request_hostname(Transaction *t, const unsigned char *host)
+{
+    if (t != &transaction || strcmp((const char *)host, expected_host) != 0) bad_arguments = 1;
+    ++hostnames_set;
+    return 1;
+}
 static int msc_process_connection(Transaction *t, const char *client, int client_port,
     const char *server, int server_port)
 {
@@ -226,7 +250,7 @@ static int msc_process_uri(Transaction *t, const char *uri, const char *method,
     const char *version)
 {
     if (t != &transaction || strcmp(uri, REQUEST_URI) != 0
-        || strcmp(method, REQUEST_METHOD) != 0 || strcmp(version, REQUEST_VERSION) != 0)
+        || strcmp(method, REQUEST_METHOD) != 0 || strcmp(version, expected_version) != 0)
     {
         bad_arguments = 1;
     }
@@ -316,7 +340,8 @@ static ngx_int_t access_phase(ngx_http_request_t *r, ngx_int_t rc)
 
 static int processing_count(void)
 {
-    int phase, count = pcre_inits + headers_added + body_reads + body_appends + body_files;
+    int phase, count = pcre_inits + headers_added + body_reads + body_appends + body_files
+                       + hostnames_set;
     for (phase = CONNECTION; phase < PHASES; ++phase) {
         count += native_calls[phase] + intervention_calls[phase];
     }
@@ -331,6 +356,7 @@ int main(int argc, char **argv)
     ngx_connection_t connection = {0};
     ngx_http_modsecurity_conf_t modsecurity_conf = {1};
     ngx_http_core_loc_conf_t core_conf = {NGX_HTTP_SATISFY_ALL};
+    ngx_http_core_srv_conf_t core_srv_conf = {{sizeof(SERVER_NAME) - 1, (u_char *)SERVER_NAME}};
     u_char bytes[] = REQUEST_BODY;
     ngx_buf_t buffer = {bytes, bytes + sizeof(REQUEST_BODY) - 1, 1};
     ngx_chain_t chain = {&buffer, NULL};
@@ -347,6 +373,9 @@ int main(int argc, char **argv)
 
     request.pool = &pool; request.connection = &connection; request.main = &request;
     request.modsecurity_conf = &modsecurity_conf; request.core_conf = &core_conf;
+    request.core_srv_conf = &core_srv_conf;
+    request.headers_in.server.data = (u_char *)REQUEST_HOST;
+    request.headers_in.server.len = sizeof(REQUEST_HOST) - 1;
     request.request_body = &body; request.http_version = NGX_HTTP_VERSION_11;
     request.unparsed_uri.data = (u_char *)REQUEST_URI;
     request.unparsed_uri.len = sizeof(REQUEST_URI) - 1;
@@ -369,6 +398,12 @@ int main(int argc, char **argv)
     }
     else if (strcmp(state, "empty-header-value") == 0) headers[1].value.len = 0;
     else if (strcmp(state, "empty-body") == 0) { buffer.last = buffer.pos; expected_body_size = 0; }
+    else if (strcmp(state, "no-host") == 0) {
+        request.headers_in.server.len = 0; expected_host = SERVER_NAME;
+    }
+    else if (strcmp(state, "http2") == 0) {
+        request.http_version = NGX_HTTP_VERSION_20; expected_version = "2.0";
+    }
     else if (strcmp(state, "none") != 0) return 2;
 
     failed = strcmp(scenario, "native") == 0;
@@ -382,7 +417,7 @@ int main(int argc, char **argv)
     outcome = access_phase(&request, result);
 
     CHECK(pcre_inits == pcre_dones && !pcre_misuse && pcre_pool == &previous_pcre_pool);
-    CHECK(!bad_arguments && request.ctx == &created);
+    CHECK(!bad_arguments && request.ctx == &created && hostnames_set == 1);
 
     if (strcmp(scenario, "allow") == 0) {
         CHECK(result == NGX_DECLINED && outcome == SERVED);
@@ -512,7 +547,8 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_allowed_request_runs_every_phase_once(self):
-        for state in ("none", "no-headers", "empty-header-value", "empty-body"):
+        for state in ("none", "no-headers", "empty-header-value", "empty-body",
+                      "no-host", "http2"):
             for satisfy in SATISFY:
                 with self.subTest(state=state, satisfy=satisfy):
                     self.case("allow", 0, 0, satisfy, state)

@@ -386,8 +386,6 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
     if (ctx->body_requested == 0)
     {
-        ngx_int_t rc = NGX_OK;
-
         ctx->body_requested = 1;
 
         dd("asking for the request body, if any. Count: %d",
@@ -433,6 +431,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
     {
         int ret = 0;
         int already_inspected = 0;
+        int processed;
 
         dd("request body is ready to be processed");
 
@@ -462,16 +461,16 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             dd("request body inspection: file -- %s", file_name);
 
             /*
-             * msc_request_body_from_file()/msc_append_request_body() return
-             * 0 not only on a genuine failure but also -- indistinguishably,
-             * from the caller's side -- whenever SecRequestBodyLimitAction
-             * is ProcessPartial and the body exceeds SecRequestBodyLimit:
-             * libmodsecurity deliberately truncates at the limit and
-             * reports it the same way (see Transaction::appendRequestBody(),
-             * which is what requestBodyFromFile() delegates to). That is
-             * normal, by-design behavior, not an inspection bypass -- the
-             * truncated content is still evaluated -- so it must not fail
-             * the request closed.
+             * msc_request_body_from_file() and msc_append_request_body()
+             * return 0 in two cases that the caller cannot tell apart: when
+             * SecRequestBodyLimitAction is ProcessPartial and the body
+             * exceeds SecRequestBodyLimit (libmodsecurity truncates at the
+             * limit by design and still evaluates what it kept), and on a
+             * genuine read or allocation failure, in which case nothing is
+             * appended. Failing closed on 0 would reject every ProcessPartial
+             * request over the limit, so the return value is ignored. #430
+             * reads file-backed bodies in the connector, which takes the
+             * library's file read out of this path.
              */
             msc_request_body_from_file(ctx->modsec_transaction, file_name);
 
@@ -518,17 +517,15 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 /* XXX: once more -- is body can be modified ?  content-length need to be adjusted ? */
 
         old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
-        ret = msc_process_request_body(ctx->modsec_transaction);
+        processed = msc_process_request_body(ctx->modsec_transaction);
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
         ctx->request_body_processed = 1;
 
-        if (ret != 1) {
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                "ModSecurity: request body phase processing failed");
-            ctx->intervention_triggered = 1;
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-
+        /*
+         * An intervention the rules asked for comes first, even if the
+         * phase also reported a failure: it carries the rule's status and
+         * goes through error_page like any other.
+         */
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
         if (r->error_page) {
             return NGX_DECLINED;
@@ -536,6 +533,13 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
         if (rc != 0) {
             return rc;
+        }
+
+        if (processed != 1) {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                "ModSecurity: request body phase processing failed");
+            ctx->intervention_triggered = 1;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
     }
 

@@ -603,7 +603,7 @@ ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, o
  * filter_finalize and the NGX_ERROR result stop the content handler from
  * sending the original body.
  */
-static ngx_int_t
+ngx_int_t
 ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
 {
     void             *ctx;

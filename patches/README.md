@@ -29,4 +29,4 @@ host correction from their distributor or a locally rebuilt NGINX binary.
 `tests/modsecurity-phase4-h2-reset.t` checks that a Strict phase-4 reset
 arrives while a separate allowed stream is still open, then verifies that the
 allowed stream and another request complete on the same HTTP/2 connection.
-The CI workflows do not apply the patch yet, so they build an unpatched NGINX.
+The CI build jobs apply the patch before they build NGINX.

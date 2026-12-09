@@ -1,2 +1,3 @@
 /.github/scripts/apply-nginx-http2-patch.sh text eol=lf
+/.github/scripts/split-phase4-suites.sh text eol=lf
 /patches/*.patch text eol=lf

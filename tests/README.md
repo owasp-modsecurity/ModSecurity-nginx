@@ -79,8 +79,11 @@ Native engine Reject is an error in every mode, including safe; it does not
 emit a rule-policy JSON event or attempt a second response header. The error
 page suite also verifies target-location P1/P2 blocking after internal routing.
 
-No GitHub workflow runs the helper suites; run them locally as shown above.
-The native Perl suites run in the Linux and Windows build jobs.
+The `helper-tests` jobs of the Quality Assurance workflow run the helper suites
+with GCC and Clang, and the native Perl suites run in the Linux and Windows
+build jobs. Until the source changes of #377 land, the suites listed above run
+in their own steps, which may fail without failing the job. The workflow lists
+the native ones in `PHASE4_PENDING_SUITES`.
 
 `modsecurity-phase4-subrequest.t` checks that a disabled, header-only
 `auth_request` response cannot consume the main transaction's response headers
@@ -98,4 +101,6 @@ an NGINX built with the bundled host-core correction.
 To confirm the unpatched behavior, run it against an unpatched NGINX with
 `TEST_NGINX_H2_RESET_EXPECT_QUEUED=1`. That run requires the reset to remain
 queued during the passive wait and to arrive after the held sibling is
-released. The CI workflows do not apply the patch and do not run this check.
+released. The CI build jobs apply the patch; the `ubuntu-24.04-gcc-nginx-1.31.x`
+job first runs this check against the unpatched NGINX, then patches and
+rebuilds it.

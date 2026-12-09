@@ -13,9 +13,10 @@ top of the repository:
 
     CC=gcc python3 -m unittest discover -s tests -p 'test_native_intervention_runtime.py' -v
 
-For more about nginx tests, check their repository:
-http://hg.nginx.org/nginx-tests/
-On Windows, run from a Visual Studio Developer Command Prompt:
+On Windows, run it from a Visual Studio Developer Command Prompt:
 
     set CC=cl
     python -m unittest discover -s tests -p test_native_intervention_runtime.py -v
+
+For more about nginx tests, check their repository:
+http://hg.nginx.org/nginx-tests/

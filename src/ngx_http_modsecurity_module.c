@@ -137,6 +137,15 @@ ngx_inline char *ngx_str_to_char(ngx_str_t a, ngx_pool_t *p)
 }
 
 
+/*
+ * Applies the intervention libModSecurity holds for the transaction.
+ *
+ * Returns 0 when there is nothing to do, or the HTTP status to finalize the
+ * request with: the status of the rule, or 500 when the intervention cannot
+ * be processed.  Once the response header is sent neither can be applied,
+ * and NGX_ERROR is returned instead.  A negative value therefore means
+ * r->header_sent is set.
+ */
 int
 ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_request_t *r, ngx_int_t early_log)
 {
@@ -154,15 +163,17 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
     ctx = ngx_http_modsecurity_get_module_ctx(r);
     mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
 
+    if (ctx != NULL) {
+        /* Set only when this call installs a redirect. */
+        ctx->intervention_redirect = 0;
+    }
+
     if (ctx == NULL || mcf == NULL || transaction == NULL) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "ModSecurity: no context, configuration or "
                       "transaction to process the intervention");
         return r->header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
-
-    /* Set only when this call installs a redirect. */
-    ctx->intervention_redirect = 0;
 
     /*
      * msc_intervention() writes to the structure only when it returns 1.

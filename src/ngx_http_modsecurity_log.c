@@ -109,17 +109,19 @@ ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
      * makes), for a response replaced after a phase 1
      * intervention, for an upgraded connection (101: a clean close passes
      * the last buffer through the body filter, a timeout or an error does
-     * not), nor when the main request has sent no response at all
-     * (ctx->processed may come from an auth_request or mirror subrequest).
+     * not), nor when the request has sent no response at all.
      *
      * A post_action sets r->header_only before the log phase, so it is
      * not taken into account then; a header only response that has a
      * post_action gets the phase here, on an empty body. So may an
      * upgraded connection, if the post_action changes the status.
      *
-     * A subrequest logged with "log_subrequest on" shares the main
-     * request's ctx, but the main response may not be complete yet: only
-     * the main request may run the phase here.
+     * A subrequest gets no ctx (ngx_http_modsecurity_get_module_ctx()),
+     * also when logged with "log_subrequest on": r == r->main is only a
+     * safeguard.
+     *
+     * After a post_action, r has the loc conf of the post_action location:
+     * modsecurity_use_error_log is the one saved by the header filter.
      */
     if (r == r->main && ctx->processed && !ctx->response_body_processed
         && r->header_sent && (!r->header_only || r->post_action)
@@ -127,7 +129,6 @@ ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
         && r->headers_out.status != NGX_HTTP_SWITCHING_PROTOCOLS)
     {
         ModSecurityIntervention       intervention;
-        ngx_http_modsecurity_conf_t  *mcf;
 
         dd("response body was not processed, calling "
            "msc_process_response_body for %p", ctx);
@@ -143,15 +144,11 @@ ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
          * the status the transaction logs either, as
          * ngx_http_modsecurity_process_intervention() would.
          */
+        ngx_memzero(&intervention, sizeof(ModSecurityIntervention));
         intervention.status = 200;
-        intervention.url = NULL;
-        intervention.log = NULL;
-        intervention.disruptive = 0;
 
         if (msc_intervention(ctx->modsec_transaction, &intervention) > 0) {
-            mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
-
-            if (mcf != NULL && mcf->use_error_log) {
+            if (ctx->use_error_log) {
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "%s",
                               intervention.log ? intervention.log
                               : "(no log message was specified)");

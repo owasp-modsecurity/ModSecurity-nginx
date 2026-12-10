@@ -93,6 +93,14 @@ http {
             return 204;
         }
 
+        # modsecurity_use_error_log of this location, not of @post
+        location = /postaction-quiet {
+            modsecurity_use_error_log off;
+            proxy_pass http://127.0.0.1:8081/short;
+            proxy_http_version 1.1;
+            post_action @post;
+        }
+
         # an upgraded connection that ends with a timeout
         location /ws {
             proxy_pass http://127.0.0.1:8081;
@@ -102,8 +110,8 @@ http {
             proxy_read_timeout 1s;
         }
 
-        # the auth subrequest's response reaches the header filter; the
-        # client goes away before the main response
+        # the client goes away before the main response; the auth
+        # subrequest has no ctx
         location /authslow {
             auth_request /auth;
             proxy_pass http://127.0.0.1:8081;
@@ -113,7 +121,8 @@ http {
             return 200;
         }
 
-        # the logged subrequest finishes before the main response
+        # the logged subrequest finishes before the main response; it has
+        # no ctx
         location = /ssi {
             ssi on;
             proxy_pass http://127.0.0.1:8081;
@@ -129,7 +138,7 @@ EOF
 
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
-$t->plan(24);
+$t->plan(26);
 
 ###############################################################################
 
@@ -167,6 +176,16 @@ like($t->read_file('post.log'), qr/GET \/postaction /, 'post_action - run');
 
 like($t->read_file('error.log'), qr/intervention could not be applied/,
 	'not applied - warning');
+
+# modsecurity_use_error_log off in the location that sent the response
+
+get('/postaction-quiet');
+http_get('/');
+unlike($t->read_file('error.log'),
+	qr/\[id "11"\].*\[uri "\/postaction-quiet"\]/,
+	'not applied - modsecurity_use_error_log off');
+like($t->read_file('audit.log'), qr/\[id "15"\].*\[uri "\/postaction-quiet"\]/,
+	'not applied - modsecurity_use_error_log off - response body phase');
 
 # the status logged is the one sent, not the one of the deny
 

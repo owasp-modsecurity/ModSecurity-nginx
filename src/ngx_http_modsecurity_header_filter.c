@@ -726,6 +726,7 @@ ngx_int_t
 ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
 {
     ngx_http_modsecurity_ctx_t *ctx;
+    ngx_http_modsecurity_conf_t *mcf;
     ngx_list_part_t *part = &r->headers_out.headers.part;
     ngx_table_elt_t *data = part->elts;
     ngx_str_t key;
@@ -785,6 +786,9 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     r->filter_need_in_memory = 1;
 
     ctx->processed = 1;
+
+    mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
+    ctx->use_error_log = mcf->use_error_log;
     /*
      *
      * Assuming ModSecurity module is running immediately before the

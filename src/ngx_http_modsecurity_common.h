@@ -130,6 +130,8 @@ typedef struct {
      * after a finalize) must not append to or re-process it.
      */
     unsigned response_body_processed:1;
+    /* modsecurity_use_error_log of the location that sent the response */
+    unsigned use_error_log:1;
 } ngx_http_modsecurity_ctx_t;
 
 

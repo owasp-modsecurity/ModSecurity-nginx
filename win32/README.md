@@ -33,6 +33,7 @@
      1. Open a command-prompt and set the MSVC C++ compiler environment by executing: `C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat`
      2. Execute: `conan profile detect --force`
  * [Git for Windows 2.56.1](https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe)
+   * NOTE: nginx's `auto/configure` and the scripts in `.github/scripts` run in bash, which fails on CRLF line endings (`$'\r': command not found`). Git for Windows checks out with CRLF by default (`core.autocrlf=true`), so the build steps clone nginx and ModSecurity-nginx with `-c core.autocrlf=false`. The Docker image installs Git with LF checkout (see `docker/git.inf`).
  * [Strawberry Perl for Windows 5.42.3.1](https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54231_64bit/strawberry-perl-5.42.3.1-64bit.msi)
    * nginx build on Windows requires a native Perl build. The one included in MSYS2 triggers the following error:
         ```
@@ -54,13 +55,13 @@
     ```
  4. Checkout nginx source code
     ```shell
-    git clone -c advice.detachedHead=false --depth 1 https://github.com/nginx/nginx.git
+    git clone -c advice.detachedHead=false -c core.autocrlf=false --depth 1 https://github.com/nginx/nginx.git
     cd nginx
     ```
  5. Checkout ModSecurity-nginx
     ```shell
     mkdir -p objs/lib
-    git clone -c advice.detachedHead=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity-nginx.git objs/lib/ModSecurity-nginx
+    git clone -c advice.detachedHead=false -c core.autocrlf=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity-nginx.git objs/lib/ModSecurity-nginx
     ```
  6. Download third-party libraries
     * The CI scripts of ModSecurity-nginx pick the PCRE2, zlib and OpenSSL versions that the Windows CI jobs use (OpenSSL 4, or OpenSSL 3.5 LTS for nginx older than 1.29.8), download them from their GitHub releases and check their SHA-256 sums. `resolve-nginx-ref.sh` writes the versions to the file named by `GITHUB_ENV`, which sets them in the shell for the following steps.

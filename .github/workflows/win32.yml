@@ -97,7 +97,7 @@ jobs:
       - name: "4. Checkout nginx source code"
         run: |
           which cl nmake git conan
-          git clone -c advice.detachedHead=false --depth 1 https://github.com/nginx/nginx.git
+          git clone -c advice.detachedHead=false -c core.autocrlf=false --depth 1 https://github.com/nginx/nginx.git
       - name: "5. Checkout ModSecurity-nginx (the code under test)"
         uses: actions/checkout@v7
         with:

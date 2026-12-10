@@ -57,8 +57,10 @@ jobs:
           --build-arg RUN_TESTS=0 .
       - name: Check nginx and libModSecurity.dll in the image
         shell: cmd
+        # cmd reports only the errorlevel of the last line: "|| exit /b" stops
+        # at the first failed command (also in the other cmd steps)
         run: |
-          docker run --rm --entrypoint C:\src\nginx\objs\nginx.exe %IMAGE% -V
+          docker run --rm --entrypoint C:\src\nginx\objs\nginx.exe %IMAGE% -V || exit /b
           docker run --rm --entrypoint C:\src\nginx\objs\nginx.exe %IMAGE% -V 2>&1 | findstr /C:"--add-module=objs/lib/ModSecurity-nginx"
       - name: Run ModSecurity-nginx tests in the image
         timeout-minutes: 10
@@ -90,7 +92,7 @@ jobs:
       - name: "Prerequisites: Conan"
         shell: cmd
         run: |
-          pip3 install conan==2.35.0
+          pip3 install conan==2.35.0 || exit /b
           conan profile detect --force
       - name: "4. Checkout nginx source code"
         run: |
@@ -168,9 +170,9 @@ jobs:
         working-directory: nginx
         shell: cmd
         run: |
-          git clone -c advice.detachedHead=false --depth 1 https://github.com/nginx/nginx-tests.git test
-          copy objs\lib\ModSecurity\build\win32\build\Release\libModSecurity.dll objs
-          cd test
+          git clone -c advice.detachedHead=false --depth 1 https://github.com/nginx/nginx-tests.git test || exit /b
+          copy objs\lib\ModSecurity\build\win32\build\Release\libModSecurity.dll objs || exit /b
+          cd test || exit /b
           copy ..\objs\lib\ModSecurity-nginx\tests\*.*
       - name: "Tests 5. Run ModSecurity-nginx tests"
         timeout-minutes: 10
@@ -178,7 +180,7 @@ jobs:
         shell: cmd
         # TEMP without spaces or "~" short names (see the README's notes)
         run: |
-          if not exist C:\TEMP md C:\TEMP
+          if not exist C:\TEMP md C:\TEMP || exit /b
           set TEMP=C:\TEMP
           set TEST_NGINX_BINARY=..\objs\nginx.exe
           prove -v modsecurity*.t

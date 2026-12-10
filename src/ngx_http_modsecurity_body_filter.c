@@ -34,6 +34,61 @@ ngx_http_modsecurity_body_filter_init(void)
     return NGX_OK;
 }
 
+/*
+ * Ends the response after an intervention in the body filter, or after a
+ * phase that failed. status is a ngx_http_modsecurity_process_intervention()
+ * result, or NGX_HTTP_INTERNAL_SERVER_ERROR for a failed phase.
+ */
+static ngx_int_t
+ngx_http_modsecurity_body_intervention(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_int_t status)
+{
+    ctx->intervention_triggered = 1;
+
+    /*
+     * The response headers are normally out by now: ngx_http_header_filter()
+     * sets r->header_sent before the first body buffer reaches us. Filters
+     * that hold the headers back until they have the whole body (xslt,
+     * image_filter) run before this module, so they send the headers
+     * through our header filter before their output reaches this one.
+     * Only a header filter that runs after ours could still be holding
+     * them back; then the response can be replaced, as for a phase-3
+     * intervention.
+     */
+    if (status > 0 && !r->header_sent) {
+        if (ctx->intervention_redirect) {
+            return ngx_http_modsecurity_finalize_redirect(r, status);
+        }
+        return ngx_http_filter_finalize_request(r,
+            &ngx_http_modsecurity_module, status);
+    }
+
+    /*
+     * The headers are out, so the status cannot change any more:
+     * ngx_http_filter_finalize_request() would send a second status line
+     * and nginx would log "header already sent". NGX_ERROR stops the
+     * response: ngx_http_output_filter() sets c->error for it, and the
+     * request is then terminated and the connection closed whatever the
+     * request is finalized with.
+     *
+     * With proxy_cache, though, the upstream module keeps reading the
+     * upstream response after a downstream error and caches it once it
+     * is complete. Clearing u->cacheable makes it stop at once and drop
+     * the partly written cache file. This only matters when the
+     * intervention comes while the upstream response is still being read
+     * (SecResponseBodyLimitAction Reject); phase 4 runs on the last
+     * buffer, which nginx passes on only after the response was read and
+     * cached. proxy_store is left alone: clearing u->store would leave
+     * its temporary file behind.
+     */
+    if (r->upstream) {
+        r->upstream->cacheable = 0;
+    }
+
+    return NGX_ERROR;
+}
+
+
 ngx_int_t
 ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 {
@@ -154,11 +209,21 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         u_char *data = chain->buf->pos;
         int ret;
 
-        msc_append_response_body(ctx->modsec_transaction, data, chain->buf->last - data);
+        /*
+         * msc_append_response_body() returns 0 both on a genuine failure
+         * and, indistinguishably, on SecResponseBodyLimitAction
+         * ProcessPartial's by-design truncation at SecResponseBodyLimit
+         * (its docstring: "@retval false Operation failed, process partial
+         * demanded"). The truncated content is still evaluated, so this
+         * must not fail the request closed. See the matching comment on
+         * msc_request_body_from_file() in ngx_http_modsecurity_access.c.
+         */
+        msc_append_response_body(ctx->modsec_transaction, data,
+            chain->buf->last - data);
+
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
-        if (ret > 0) {
-            return ngx_http_filter_finalize_request(r,
-                &ngx_http_modsecurity_module, ret);
+        if (ret != 0) {
+            return ngx_http_modsecurity_body_intervention(r, ctx, ret);
         }
 
 /* XXX: chain->buf->last_buf || chain->buf->last_in_chain */
@@ -167,21 +232,29 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         if (is_request_processed) {
             ngx_pool_t *old_pool;
 
+            int processed;
+
             old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
-            msc_process_response_body(ctx->modsec_transaction);
+            processed = msc_process_response_body(ctx->modsec_transaction);
             ngx_http_modsecurity_pcre_malloc_done(old_pool);
             ctx->response_body_processed = 1;
 
 /* XXX: I don't get how body from modsec being transferred to nginx's buffer.  If so - after adjusting of nginx's
    XXX: body we can proceed to adjust body size (content-length).  see xslt_body_filter() for example */
+            /*
+             * An intervention the rules asked for comes first, even if the
+             * phase also reported a failure.
+             */
             ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
-            if (ret > 0) {
-                return ret;
+            if (ret != 0) {
+                return ngx_http_modsecurity_body_intervention(r, ctx, ret);
             }
-            else if (ret < 0) {
-                return ngx_http_filter_finalize_request(r,
-                    &ngx_http_modsecurity_module, NGX_HTTP_INTERNAL_SERVER_ERROR);
 
+            if (processed != 1) {
+                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                    "ModSecurity: response body phase processing failed");
+                return ngx_http_modsecurity_body_intervention(r, ctx,
+                    NGX_HTTP_INTERNAL_SERVER_ERROR);
             }
 
             /*

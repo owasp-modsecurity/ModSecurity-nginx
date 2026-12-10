@@ -79,10 +79,37 @@ ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
 }
 
 
+/*
+ * Maps a ngx_http_modsecurity_process_intervention() result to an access
+ * handler return code. 0 means "nothing to do"; anything else marks the
+ * transaction as finished (so later filters don't re-run the WAF on it) and
+ * yields either the intervention's own status, through
+ * ngx_http_modsecurity_access_intervention(), or, for -1 (headers already
+ * sent, cannot intervene), a fail-closed 500.
+ */
+static ngx_int_t
+ngx_http_modsecurity_intervention_rc(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_int_t ret)
+{
+    if (ret == 0) {
+        return 0;
+    }
+
+    ctx->intervention_triggered = 1;
+
+    if (ret < 0) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    return ngx_http_modsecurity_access_intervention(r, ret);
+}
+
+
 ngx_int_t
 ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 {
 
+    ngx_int_t                     rc;
     ngx_pool_t                   *old_pool;
     ngx_http_modsecurity_ctx_t   *ctx;
     ngx_http_modsecurity_conf_t  *mcf;
@@ -213,9 +240,9 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
          */
         dd("Processing intervention with the connection information filled in");
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
-        if (ret > 0) {
-            ctx->intervention_triggered = 1;
-            return ngx_http_modsecurity_access_intervention(r, ret);
+        rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
+        if (rc != 0) {
+            return rc;
         }
 
         const char *http_version;
@@ -262,9 +289,9 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
         dd("Processing intervention with the transaction information filled in (uri, method and version)");
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
-        if (ret > 0) {
-            ctx->intervention_triggered = 1;
-            return ngx_http_modsecurity_access_intervention(r, ret);
+        rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
+        if (rc != 0) {
+            return rc;
         }
 
         /**
@@ -319,9 +346,9 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         if (r->error_page) {
             return NGX_DECLINED;
             }
-        if (ret > 0) {
-            ctx->intervention_triggered = 1;
-            return ngx_http_modsecurity_access_intervention(r, ret);
+        rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
+        if (rc != 0) {
+            return rc;
         }
     }
 
@@ -364,8 +391,6 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
     if (ctx->body_requested == 0)
     {
-        ngx_int_t rc = NGX_OK;
-
         ctx->body_requested = 1;
 
         dd("asking for the request body, if any. Count: %d",
@@ -411,6 +436,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
     {
         int ret = 0;
         int already_inspected = 0;
+        int processed;
 
         dd("request body is ready to be processed");
 
@@ -439,6 +465,18 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
              */
             dd("request body inspection: file -- %s", file_name);
 
+            /*
+             * msc_request_body_from_file() and msc_append_request_body()
+             * return 0 in two cases that the caller cannot tell apart: when
+             * SecRequestBodyLimitAction is ProcessPartial and the body
+             * exceeds SecRequestBodyLimit (libmodsecurity truncates at the
+             * limit by design and still evaluates what it kept), and on a
+             * genuine read or allocation failure, in which case nothing is
+             * appended. Failing closed on 0 would reject every ProcessPartial
+             * request over the limit, so the return value is ignored. #430
+             * reads file-backed bodies in the connector, which takes the
+             * library's file read out of this path.
+             */
             msc_request_body_from_file(ctx->modsec_transaction, file_name);
 
             already_inspected = 1;
@@ -450,6 +488,8 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         {
             u_char *data = chain->buf->pos;
 
+            /* Return value deliberately ignored: see the comment on
+             * msc_request_body_from_file() above. */
             msc_append_request_body(ctx->modsec_transaction, data,
                 chain->buf->last - data);
 
@@ -466,8 +506,9 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
              *
              */
             ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
-            if (ret > 0) {
-                return ngx_http_modsecurity_access_intervention(r, ret);
+            rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
+            if (rc != 0) {
+                return rc;
             }
         }
 
@@ -481,16 +522,29 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 /* XXX: once more -- is body can be modified ?  content-length need to be adjusted ? */
 
         old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
-        msc_process_request_body(ctx->modsec_transaction);
-        ctx->request_body_processed = 1;
+        processed = msc_process_request_body(ctx->modsec_transaction);
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
+        ctx->request_body_processed = 1;
 
+        /*
+         * An intervention the rules asked for comes first, even if the
+         * phase also reported a failure: it carries the rule's status and
+         * goes through error_page like any other.
+         */
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
         if (r->error_page) {
             return NGX_DECLINED;
             }
-        if (ret > 0) {
-            return ngx_http_modsecurity_access_intervention(r, ret);
+        rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
+        if (rc != 0) {
+            return rc;
+        }
+
+        if (processed != 1) {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                "ModSecurity: request body phase processing failed");
+            ctx->intervention_triggered = 1;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
     }
 

@@ -146,9 +146,11 @@ WORKDIR ${MOD_SECURITY_DIR}
 # of Conan's default of 2 retries, 5 seconds apart.
 RUN git submodule update --init --recursive && `
     C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat && conan profile detect --force && `
-    powershell -NoProfile -Command "$conf = Join-Path (conan config home) 'global.conf'; `
-        Add-Content $conf 'tools.files.download:retry=10'; `
-        Add-Content $conf 'tools.files.download:retry_wait=30'" && `
+    powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; `
+        $conanHome = conan config home; `
+        if ($LASTEXITCODE -or -not $conanHome) { throw 'conan config home failed' }; `
+        Add-Content (Join-Path $conanHome 'global.conf') `
+            'tools.files.download:retry=10', 'tools.files.download:retry_wait=30'" && `
     vcbuild.bat && `
     copy build\win32\build\Release\libModSecurity.dll ..\..
 

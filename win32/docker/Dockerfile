@@ -123,13 +123,10 @@ WORKDIR ${MOD_SECURITY_DIR}
 
 # fetch submodules (bindings/python, others/libinjection, others/mbedtls,
 # test/test-cases/secrules-language-tests), recursively: the build needs
-# mbedtls' own tf-psa-crypto submodule
-RUN git submodule update --init --recursive
-
-# build
-RUN C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat && vcbuild.bat
-
-RUN cmd.exe /C copy build\win32\build\Release\libModSecurity.dll ..\..
+# mbedtls' own tf-psa-crypto submodule; then build and copy the DLL to objs
+RUN git submodule update --init --recursive && `
+    C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat && vcbuild.bat && `
+    copy build\win32\build\Release\libModSecurity.dll ..\..
 
 # ModSecurity-nginx
 # (build-nginx.sh fetches PCRE2, zlib & OpenSSL with its .github/scripts)

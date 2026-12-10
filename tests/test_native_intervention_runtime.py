@@ -27,36 +27,15 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 import shlex
-import shutil
 import subprocess
 import tempfile
 import unittest
 
+from runtime_harness import find_compiler, function_definition
+
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "src" / "ngx_http_modsecurity_module.c"
-
-
-def function_definition(source: str, name: str) -> str:
-    """Return the definition of name from its line to its closing brace."""
-    for match in re.finditer(rf"\b{re.escape(name)}\s*\(", source):
-        cursor = source.index("(", match.start())
-        depth = 0
-        for cursor in range(cursor, len(source)):
-            depth += {"(": 1, ")": -1}.get(source[cursor], 0)
-            if depth == 0:
-                break
-        body = re.compile(r"\s*\{").match(source, cursor + 1)
-        if body is None:
-            continue
-        depth = 0
-        for end in range(body.end() - 1, len(source)):
-            depth += {"{": 1, "}": -1}.get(source[end], 0)
-            if depth == 0:
-                start = source.rfind("\n", 0, match.start()) + 1
-                return source[start:end + 1]
-    raise AssertionError(f"{name} definition was not found")
 
 
 PREAMBLE = r"""
@@ -262,10 +241,18 @@ static void ngx_log_error(ngx_uint_t level, ngx_log_t *log, int err, const char 
     va_end(args);
 }
 static int early_log_calls;
+static ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_get_module_ctx(ngx_http_request_t *r);
+/*
+ * Like the real handler, it marks the transaction as logged itself, before
+ * the native logging phase, so that the LOG phase does not run it again.
+ */
 static ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
 {
-    (void) r;
+    ngx_http_modsecurity_ctx_t *ctx = ngx_http_modsecurity_get_module_ctx(r);
     ++early_log_calls;
+    if (ctx != NULL) {
+        ctx->logged = 1;
+    }
     return NGX_OK;
 }
 static void ngx_http_modsecurity_cleanup(void *data) { (void) data; }
@@ -566,18 +553,8 @@ SANITIZERS = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all",
 class NativeInterventionRuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cc = os.environ.get("CC", "cc")
-        # A complete executable path may contain Windows backslashes or spaces.
-        executable = shutil.which(cc)
-        compiler = [cc] if executable is not None else shlex.split(cc)
-        if executable is None and compiler:
-            executable = shutil.which(compiler[0])
-        if executable is None:
-            raise RuntimeError("set CC to a GCC, Clang or MSVC C17 compiler")
-        msvc = Path(compiler[0]).name.lower() in {"cl", "cl.exe"}
-        # Keep compiler-wrapper symlink names (e.g. gcc -> ccache).
-        compiler[0] = os.path.abspath(executable)
-        temporary = tempfile.TemporaryDirectory(prefix="nginx-native-intervention-")
+        compiler, msvc = find_compiler()
+        temporary =tempfile.TemporaryDirectory(prefix="nginx-native-intervention-")
         cls.addClassCleanup(temporary.cleanup)
         directory = Path(temporary.name)
         source = directory / "native_intervention.c"

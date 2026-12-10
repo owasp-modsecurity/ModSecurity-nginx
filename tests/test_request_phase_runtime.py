@@ -18,32 +18,14 @@ Or from a Visual Studio developer command prompt with MSVC:
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
-import re
-import shlex
-import shutil
 import subprocess
-import tempfile
 import unittest
+
+from runtime_harness import build_program, function_definition
 
 ROOT = Path(__file__).resolve().parents[1]
 ACCESS = ROOT / "src" / "ngx_http_modsecurity_access.c"
-
-
-def function_definition(source: str, name: str) -> str:
-    """Return the definition of name(), from its line to its closing brace."""
-    for match in re.finditer(rf"^{re.escape(name)}\s*\(", source, re.MULTILINE):
-        body = source.find("{", match.end())
-        depth = 0
-        for index in range(body, len(source)):
-            if source[index] == "{":
-                depth += 1
-            elif source[index] == "}":
-                depth -= 1
-                if depth == 0:
-                    return source[match.start():index + 1]
-    raise AssertionError(f"{name}() is not defined in {ACCESS.name}")
 
 
 PREAMBLE = r"""
@@ -548,35 +530,8 @@ SATISFY = ("all", "any")
 class RequestPhaseRuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cc = os.environ.get("CC", "cc")
-        # A complete executable path may contain Windows backslashes or spaces.
-        executable = shutil.which(cc)
-        compiler = [cc] if executable is not None else shlex.split(cc)
-        if executable is None and compiler:
-            executable = shutil.which(compiler[0])
-        if executable is None:
-            raise RuntimeError("set CC to GCC, Clang or MSVC cl")
-        msvc = Path(compiler[0]).name.lower() in {"cl", "cl.exe"}
-        # Preserve invocation names such as gcc -> ccache symlinks.
-        compiler[0] = os.path.abspath(executable)
-        workspace = tempfile.TemporaryDirectory(prefix="nginx-request-phase-")
-        cls.addClassCleanup(workspace.cleanup)
-        directory = Path(workspace.name)
-        source = directory / "request_phase.c"
-        source.write_text(program(ACCESS.read_text(encoding="utf-8")), encoding="utf-8")
-        cls.binary = directory / ("request_phase.exe" if os.name == "nt" else "request_phase")
-        if msvc:
-            flags = ["/nologo", "/std:c17", "/W4", "/WX", str(source),
-                     f"/Fe{cls.binary}", f"/Fo{directory / 'request_phase.obj'}"]
-        else:
-            flags = ["-std=c17", "-Wall", "-Wextra", "-Werror",
-                     str(source), "-o", str(cls.binary)]
-        build = subprocess.run(
-            [*compiler, *flags], cwd=directory,
-            capture_output=True, text=True, check=False, timeout=60,
-        )
-        if build.returncode:
-            raise AssertionError(f"Request phase helper build failed:\n{build.stdout}{build.stderr}")
+        cls.binary = build_program(cls, program(ACCESS.read_text(encoding="utf-8")),
+                                   "request_phase")
 
     def case(self, scenario: str, phase: int, value: int, satisfy: str,
              state: str = "none") -> None:

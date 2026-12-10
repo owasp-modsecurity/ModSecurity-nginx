@@ -160,16 +160,17 @@ file unreadable by unprivileged users (see the
 
 Rules after an internal redirect: when an internal redirect (`try_files`,
 `index`, `X-Accel-Redirect`, `error_page`) takes a request into a location
-whose rules differ from those of the location it entered first (its own
-`modsecurity_rules*`, or inherited from a different block), the request is
-inspected again in a new transaction with the rules of the location it is
-redirected to. The rules of that location apply in all phases: to the request
-(phases 1 and 2), to the response (phases 3 and 4) and to logging. Rules that
-only the first location defines do not apply there (its request rules have
-already run before the redirect), and neither do rule exclusions and other
-tuning that only it has (`SecRuleRemoveById`, `SecRuleUpdateTargetById`, ...):
-a request that passes the first location can be blocked in the location it is
-redirected to. Exclusions that only that location has do apply there. Put
+whose rules differ from those of the location the current transaction was
+started in (its own `modsecurity_rules*`, or inherited from a different block),
+the request is inspected again in a new transaction with the rules of the
+location it is redirected to. The rules of that location apply in all phases:
+to the request (phases 1 and 2), to the response (phases 3 and 4) and to
+logging. Rules that only the location the transaction was started in defines do
+not apply there (its request rules have already run before the redirect), and
+neither do rule exclusions and other tuning that only it has
+(`SecRuleRemoveById`, `SecRuleUpdateTargetById`, ...): a request that passes
+the location the transaction was started in can be blocked in the location it
+is redirected to. Exclusions that only that location has do apply there. Put
 rules, exclusions and tuning for redirected requests in the location that
 serves the request, or at `server` or `http` level. No new transaction is
 started after an intervention or once the response headers were sent. Nor is

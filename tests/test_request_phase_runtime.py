@@ -378,6 +378,7 @@ int main(int argc, char **argv)
     ngx_http_core_srv_conf_t core_srv_conf = {{sizeof(SERVER_NAME) - 1, (u_char *)SERVER_NAME}};
     u_char bytes[] = REQUEST_BODY;
     ngx_buf_t buffer = {0};
+    ngx_file_t body_file = {{0, NULL}};
     ngx_chain_t chain = {0};
     ngx_http_request_body_t body = {0};
     ngx_http_request_t request = {0};
@@ -438,6 +439,10 @@ int main(int argc, char **argv)
     else if (failed) { native_results[phase] = 0; intervention_results[phase] = value; }
     else if (intervened) intervention_results[phase] = value;
     else if (strcmp(scenario, "empty-uri") == 0) request.unparsed_uri.len = 0;
+    else if (strcmp(scenario, "body-file") == 0) {
+        /* the body is in a file; its helper returns value */
+        buffer.in_file = 1; buffer.file = &body_file; body_file_result = value;
+    }
     else if (strcmp(scenario, "allow") != 0) return 2;
 
     result = ngx_http_modsecurity_access_handler(&request);
@@ -459,6 +464,34 @@ int main(int argc, char **argv)
         CHECK(intervention_calls[REQUEST_BODY_PHASE] == 2);
         CHECK(headers_added == header_count && body_reads == 1 && body_appends == 1);
         CHECK(body_files == 0);
+        return 0;
+    }
+
+    if (strcmp(scenario, "body-file") == 0) {
+        for (later = CONNECTION; later < REQUEST_BODY_PHASE; ++later) {
+            CHECK(native_calls[later] == 1 && intervention_calls[later] == 1);
+        }
+        CHECK(body_reads == 1 && body_files == 1 && body_appends == 0);
+        if (value == NGX_OK) {
+            CHECK(result == NGX_DECLINED && outcome == SERVED);
+            CHECK(native_calls[REQUEST_BODY_PHASE] == 1 && created.request_body_processed);
+            CHECK(status_updates == 0 && !created.intervention_triggered);
+            return 0;
+        }
+        /* NGX_ERROR: the file could not be read.  The body phase does not
+         * run, and the request ends with a 500 that the audit log records;
+         * after the header NGX_ERROR closes it and the sent status stands. */
+        CHECK(native_calls[REQUEST_BODY_PHASE] == 0 && !created.request_body_processed);
+        CHECK(created.request_body_error && created.intervention_triggered);
+        CHECK(result == (request.header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR));
+        CHECK(outcome == result && finalize_calls == 0);
+        if (request.header_sent) CHECK(status_updates == 0);
+        else CHECK(status_updates == 1 && updated_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
+        /* A later run, for nginx's 500 page, ends it the same way without
+         * reading the body again. */
+        before = processing_count();
+        CHECK(ngx_http_modsecurity_access_handler(&request) == NGX_HTTP_INTERNAL_SERVER_ERROR);
+        CHECK(processing_count() == before && status_updates == (request.header_sent ? 0 : 1));
         return 0;
     }
 
@@ -547,6 +580,7 @@ def program(access: str) -> str:
     for name, result in (
         ("ngx_http_modsecurity_request_read", "void"),
         ("ngx_http_modsecurity_access_intervention", "static ngx_int_t"),
+        ("ngx_http_modsecurity_internal_error", "static ngx_int_t"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
         ("ngx_http_modsecurity_access_handler", "ngx_int_t"),
     ):
@@ -650,6 +684,17 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
 
     def test_empty_uri_is_refused_before_the_uri_phase(self):
         self.case("empty-uri", 0, 0, "all")
+
+    def test_body_file_is_passed(self):
+        for satisfy in SATISFY:
+            with self.subTest(satisfy=satisfy):
+                self.case("body-file", 0, 0, satisfy)
+
+    def test_body_file_read_error_ends_the_request_with_500(self):
+        for state in ("none", "header-sent"):
+            for satisfy in SATISFY:
+                with self.subTest(state=state, satisfy=satisfy):
+                    self.case("body-file", 0, -1, satisfy, state)
 
     def test_interventions_are_enforced_as_before(self):
         for name, phase in PHASES.items():

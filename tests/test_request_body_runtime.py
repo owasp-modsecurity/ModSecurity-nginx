@@ -27,49 +27,14 @@ Or from a Visual Studio developer command prompt with MSVC:
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import re
-import shlex
-import shutil
 import subprocess
-import tempfile
 import unittest
 
+from runtime_harness import build_program, function_definition
+
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def function_definition(source: str, name: str) -> str:
-    """Return the definition of a function, from its name to its last brace.
-
-    The return type, which NGINX style puts on the line before, is not
-    included. Comments, strings and character constants are skipped when
-    the braces are counted.
-    """
-    start = source.find("\n" + name + "(")
-    if start < 0:
-        raise AssertionError(f"{name}() not found")
-    start += 1
-    depth = 0
-    i = source.index("{", start)
-    while i < len(source):
-        if source.startswith("//", i):
-            i = source.index("\n", i)
-        elif source.startswith("/*", i):
-            i = source.index("*/", i) + 1
-        elif source[i] in "\"'":
-            quote = source[i]
-            i += 1
-            while source[i] != quote:
-                i += 2 if source[i] == "\\" else 1
-        elif source[i] == "{":
-            depth += 1
-        elif source[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return source[start:i + 1] + "\n"
-        i += 1
-    raise AssertionError(f"{name}() has no end")
 
 
 PREAMBLE = r"""
@@ -651,44 +616,15 @@ def program(access: str) -> str:
         ("static ngx_int_t", "ngx_http_modsecurity_request_phase_failed"),
         ("ngx_int_t", "ngx_http_modsecurity_access_handler"),
     ):
-        helpers += "\n" + result + "\n" + function_definition(access, name)
+        helpers += "\n" + result + "\n" + function_definition(access, name) + "\n"
     return PREAMBLE + helpers + CASES
 
 
 class RequestBodyRuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cc = os.environ.get("CC", "cc")
-        # A complete executable path may contain Windows backslashes or spaces.
-        executable = shutil.which(cc)
-        compiler = [cc] if executable is not None else shlex.split(cc)
-        if executable is None and compiler:
-            executable = shutil.which(compiler[0])
-        if executable is None:
-            raise RuntimeError("set CC to GCC, Clang or MSVC cl")
-        msvc = Path(compiler[0]).name.lower() in {"cl", "cl.exe"}
-        # Preserve invocation names such as gcc -> ccache symlinks.
-        compiler[0] = os.path.abspath(executable)
-        workspace = tempfile.TemporaryDirectory(prefix="modsec-request-body-")
-        cls.addClassCleanup(workspace.cleanup)
-        directory = Path(workspace.name)
-        source = directory / "request_body.c"
-        source.write_text(program(
-            (ROOT / "src/ngx_http_modsecurity_access.c").read_text(encoding="utf-8")
-        ), encoding="utf-8")
-        cls.binary = directory / ("request_body.exe" if os.name == "nt" else "request_body")
-        if msvc:
-            flags = ["/nologo", "/std:c17", "/W4", "/WX", str(source),
-                     f"/Fe{cls.binary}", f"/Fo{directory / 'request_body.obj'}"]
-        else:
-            flags = ["-std=c17", "-Wall", "-Wextra", "-Werror",
-                     str(source), "-o", str(cls.binary)]
-        build = subprocess.run(
-            [*compiler, *flags], cwd=directory,
-            capture_output=True, text=True, check=False, timeout=60,
-        )
-        if build.returncode:
-            raise AssertionError(f"build failed:\n{build.stdout}{build.stderr}")
+        access = (ROOT / "src/ngx_http_modsecurity_access.c").read_text(encoding="utf-8")
+        cls.binary = build_program(cls, program(access), "request_body")
 
     def case(self, name: str, parameter: int = 0) -> None:
         result = subprocess.run(

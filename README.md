@@ -249,7 +249,10 @@ the lock lets another process write while the other thread is still writing.
 As a consequence a thread pool with more than one thread gives no additional
 logging parallelism, and inline or early logging on the event loop can wait
 for the mutex while another transaction's phase 5 and audit write run, so that
-wait is not bounded by the request's own logging time. `threads=1` is enough.
+wait is not bounded by the request's own logging time. With
+`SecAuditLogType HTTPS` that write is an upload to the remote server, so the
+event loop can wait for another transaction's upload as well as for its own.
+`threads=1` is enough.
 
 This directive requires nginx built with `--with-threads` and with PCRE2;
 other builds refuse it at configuration time, except for
@@ -276,10 +279,16 @@ not process it.
 The feature is experimental, and it needs a libmodsecurity that supports
 processing transactions concurrently -- the way the threaded Apache MPMs use
 it: phases 1 to 4 of one transaction still run on the event loop while phase 5
-of another runs in the thread. Two caveats are worth knowing about:
+of another runs in the thread. Three caveats are worth knowing about:
 
 * `SecDebugLog` writes made during phases 1 to 4 are not covered by the mutex
   and can interleave with debug log writes from the thread;
+* a persistent collection (`ip`, `global`, ...) that `setvar` updates in
+  phase 5 and in an earlier phase can be updated by the thread and by the
+  event loop of one worker at the same time. The in-memory backend locks each
+  update, but a read-modify-write such as `setvar:ip.counter=+1` is not
+  atomic, so concurrent increments can be lost. Without this directive an
+  in-memory collection is only ever updated by one thread;
 * the LMDB collection backend (`--with-lmdb`) has not been reviewed for use
   from several threads of one process.
 

@@ -240,9 +240,16 @@ like($frame->{data}, qr/TEST-OK-IF-YOU-SEE-THIS/, "POST with auth_request (reque
 
 }
 
-# before nginx 1.31.0, nginx accepts a Transfer-Encoding header over HTTP/2
-# and reads the body by its Content-Length: the body is inspected, also on
-# an internal redirect (since 1.31.0, nginx rejects the request with 400)
+# nginx rejects "Transfer-Encoding: chunked" together with a Content-Length
+# over HTTP/2 with 400 from 1.21.1 to 1.28.0 and in 1.29.0 (through
+# ngx_http_process_request_header()), and any Transfer-Encoding header
+# since 1.31.0; 1.28.1 and later 1.28.x, and 1.29.1 to 1.30.x accept it
+# and read the body by its Content-Length: the body is inspected, also on
+# an internal redirect
+
+my $te_rejected = $t->has_version('1.31.0')
+	|| ($t->has_version('1.21.1') && !$t->has_version('1.28.1'))
+	|| ($t->has_version('1.29.0') && !$t->has_version('1.29.1'));
 
 $s = Test::Nginx::HTTP2->new();
 $sid = $s->new_stream({ headers => [
@@ -255,7 +262,7 @@ $sid = $s->new_stream({ headers => [
 $s->h2_body('VERY BAD BODY');
 $frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
 ($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
-is($frame->{headers}->{':status'}, $t->has_version('1.31.0') ? 400 : 403,
+is($frame->{headers}->{':status'}, $te_rejected ? 400 : 403,
 	'Transfer-Encoding with Content-Length: body inspected');
 
 ###############################################################################

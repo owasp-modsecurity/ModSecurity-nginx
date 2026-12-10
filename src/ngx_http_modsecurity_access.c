@@ -187,9 +187,9 @@ ngx_http_modsecurity_request_line_rejected(ngx_http_request_t *r)
  * (before, it serves it as any other method).  The body of a CONNECT that
  * nginx 1.31.0 to 1.31.2 accepts through the tunnel module is dropped too
  * on an internal redirect: it is not passed on uninspected.  HTTP/2 and
- * HTTP/3 frame the body themselves, and before nginx 1.31.0 they accept a
- * Transfer-Encoding header and read the body by its Content-Length: keep
- * reading the body there.
+ * HTTP/3 frame the body themselves: keep reading the body there.  Which
+ * Transfer-Encoding header nginx accepts over HTTP/2 depends on its version
+ * (see tests/modsecurity-request-body-h2.t).
  */
 static ngx_uint_t
 ngx_http_modsecurity_body_refused(ngx_http_request_t *r)

@@ -31,6 +31,7 @@ use warnings;
 use strict;
 
 use Test::More;
+use File::Spec;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
@@ -48,6 +49,12 @@ if (!defined $module) {
 	($module = $Test::Nginx::NGINX) =~ s![^/\\]*$!!;
 	$module .= 'ngx_http_modsecurity_test_access_module.so';
 }
+
+# nginx takes a relative load_module path from its prefix, the test
+# directory
+
+$module = File::Spec->rel2abs($module);
+$module =~ s!\\!/!g;
 
 plan(skip_all => "no test access module ($module)") unless -f $module;
 

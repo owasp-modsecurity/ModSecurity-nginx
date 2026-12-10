@@ -194,7 +194,9 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
-        ctx->access_fallback = fallback;
+        if (fallback) {
+            ctx->access_fallback = 1;
+        }
 
         /**
          * FIXME: Check if it is possible to hook on nginx on a earlier phase.

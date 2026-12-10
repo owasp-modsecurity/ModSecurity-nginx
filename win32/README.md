@@ -47,8 +47,9 @@
     ```shell
     C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat
     ```
- 3. From this command prompt, launch a `MSYS2 UCRT64 Shell` (to inherit MSVC C++ compiler environment)
+ 3. From this command prompt, launch a `MSYS2 UCRT64 Shell` that inherits the MSVC C++ compiler environment and the Windows `PATH`, so that it finds `cl`, `nmake`, `git` and `conan`. Without `MSYS2_PATH_TYPE=inherit`, MSYS2 replaces `PATH` with the Windows system directories. Run the following build steps in this shell (not in the command prompt).
     ```shell
+    set MSYS2_PATH_TYPE=inherit
     c:\msys64\ucrt64.exe
     ```
  4. Checkout nginx source code
@@ -85,7 +86,8 @@
     # recursively: the build needs mbedtls' own tf-psa-crypto submodule
     git submodule update --init --recursive
 
-    vcbuild.bat
+    # vcbuild.bat is a cmd script, and bash does not search the current directory
+    cmd //c vcbuild.bat
 
     cd ../../..
     ```

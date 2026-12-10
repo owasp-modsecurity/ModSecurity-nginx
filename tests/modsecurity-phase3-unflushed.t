@@ -161,11 +161,21 @@ my $big_size = 64 * 1024 ** 3;
 my $big = $t->testdir() . '/big';
 
 if ($^O ne 'MSWin32' && open(my $fh, '>', $big)) {
-	truncate($fh, $big_size);
+	# a file size limit would deliver SIGXFSZ: let truncate() fail instead
+	local $SIG{XFSZ} = 'IGNORE';
+
+	# probe with 64 MiB first: without sparse files, all of it is written
+	if (truncate($fh, 64 * 1024 ** 2)
+		&& ((stat $fh)[12] // 0) * 512 <= 1024 * 1024)
+	{
+		truncate($fh, $big_size);
+	}
+
 	close $fh;
 
-	# not sparse: do not keep the disk space
-	unlink $big if ((stat $big)[12] // 0) * 512 > 1024 * 1024;
+	# not sparse, or not extended: do not keep the disk space
+	unlink $big if ((stat $big)[12] // 0) * 512 > 1024 * 1024
+		|| (-s $big // 0) != $big_size;
 }
 
 $t->run_daemon(\&fastcgi_daemon, port(8083));

@@ -168,6 +168,7 @@ static int finalize_calls, error_log_calls, error_log_level;
 static ngx_int_t finalized_with;
 static size_t expected_body_size = sizeof(REQUEST_BODY) - 1;
 static const char *expected_host = REQUEST_HOST, *expected_version = REQUEST_VERSION;
+static const char *expected_uri = REQUEST_URI;
 static int hostnames_set;
 static char error_log_message[256];
 
@@ -260,7 +261,7 @@ static int msc_process_connection(Transaction *t, const char *client, int client
 static int msc_process_uri(Transaction *t, const char *uri, const char *method,
     const char *version)
 {
-    if (t != &transaction || strcmp(uri, REQUEST_URI) != 0
+    if (t != &transaction || strcmp(uri, expected_uri) != 0
         || strcmp(method, REQUEST_METHOD) != 0 || strcmp(version, expected_version) != 0)
     {
         bad_arguments = 1;
@@ -429,7 +430,9 @@ int main(int argc, char **argv)
     if (strcmp(scenario, "native") == 0) native_results[phase] = value;
     else if (failed) { native_results[phase] = 0; intervention_results[phase] = value; }
     else if (intervened) intervention_results[phase] = value;
-    else if (strcmp(scenario, "empty-uri") == 0) request.unparsed_uri.len = 0;
+    else if (strcmp(scenario, "empty-uri") == 0) {
+        request.unparsed_uri.len = 0; expected_uri = "";
+    }
     else if (strcmp(scenario, "allow") != 0) return 2;
 
     result = ngx_http_modsecurity_access_handler(&request);
@@ -438,7 +441,8 @@ int main(int argc, char **argv)
     CHECK(pcre_inits == pcre_dones && !pcre_misuse && pcre_pool == &previous_pcre_pool);
     CHECK(!bad_arguments && request.ctx == &created && hostnames_set == 1);
 
-    if (strcmp(scenario, "allow") == 0) {
+    /* An empty URI reaches the URI phase as "", and every phase runs. */
+    if (strcmp(scenario, "allow") == 0 || strcmp(scenario, "empty-uri") == 0) {
         CHECK(result == NGX_DECLINED && outcome == SERVED);
         CHECK(finalize_calls == 0 && error_log_calls == 0 && status_updates == 0);
         CHECK(!created.intervention_triggered && created.request_body_processed);
@@ -446,15 +450,6 @@ int main(int argc, char **argv)
             CHECK(native_calls[later] == 1 && intervention_calls[later] == 1);
         }
         CHECK(headers_added == header_count && body_reads == 1 && body_appends == 1);
-        return 0;
-    }
-
-    if (strcmp(scenario, "empty-uri") == 0) {
-        /* Unchanged: an empty URI is refused before the URI phase. */
-        CHECK(result == NGX_HTTP_INTERNAL_SERVER_ERROR && outcome == result);
-        CHECK(native_calls[CONNECTION] == 1 && native_calls[URI] == 0);
-        CHECK(native_calls[REQUEST_HEADERS] == 0 && headers_added == 0 && body_reads == 0);
-        CHECK(finalize_calls == 0 && error_log_calls == 0);
         return 0;
     }
 
@@ -635,8 +630,10 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
             with self.subTest(phase=name):
                 self.case("native", phase, 0, "all", "error-page")
 
-    def test_empty_uri_is_refused_before_the_uri_phase(self):
-        self.case("empty-uri", 0, 0, "all")
+    def test_empty_uri_is_passed_to_the_uri_phase(self):
+        for satisfy in SATISFY:
+            with self.subTest(satisfy=satisfy):
+                self.case("empty-uri", 0, 0, satisfy)
 
     def test_interventions_are_enforced_as_before(self):
         for name, phase in PHASES.items():

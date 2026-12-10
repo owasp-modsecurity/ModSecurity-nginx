@@ -309,16 +309,18 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         if (n_uri == (char*)-1 || n_method == (char*)-1) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
+        /*
+         * When nginx answers a malformed request with 400 through an
+         * error_page that leads to a named location, the request line may
+         * be incomplete: an HTTP/2 or HTTP/3 request whose :method or :path
+         * was absent or rejected has no method or no URI.
+         * msc_process_uri() requires C strings: pass them empty.
+         */
         if (n_uri == NULL) {
             dd("uri is of length zero");
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            n_uri = "";
         }
         if (n_method == NULL) {
-            /*
-             * An HTTP/2 request without :method has a URI but no method
-             * when nginx answers its 400 through an error_page that leads
-             * to a named location; msc_process_uri() requires a C string.
-             */
             dd("method is of length zero");
             n_method = "";
         }

@@ -26,10 +26,6 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 
-#ifdef _MSC_VER
-#define strdup _strdup
-#endif
-
 static ngx_int_t ngx_http_modsecurity_init(ngx_conf_t *cf);
 static void *ngx_http_modsecurity_create_main_conf(ngx_conf_t *cf);
 static char *ngx_http_modsecurity_init_main_conf(ngx_conf_t *cf, void *conf);
@@ -456,6 +452,37 @@ ngx_http_modsecurity_get_module_ctx(ngx_http_request_t *r)
     return ctx;
 }
 
+/*
+ * The msc_rules_*() functions return their error in a buffer the caller
+ * must free.  nginx prints the string a handler returns but never frees it:
+ * copy the message into the configuration pool, free libmodsecurity's
+ * buffer, and never return NULL, which nginx would take as NGX_CONF_OK.
+ */
+static char *
+ngx_http_modsecurity_rules_error(ngx_conf_t *cf, const char *error)
+{
+    size_t   len;
+    char    *rv;
+
+    if (error == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    len = ngx_strlen(error);
+    rv = ngx_pnalloc(cf->pool, len + 1);
+    if (rv != NULL) {
+        ngx_memcpy(rv, error, len + 1);
+    }
+
+#if defined(MODSECURITY_CHECK_VERSION) && MODSECURITY_VERSION_NUM >= 30130100
+    msc_rules_error_cleanup(error);
+#else
+    free((char *) error);
+#endif
+
+    return (rv != NULL) ? rv : NGX_CONF_ERROR;
+}
+
 char *
 ngx_conf_set_rules(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -480,7 +507,7 @@ ngx_conf_set_rules(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     if (res < 0) {
         dd("Failed to load the rules: '%s' - reason: '%s'", rules, error);
-        return strdup(error);
+        return ngx_http_modsecurity_rules_error(cf, error);
     }
 
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_modsecurity_module);
@@ -514,7 +541,7 @@ ngx_conf_set_rules_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     if (res < 0) {
         dd("Failed to load the rules from: '%s' - reason: '%s'", rules_set, error);
-        return strdup(error);
+        return ngx_http_modsecurity_rules_error(cf, error);
     }
 
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_modsecurity_module);
@@ -553,7 +580,7 @@ ngx_conf_set_rules_remote(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     if (res < 0) {
         dd("Failed to load the rules from: '%s'  - reason: '%s'", rules_remote_server, error);
-        return strdup(error);
+        return ngx_http_modsecurity_rules_error(cf, error);
     }
 
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_modsecurity_module);
@@ -909,7 +936,7 @@ ngx_http_modsecurity_merge_conf(ngx_conf_t *cf, void *parent, void *child)
     rules = msc_rules_merge(c->rules_set, p->rules_set, &error);
 
     if (rules < 0) {
-        return strdup(error);
+        return ngx_http_modsecurity_rules_error(cf, error);
     }
 
 #if defined(MODSECURITY_DDEBUG) && (MODSECURITY_DDEBUG)

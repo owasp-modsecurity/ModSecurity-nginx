@@ -320,8 +320,11 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
          * internal redirect to a URI sets r->uri, not r->unparsed_uri.
          * msc_process_uri() requires C strings: pass them empty.  The empty
          * URI is deliberate: REQUEST_URI is what nginx kept of the client's
-         * request line, empty if it rejected it, as on any other error_page
-         * pass, and not the error_page target.
+         * request line (r->unparsed_uri), as on any other error_page pass,
+         * and not the error_page target.  It can be empty even when nginx
+         * parsed the request line and rejected only its URI (for example
+         * "GET /../x HTTP/1.0"): the rules do not see the target the client
+         * sent then.
          */
         if (n_uri == NULL) {
             dd("uri is of length zero");

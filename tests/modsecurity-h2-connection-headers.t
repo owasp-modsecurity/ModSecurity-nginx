@@ -135,13 +135,20 @@ $t->write_file('protocol', 'SEE-THIS');
 $t->write_file('protocol11', 'SEE-THIS');
 $t->run_daemon(\&http09_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8082));
-$t->plan(12);
+$t->plan(13);
 
 ###############################################################################
 
 # HTTP/1: both headers are sent, and seen.
 
-like(http_get('/connection'), qr/^HTTP.* 403/, 'Connection seen over HTTP/1');
+like(http_get('/connection'), qr/^HTTP.* 403/,
+	'Connection seen over HTTP/1.0');
+like(http(<<'EOF'), qr/^HTTP.* 403/, 'Connection seen over HTTP/1.1');
+GET /connection HTTP/1.1
+Host: localhost
+Connection: close
+
+EOF
 # A keepalive request, followed by one that closes the connection so that
 # http() does not wait for a timeout.
 like(http(<<'EOF'), qr/^HTTP.* 403/, 'Keep-Alive seen over HTTP/1');

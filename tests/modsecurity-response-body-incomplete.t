@@ -63,7 +63,7 @@ http {
             SecRule REQUEST_URI "!@rx ^/(?:complete|large)$" "id:11,phase:4,deny,log,status:403,chain"
                 SecRule RESPONSE_BODY "@contains BAD BODY" "t:none"
             SecRule REQUEST_METHOD "@streq HEAD" "id:14,phase:4,pass,log"
-            SecRule REQUEST_URI "@rx ^/(?:ws|authslow)$" "id:16,phase:4,pass,log"
+            SecRule REQUEST_URI "@rx ^/(?:ws|ws-postaction|authslow)$" "id:16,phase:4,pass,log"
             SecRule REQUEST_URI "@streq /ssi" "id:17,phase:4,pass,log"
             SecRule REQUEST_URI "@streq /ssi" "id:18,phase:4,pass,log,chain"
                 SecRule RESPONSE_BODY "@contains HEAD FRAGMENT TAIL" "t:none"
@@ -101,8 +101,30 @@ http {
             post_action @post;
         }
 
+        # a post_action sets r->header_only, and one that answers itself
+        # changes the status: neither may decide the response body phase
+        location = /head-postaction {
+            proxy_pass http://127.0.0.1:8081/short;
+            proxy_http_version 1.1;
+            post_action @post200;
+        }
+
+        location @post200 {
+            access_log %%TESTDIR%%/post200.log;
+            return 200 "x";
+        }
+
+        location = /ws-postaction {
+            proxy_pass http://127.0.0.1:8081/ws;
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+            proxy_read_timeout 1s;
+            post_action @post200;
+        }
+
         # an upgraded connection that ends with a timeout
-        location /ws {
+        location = /ws {
             proxy_pass http://127.0.0.1:8081;
             proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;
@@ -138,7 +160,7 @@ EOF
 
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
-$t->plan(26);
+$t->plan(30);
 
 ###############################################################################
 
@@ -208,6 +230,25 @@ http_get('/');
 like($t->read_file('audit.log'), qr/\[id "13"\].*\[uri "\/ws"\]/, 'upgrade - logged');
 unlike($t->read_file('audit.log'), qr/\[id "16"\].*\[uri "\/ws"\]/,
 	'upgrade - no response body phase');
+
+# nor do they after a post_action, which sets r->header_only and, when it
+# answers itself, changes the status
+
+http_head('/head-postaction');
+http_get('/');
+like($t->read_file('post200.log'), qr/HEAD \/head-postaction /,
+	'HEAD post_action - run');
+unlike($t->read_file('audit.log'),
+	qr/\[id "14"\].*\[uri "\/head-postaction"\]/,
+	'HEAD post_action - no response body phase');
+
+http('GET /ws-postaction HTTP/1.1' . CRLF . 'Host: localhost' . CRLF
+	. 'Upgrade: websocket' . CRLF . 'Connection: Upgrade' . CRLF . CRLF);
+http_get('/');
+like($t->read_file('post200.log'), qr/GET \/ws-postaction /,
+	'upgrade post_action - run');
+unlike($t->read_file('audit.log'), qr/\[id "16"\].*\[uri "\/ws-postaction"\]/,
+	'upgrade post_action - no response body phase');
 
 # nor a request that sent no response
 

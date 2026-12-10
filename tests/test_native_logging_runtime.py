@@ -315,12 +315,26 @@ run_late_body(const char *scenario, int parameter)
         intervention_status = 403; ctx.use_error_log = 0;
     }
     else if (strcmp(scenario, "body-reenter") == 0) body_reenter = 1;
+    /*
+     * The log handler decides on what the header filter recorded, not on
+     * r->header_only or the status, which a post_action changes.
+     */
     else if (strcmp(scenario, "body-post-action") == 0) {
         request.header_only = 1; request.post_action = 1;
     }
-    else if (strcmp(scenario, "body-header-only") == 0) { request.header_only = 1; runs = 0; }
+    else if (strcmp(scenario, "body-header-only") == 0) { ctx.no_response_body = 1; runs = 0; }
+    else if (strcmp(scenario, "body-post-action-header-only") == 0) {
+        request.header_only = 1; request.post_action = 1;
+        ctx.no_response_body = 1; runs = 0;
+    }
     else if (strcmp(scenario, "body-upgrade") == 0) {
-        request.headers_out.status = NGX_HTTP_SWITCHING_PROTOCOLS; runs = 0;
+        request.headers_out.status = NGX_HTTP_SWITCHING_PROTOCOLS;
+        ctx.no_response_body = 1; runs = 0;
+    }
+    else if (strcmp(scenario, "body-post-action-upgrade") == 0) {
+        /* the post_action answered 200 after the 101 */
+        request.headers_out.status = 200; request.header_only = 1;
+        request.post_action = 1; ctx.no_response_body = 1; runs = 0;
     }
     else if (strcmp(scenario, "body-not-sent") == 0) { request.header_sent = 0; runs = 0; }
     else if (strcmp(scenario, "body-not-processed") == 0) { ctx.processed = 0; runs = 0; }
@@ -527,7 +541,9 @@ class NativeLoggingRuntimeTests(unittest.TestCase):
                 self.case(scenario)
 
     def test_late_response_body_phase_is_skipped(self):
-        for scenario in ("body-header-only", "body-upgrade", "body-not-sent",
+        for scenario in ("body-header-only", "body-post-action-header-only",
+                         "body-upgrade", "body-post-action-upgrade",
+                         "body-not-sent",
                          "body-not-processed", "body-done",
                          "body-intervention", "body-subrequest",
                          "body-missing"):

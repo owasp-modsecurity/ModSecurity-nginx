@@ -105,16 +105,19 @@ ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
      * inspected and logged.
      *
      * As before, there is no response body phase for a response which
-     * nginx marks header only (HEAD, and a 204 or 304 that nginx itself
-     * makes), for a response replaced after a phase 1
+     * nginx marks header only (HEAD, and a 204 or 304: over HTTP/1 only
+     * one without a status line, e.g. one that nginx itself makes), for a
+     * response replaced after a phase 1
      * intervention, for an upgraded connection (101: a clean close passes
      * the last buffer through the body filter, a timeout or an error does
-     * not), nor when the request has sent no response at all.
+     * not), nor when the request has sent no response at all
+     * (r->header_sent: no_response_body is only recorded once a header
+     * went out, e.g. not for "return 444").
      *
-     * A post_action sets r->header_only before the log phase, so it is
-     * not taken into account then; a header only response that has a
-     * post_action gets the phase here, on an empty body. So may an
-     * upgraded connection, if the post_action changes the status.
+     * Header only and the 101 come from ctx->no_response_body, which the
+     * header filter records after nginx's own header filters: a post_action
+     * sets r->header_only and may change the status and r->upstream before
+     * the log phase, so neither can be read here.
      *
      * A subrequest gets no ctx (ngx_http_modsecurity_get_module_ctx()),
      * also when logged with "log_subrequest on": r == r->main is only a
@@ -124,9 +127,8 @@ ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
      * modsecurity_use_error_log is the one saved by the header filter.
      */
     if (r == r->main && ctx->processed && !ctx->response_body_processed
-        && r->header_sent && (!r->header_only || r->post_action)
-        && !ctx->intervention_triggered
-        && r->headers_out.status != NGX_HTTP_SWITCHING_PROTOCOLS)
+        && r->header_sent && !ctx->no_response_body
+        && !ctx->intervention_triggered)
     {
         ModSecurityIntervention       intervention;
 

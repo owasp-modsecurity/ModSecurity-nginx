@@ -132,6 +132,13 @@ typedef struct {
     unsigned response_body_processed:1;
     /* modsecurity_use_error_log of the location that sent the response */
     unsigned use_error_log:1;
+    /*
+     * What nginx decided for the response just sent: header only (HEAD, a
+     * 204 or 304, r->header_only set by a module) or a 101 status (an
+     * upgraded connection). Recorded by the header filter after the next
+     * header filters ran, so a later post_action cannot change it.
+     */
+    unsigned no_response_body:1;
 } ngx_http_modsecurity_ctx_t;
 
 

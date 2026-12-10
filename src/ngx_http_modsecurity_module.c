@@ -693,6 +693,36 @@ ngx_http_modsecurity_init(ngx_conf_t *cf)
     *h_log = ngx_http_modsecurity_log_handler;
 
 
+#if (NGX_HTTP_MODSECURITY_EARLY_HINTS)
+    {
+        ngx_http_modsecurity_main_conf_t  *mmcf;
+
+        mmcf = ngx_http_conf_get_module_main_conf(cf,
+                                                  ngx_http_modsecurity_module);
+
+        /*
+         * Once per configuration, not for each level that inherits it.
+         * "nginx -t" always shows it; a reload by SIGHUP logs it only
+         * through the running error_log, so only at level warn, notice,
+         * info or debug.
+         */
+        if (mmcf->early_hints_drop_file != NULL) {
+            ngx_log_error(NGX_LOG_WARN, cf->log, 0,
+                          "\"early_hints\" has no effect with "
+                          "\"modsecurity on\" in location \"%V\" of the "
+                          "server at %s:%ui "
+                          "and possibly elsewhere: 103 responses are not "
+                          "forwarded; set \"modsecurity_early_hints pass\" "
+                          "to forward them uninspected, or "
+                          "\"modsecurity_early_hints drop\" to silence "
+                          "this warning",
+                          &mmcf->early_hints_drop_location,
+                          mmcf->early_hints_drop_file,
+                          mmcf->early_hints_drop_line);
+        }
+    }
+#endif
+
     rc = ngx_http_modsecurity_header_filter_init();
     if (rc != NGX_OK) {
         return rc;
@@ -729,6 +759,9 @@ ngx_http_modsecurity_create_main_conf(ngx_conf_t *cf)
      *     conf->rules_inline = 0;
      *     conf->rules_file = 0;
      *     conf->rules_remote = 0;
+     *     conf->early_hints_drop_file = NULL;
+     *     conf->early_hints_drop_line = 0;
+     *     conf->early_hints_drop_location = { 0, NULL };
      */
 
     cln = ngx_pool_cleanup_add(cf->pool, 0);
@@ -800,6 +833,7 @@ ngx_http_modsecurity_create_conf(ngx_conf_t *cf)
      *     conf->rules_set = NULL;
      *     conf->pool = NULL;
      *     conf->transaction_id = NULL;
+     *     conf->early_hints_default = 0;
      */
 
     conf->enable = NGX_CONF_UNSET;
@@ -848,8 +882,49 @@ ngx_http_modsecurity_merge_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(c->enable, p->enable, 0);
     ngx_conf_merge_ptr_value(c->transaction_id, p->transaction_id, NULL);
     ngx_conf_merge_value(c->use_error_log, p->use_error_log, 1);
+
+    /*
+     * the http{} level is never merged itself: an unset value there is the
+     * default as well
+     */
+    if (c->early_hints == NGX_CONF_UNSET_UINT) {
+        c->early_hints_default = p->early_hints == NGX_CONF_UNSET_UINT
+                                 || p->early_hints_default;
+    }
+
     ngx_conf_merge_uint_value(c->early_hints, p->early_hints,
                               NGX_HTTP_MODSECURITY_EARLY_HINTS_DROP);
+
+#if (NGX_HTTP_MODSECURITY_EARLY_HINTS)
+    if (c->enable && c->early_hints_default) {
+        ngx_http_core_srv_conf_t          *cscf;
+        ngx_http_core_loc_conf_t          *eh_clcf;
+        ngx_http_modsecurity_main_conf_t  *mmcf;
+
+        /*
+         * the core module is merged before this one, and nginx sets
+         * cf->ctx to the server{} or location{} being merged
+         */
+        eh_clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+        mmcf = ngx_http_conf_get_module_main_conf(cf,
+                                                  ngx_http_modsecurity_module);
+
+        /*
+         * only a location proxies (no *_pass at server level): the
+         * server{} level itself, with an empty name, sends no 103
+         */
+        if (eh_clcf->early_hints != NULL
+            && eh_clcf->name.len != 0
+            && mmcf->early_hints_drop_file == NULL)
+        {
+            cscf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module);
+
+            mmcf->early_hints_drop_file = cscf->file_name;
+            mmcf->early_hints_drop_line = cscf->line;
+            mmcf->early_hints_drop_location = eh_clcf->name;
+        }
+    }
+#endif
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     ngx_conf_merge_value(c->sanity_checks_enabled, p->sanity_checks_enabled, 0);
 #endif

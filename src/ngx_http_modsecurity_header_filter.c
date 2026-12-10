@@ -23,17 +23,6 @@
 
 #include "ngx_http_modsecurity_common.h"
 
-/*
- * nginx 1.29.0 sends a 103 (Early Hints) through its own filter chain.
- * freenginx shares the nginx_version numbering but has no Early Hints and
- * no ngx_http_top_early_hints_filter: revisit if it adds them.
- */
-#if defined(nginx_version) && nginx_version >= 1029000 && !defined(freenginx)
-#define NGX_HTTP_MODSECURITY_EARLY_HINTS  1
-#else
-#define NGX_HTTP_MODSECURITY_EARLY_HINTS  0
-#endif
-
 static ngx_http_output_header_filter_pt ngx_http_next_header_filter;
 #if (NGX_HTTP_MODSECURITY_EARLY_HINTS)
 static ngx_http_output_header_filter_pt ngx_http_next_early_hints_filter;

@@ -110,12 +110,33 @@ typedef struct {
 } ngx_http_modsecurity_ctx_t;
 
 
+/*
+ * nginx 1.29.0 sends a 103 (Early Hints) through its own filter chain.
+ * freenginx shares the nginx_version numbering but has no Early Hints and
+ * no ngx_http_top_early_hints_filter: revisit if it adds them.
+ */
+#if defined(nginx_version) && nginx_version >= 1029000 && !defined(freenginx)
+#define NGX_HTTP_MODSECURITY_EARLY_HINTS  1
+#else
+#define NGX_HTTP_MODSECURITY_EARLY_HINTS  0
+#endif
+
 typedef struct {
     void                      *pool;
     ModSecurity               *modsec;
     ngx_uint_t                 rules_inline;
     ngx_uint_t                 rules_file;
     ngx_uint_t                 rules_remote;
+#if (NGX_HTTP_MODSECURITY_EARLY_HINTS)
+    /*
+     * the first location{} that has "early_hints" and "modsecurity on"
+     * and drops the 103 by default, and its server{}, for the warning of
+     * ngx_http_modsecurity_init()
+     */
+    u_char                    *early_hints_drop_file;
+    ngx_uint_t                 early_hints_drop_line;
+    ngx_str_t                  early_hints_drop_location;
+#endif
 } ngx_http_modsecurity_main_conf_t;
 
 
@@ -134,6 +155,8 @@ typedef struct {
 
     /* modsecurity_early_hints: NGX_HTTP_MODSECURITY_EARLY_HINTS_* */
     ngx_uint_t                 early_hints;
+    /* early_hints is the default, set at no level */
+    ngx_flag_t                 early_hints_default;
 } ngx_http_modsecurity_conf_t;
 
 

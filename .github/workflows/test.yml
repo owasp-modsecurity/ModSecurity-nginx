@@ -160,7 +160,7 @@ jobs:
           git log -1 --oneline
       - name: Copy ModSecurity-nginx tests to nginx/test
         run: |
-          cp ModSecurity-nginx/tests/* nginx/test
+          cp -r ModSecurity-nginx/tests/* nginx/test
       - name: Build nginx with ModSecurity-nginx module
         working-directory: nginx
         run: |
@@ -180,7 +180,8 @@ jobs:
           fi
           ./auto/configure --with-ld-opt="-Wl,-rpath,/usr/local/lib" "${lib_opts[@]}" \
             --with-http_ssl_module --with-http_v2_module --with-http_v3_module \
-            --with-http_auth_request_module --add-module=../ModSecurity-nginx
+            --with-http_auth_request_module --add-module=../ModSecurity-nginx \
+            --add-dynamic-module=../ModSecurity-nginx/tests/modules/access
           make -j"$(nproc)"
           make modules
           sudo make install
@@ -489,7 +490,7 @@ jobs:
       - name: Copy ModSecurity-nginx tests to nginx/test
         working-directory: nginx/test
         run: |
-          cp ../objs/lib/ModSecurity-nginx/tests/* .
+          cp -r ../objs/lib/ModSecurity-nginx/tests/* .
       - name: Remove /usr/bin/link conflicting with MSVC link.exe
         run: |
           set -ex

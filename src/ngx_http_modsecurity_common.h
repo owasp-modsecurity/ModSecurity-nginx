@@ -129,6 +129,12 @@ typedef struct {
      * after a finalize) must not append to or re-process it.
      */
     unsigned response_body_processed:1;
+    /*
+     * The transaction was started by ngx_http_modsecurity_precontent_handler()
+     * because the access phase ended before the access phase handler ran
+     * ("satisfy any"); the precontent handler goes on with it.
+     */
+    unsigned access_fallback:1;
 } ngx_http_modsecurity_ctx_t;
 
 
@@ -197,5 +203,8 @@ ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r);
 
 /* ngx_http_modsecurity_access.c */
 ngx_int_t ngx_http_modsecurity_access_handler(ngx_http_request_t *r);
+#if defined(nginx_version) && nginx_version >= 1013004
+ngx_int_t ngx_http_modsecurity_precontent_handler(ngx_http_request_t *r);
+#endif
 
 #endif /* _NGX_HTTP_MODSECURITY_COMMON_H_INCLUDED_ */

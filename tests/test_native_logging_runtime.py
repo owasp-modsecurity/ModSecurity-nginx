@@ -23,41 +23,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 import shlex
-import shutil
 import subprocess
-import tempfile
 import unittest
 
+from runtime_harness import build_program, function_definition
+
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def matching_delimiter(source: str, opening: int, left: str, right: str) -> int:
-    depth = 0
-    for index in range(opening, len(source)):
-        if source[index] == left:
-            depth += 1
-        elif source[index] == right:
-            depth -= 1
-            if depth == 0:
-                return index
-    raise AssertionError(f"unterminated {left}{right} pair")
-
-
-def function_definition(source: str, name: str) -> str:
-    for match in re.finditer(rf"\b{re.escape(name)}\s*\(", source):
-        opening = source.index("(", match.start())
-        closing = matching_delimiter(source, opening, "(", ")")
-        cursor = closing + 1
-        while cursor < len(source) and source[cursor].isspace():
-            cursor += 1
-        if cursor >= len(source) or source[cursor] != "{":
-            continue
-        end = matching_delimiter(source, cursor, "{", "}")
-        start = source.rfind("\n", 0, match.start()) + 1
-        return source[start:end + 1]
-    raise AssertionError(f"{name} definition was not found")
 
 
 def context_struct(header: str) -> str:
@@ -397,43 +369,13 @@ def program(pcre1: bool) -> str:
 class NativeLoggingRuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cc = os.environ.get("CC", "cc")
-        # A complete executable path may contain Windows backslashes or spaces.
-        executable = shutil.which(cc)
-        compiler = [cc] if executable is not None else shlex.split(cc)
-        if executable is None and compiler:
-            executable = shutil.which(compiler[0])
-        if executable is None:
-            raise RuntimeError("set CC to GCC, Clang or MSVC cl")
-        msvc = Path(compiler[0]).name.lower() in {"cl", "cl.exe"}
-        # Preserve invocation names such as gcc -> ccache symlinks.
-        compiler[0] = os.path.abspath(executable)
         flags = shlex.split(os.environ.get("CFLAGS", ""))
         cls.wrapper = shlex.split(os.environ.get("TEST_RUNTIME_WRAPPER", ""))
-        workspace = tempfile.TemporaryDirectory(prefix="nginx-native-logging-")
-        cls.addClassCleanup(workspace.cleanup)
-        directory = Path(workspace.name)
-        cls.binaries = {}
-        for variant in ("pcre1", "pcre2"):
-            source = directory / f"logging-{variant}.c"
-            source.write_text(program(variant == "pcre1"), encoding="utf-8")
-            binary = directory / (f"logging-{variant}.exe" if os.name == "nt" else f"logging-{variant}")
-            if msvc:
-                object_file = directory / f"logging-{variant}.obj"
-                options = ["/nologo", "/std:c17", "/W4", "/WX", *flags, str(source),
-                           f"/Fe{binary}", f"/Fo{object_file}"]
-            else:
-                options = ["-std=c17", "-Wall", "-Wextra", "-Werror", *flags,
-                           str(source), "-o", str(binary)]
-            build = subprocess.run(
-                [*compiler, *options], cwd=directory,
-                capture_output=True, text=True, check=False, timeout=120,
-            )
-            if build.returncode:
-                # MSVC reports compile errors on stdout
-                raise AssertionError(
-                    f"Native logging helper build failed ({variant}):\n{build.stdout}{build.stderr}")
-            cls.binaries[variant] = binary
+        cls.binaries = {
+            variant: build_program(cls, program(variant == "pcre1"),
+                                   f"native-logging-{variant}", flags)
+            for variant in ("pcre1", "pcre2")
+        }
 
     def case(self, name: str, parameter: int = 1) -> None:
         for variant, binary in self.binaries.items():

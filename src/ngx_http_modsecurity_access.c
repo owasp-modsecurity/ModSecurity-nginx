@@ -131,9 +131,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         dd("rules changed after an internal redirect, new transaction");
 
         if (!ctx->logged) {
-            old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
-            msc_process_logging(ctx->modsec_transaction);
-            ngx_http_modsecurity_pcre_malloc_done(old_pool);
+            ngx_http_modsecurity_log_handler(r);
             ctx->logged = 1;
         }
 

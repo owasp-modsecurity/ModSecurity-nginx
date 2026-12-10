@@ -3,6 +3,7 @@
 # nginx git ref to build, and picks the PCRE2, zlib and OpenSSL versions that
 # nginx is built with on Windows and in the pinned Linux job (--with-pcre,
 # --with-zlib, --with-openssl). Other Linux jobs use distribution packages.
+# win32/docker/build-nginx.sh runs this script and fetch-nginx-libs.sh too.
 # Writes the ref to $GITHUB_OUTPUT (as "ref"), and the library versions and
 # their SHA-256 sums to $GITHUB_ENV, for fetch-nginx-libs.sh and the build.
 set -euo pipefail

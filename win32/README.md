@@ -23,16 +23,17 @@
      * Windows SDK
      * CMake
    * NOTE: The build steps assume this has been installed in `C:\BuildTools`.
- * [MSYS2](https://www.msys2.org/)
+   * NOTE: Use Visual Studio 2022: libModSecurity's `vcbuild.bat` uses the `Visual Studio 17 2022` CMake generator.
+ * [MSYS2](https://github.com/msys2/msys2-installer/releases/latest)
    * For nginx build on Windows
    * NOTE: The build steps assume this has been installed in `C:\msys64`.
- * [Conan package manager 2.2.2](https://github.com/conan-io/conan/releases/download/2.2.2/conan-2.2.2-windows-x86_64-installer.exe)
+ * [Conan package manager 2.35.0](https://github.com/conan-io/conan/releases/download/2.35.0/conan-2.35.0-windows-x86_64-installer.exe)
    * Required to build libModSecurity v3 on Windows.
    * Install and then setup the default Conan profile to use the MSVC C++ compiler:
      1. Open a command-prompt and set the MSVC C++ compiler environment by executing: `C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat`
      2. Execute: `conan profile detect --force`
- * [Git for Windows 2.44.0](https://github.com/git-for-windows/git/releases/download/v2.44.0.windows.1/Git-2.44.0-64-bit.exe)
- * [Strawberry Perl for Windows](https://strawberryperl.com/)
+ * [Git for Windows 2.56.1](https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe)
+ * [Strawberry Perl for Windows 5.42.3.1](https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54231_64bit/strawberry-perl-5.42.3.1-64bit.msi)
    * nginx build on Windows requires a native Perl build. The one included in MSYS2 triggers the following error:
         ```
         This perl implementation doesn't produce Windows like paths (with backward slash directory separators).  Please use an implementation that matches your building platform.
@@ -55,40 +56,38 @@
     git clone -c advice.detachedHead=false --depth 1 https://github.com/nginx/nginx.git
     cd nginx
     ```
- 5. Download third-party libraries
+ 5. Checkout ModSecurity-nginx
     ```shell
-    mkdir objs
-    mkdir objs/lib
-    cd objs/lib
-
-    echo Downloading PCRE2
-    wget -q -O - https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.39/pcre2-10.39.tar.gz | tar -xzf -
-
-    echo Downloading zlib
-    wget -q -O - https://www.zlib.net/fossils/zlib-1.3.tar.gz | tar -xzf -
-
-    echo Downloading OpenSSL
-    wget -q -O - https://www.openssl.org/source/openssl-3.0.13.tar.gz | tar -xzf -
+    mkdir -p objs/lib
+    git clone -c advice.detachedHead=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity-nginx.git objs/lib/ModSecurity-nginx
     ```
- 6. Checkout and build libModSecurity v3
+ 6. Download third-party libraries
+    * The CI scripts of ModSecurity-nginx pick the PCRE2, zlib and OpenSSL versions that the Windows CI jobs use (OpenSSL 4, or OpenSSL 3.5 LTS for nginx older than 1.29.8), download them from their GitHub releases and check their SHA-256 sums. `resolve-nginx-ref.sh` writes the versions to the file named by `GITHUB_ENV`, which sets them in the shell for the following steps.
+    ```shell
+    export NGINX_VERSION=release-$(sed -n 's/^#define NGINX_VERSION *"\([0-9.]*\)".*/\1/p' src/core/nginx.h)
+    export GITHUB_OUTPUT=/dev/null
+    export GITHUB_ENV=objs/lib/versions.env
+
+    bash objs/lib/ModSecurity-nginx/.github/scripts/resolve-nginx-ref.sh
+    set -a; . $GITHUB_ENV; set +a
+
+    bash objs/lib/ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh objs/lib
+    ```
+ 7. Checkout and build libModSecurity v3
     * For more information on libModSecurity v3 build options, see [libModSecurity Windows build information](https://github.com/owasp-modsecurity/ModSecurity/blob/v3/master/build/win32/README.md).
     ```shell
+    cd objs/lib
+
     git clone -c advice.detachedHead=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity.git
 
     cd ModSecurity
 
-    git submodule init
-    git submodule update
+    # recursively: the build needs mbedtls' own tf-psa-crypto submodule
+    git submodule update --init --recursive
 
     vcbuild.bat
 
-    cd ..
-    ```
- 7. Checkout ModSecurity-nginx
-    ```shell
-    git clone -c advice.detachedHead=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity-nginx.git
-
-    cd ../..
+    cd ../../..
     ```
  8. Setup environment variables for nginx build
     ```shell
@@ -122,9 +121,9 @@
         --http-scgi-temp-path=temp/scgi_temp \
         --http-uwsgi-temp-path=temp/uwsgi_temp \
         --with-cc-opt=-DFD_SETSIZE=1024 \
-        --with-pcre=objs/lib/pcre2-10.39 \
-        --with-zlib=objs/lib/zlib-1.3 \
-        --with-openssl=objs/lib/openssl-3.0.13 \
+        --with-pcre=objs/lib/pcre2-${PCRE2_VERSION} \
+        --with-zlib=objs/lib/zlib-${ZLIB_VERSION} \
+        --with-openssl=objs/lib/openssl-${OPENSSL_VERSION} \
         --with-openssl-opt=no-asm \
         --with-http_ssl_module \
         --with-http_v2_module \
@@ -145,6 +144,8 @@ NOTE: Windows containers are supported in Docker Desktop for Windows, using the 
 To build the docker image, execute the following command (from the `win32\docker` directory):
 
  * `docker build -t modsecurity_nginx:latest -m 4GB .`
+
+NOTE: `build-nginx.sh` fetches PCRE2, zlib and OpenSSL with the `.github/scripts` of the ModSecurity-nginx checkout, so the `MOD_SECURITY_NGINX_TAG` build argument (default `master`) must name a version that has `.github/scripts/fetch-nginx-libs.sh` (v1.0.4 and older do not).
 
 Once the image is generated, the built binaries are located in the `C:\src\nginx\objs` directory.
 
@@ -169,12 +170,11 @@ In order to validate the nginx w/ModSecurity-nginx binary it's recommended that 
     ```
  3. Copy `libModSecurity.dll` to the directory where `nginx.exe` is located.
     ```shell
-    cd objs
-    copy objs\lib\ModSecurity\build\win32\Release\build\libModSecurity.dll
+    copy objs\lib\ModSecurity\build\win32\build\Release\libModSecurity.dll objs
     ```
  4. Copy ModSecurity-nginx tests to the nginx tests directory.
     ```shell
-    cd ..\test
+    cd test
     copy ..\objs\lib\ModSecurity-nginx\tests\*.*
     ```
  5. Run ModSecurity-nginx tests

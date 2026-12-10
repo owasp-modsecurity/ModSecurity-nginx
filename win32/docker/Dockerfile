@@ -5,7 +5,7 @@
 #  * Building nginx on the Win32 platform with Visual C
 #    * https://nginx.org/en/docs/howto_build_on_win32.html
 #  * libModSecurity Windows build information
-#    * https://github.com/eduar-hte/ModSecurity/blob/windows-port/build/win32/README.md
+#    * https://github.com/owasp-modsecurity/ModSecurity/blob/v3/master/build/win32/README.md
 #  * ModSecurity-nginx - Compilation
 #    * https://github.com/owasp-modsecurity/ModSecurity-nginx#compilation
 
@@ -24,6 +24,7 @@ ARG CHANNEL_URL=https://aka.ms/vs/17/release/channel
 ADD ${CHANNEL_URL} C:\TEMP\VisualStudio.chman
 
 # download and install Build Tools for Visual Studio 2022 for native desktop workload.
+# (libModSecurity's vcbuild.bat uses the "Visual Studio 17 2022" CMake generator)
 ADD https://aka.ms/vs/17/release/vs_buildtools.exe C:\TEMP\vs_buildtools.exe
 RUN C:\TEMP\InstallBuildTools.cmd C:\TEMP\vs_buildtools.exe --quiet --wait --norestart --nocache `
     --channelUri C:\TEMP\VisualStudio.chman `
@@ -33,9 +34,10 @@ RUN C:\TEMP\InstallBuildTools.cmd C:\TEMP\vs_buildtools.exe --quiet --wait --nor
     --installPath C:\BuildTools
 
 # download & install git
-ARG GIT_VERSION=2.44.0
-ARG GIT_BINARY=Git-${GIT_VERSION}-64-bit.exe
-ARG GIT_URL=https://github.com/git-for-windows/git/releases/download/v${GIT_VERSION}.windows.1/${GIT_BINARY}
+# (the installer of a .windows.N release with N > 1 is named Git-<version>.N-64-bit.exe)
+ARG GIT_TAG=v2.56.1.windows.2
+ARG GIT_BINARY=Git-2.56.1.2-64-bit.exe
+ARG GIT_URL=https://github.com/git-for-windows/git/releases/download/${GIT_TAG}/${GIT_BINARY}
 
 COPY git.inf C:\TEMP\
 ARG INSTALLER=C:\TEMP\${GIT_BINARY}
@@ -44,7 +46,7 @@ RUN %INSTALLER% /SP- /VERYSILENT /SUPPRESSMSGBOXES /NOCANCEL `
     /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /LOADINF=git.inf
 
 # download & setup conan (for libModSecurity build)
-ARG CONAN_VERSION=2.2.2
+ARG CONAN_VERSION=2.35.0
 ARG CONAN_BINARY=conan-${CONAN_VERSION}-windows-x86_64-installer.exe
 ARG CONAN_URL=https://github.com/conan-io/conan/releases/download/${CONAN_VERSION}/${CONAN_BINARY}
 
@@ -56,9 +58,10 @@ RUN %INSTALLER% /SP- /VERYSILENT /SUPPRESSMSGBOXES
 RUN C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat && conan profile detect --force
 
 # download & setup Strawberry Perl (nginx requires a native Windows perl version to build)
-ARG PERL_VERSION=5.38.2.2
+ARG PERL_VERSION=5.42.3.1
+ARG PERL_TAG=SP_54231_64bit
 ARG PERL_BINARY=strawberry-perl-${PERL_VERSION}-64bit.msi
-ARG PERL_URL=https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_53822_64bit/${PERL_BINARY}
+ARG PERL_URL=https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/${PERL_TAG}/${PERL_BINARY}
 
 ARG INSTALLER=C:\TEMP\${PERL_BINARY}
 ADD ${PERL_URL} ${INSTALLER}
@@ -113,14 +116,15 @@ ARG NGINX_LIBS_DIR=${NGINX_DIR}\objs\lib
 WORKDIR ${NGINX_LIBS_DIR}
 
 ARG MOD_SECURITY_TAG=v3/master
-RUN git clone -c advice.detachedHead=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity.git
+RUN git clone -c advice.detachedHead=false --depth 1 --branch %MOD_SECURITY_TAG% https://github.com/owasp-modsecurity/ModSecurity.git
 
 ARG MOD_SECURITY_DIR=${NGINX_LIBS_DIR}\ModSecurity
 WORKDIR ${MOD_SECURITY_DIR}
 
-# fetch submodules (bindings/python, others/libinjection, test/test-cases/secrules-language-tests)
-RUN git submodule init
-RUN git submodule update
+# fetch submodules (bindings/python, others/libinjection, others/mbedtls,
+# test/test-cases/secrules-language-tests), recursively: the build needs
+# mbedtls' own tf-psa-crypto submodule
+RUN git submodule update --init --recursive
 
 # build
 RUN C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat && vcbuild.bat
@@ -128,6 +132,7 @@ RUN C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat && vcbuild.bat
 RUN cmd.exe /C copy build\win32\build\Release\libModSecurity.dll ..\..
 
 # ModSecurity-nginx
+# (build-nginx.sh fetches PCRE2, zlib & OpenSSL with its .github/scripts)
 #
 
 WORKDIR ${NGINX_LIBS_DIR}

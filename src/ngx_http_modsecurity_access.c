@@ -52,6 +52,54 @@ ngx_http_modsecurity_request_read(ngx_http_request_t *r)
 
 
 /*
+ * The HTTP/1.x parser sets r->method as soon as it has read a known method,
+ * and r->method_name only once the request line is complete: a request line
+ * rejected after the method keeps only the former (HTTP/2 and HTTP/3 store
+ * the name first).  Empty for NGX_HTTP_UNKNOWN, e.g. HTTP/2 without :method.
+ */
+static ngx_str_t
+ngx_http_modsecurity_method_name(ngx_http_request_t *r)
+{
+    ngx_uint_t  i;
+    static struct {
+        ngx_uint_t  method;
+        ngx_str_t   name;
+    } methods[] = {
+        { NGX_HTTP_GET, ngx_string("GET") },
+        { NGX_HTTP_HEAD, ngx_string("HEAD") },
+        { NGX_HTTP_POST, ngx_string("POST") },
+        { NGX_HTTP_PUT, ngx_string("PUT") },
+        { NGX_HTTP_DELETE, ngx_string("DELETE") },
+        { NGX_HTTP_MKCOL, ngx_string("MKCOL") },
+        { NGX_HTTP_COPY, ngx_string("COPY") },
+        { NGX_HTTP_MOVE, ngx_string("MOVE") },
+        { NGX_HTTP_OPTIONS, ngx_string("OPTIONS") },
+        { NGX_HTTP_PROPFIND, ngx_string("PROPFIND") },
+        { NGX_HTTP_PROPPATCH, ngx_string("PROPPATCH") },
+        { NGX_HTTP_LOCK, ngx_string("LOCK") },
+        { NGX_HTTP_UNLOCK, ngx_string("UNLOCK") },
+        { NGX_HTTP_PATCH, ngx_string("PATCH") },
+        { NGX_HTTP_TRACE, ngx_string("TRACE") },
+#ifdef NGX_HTTP_CONNECT
+        { NGX_HTTP_CONNECT, ngx_string("CONNECT") },
+#endif
+    };
+
+    if (r->method_name.len) {
+        return r->method_name;
+    }
+
+    for (i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        if (r->method == methods[i].method) {
+            return methods[i].name;
+        }
+    }
+
+    return r->method_name;
+}
+
+
+/*
  * With "satisfy any" the access phase checker takes a 401 or 403 (and,
  * since nginx 1.31.0, a 407) returned by a handler as one vote only and
  * serves the request if another access module (allow, auth_basic,
@@ -285,7 +333,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
                 break;
         }
 
-        ngx_str_t method = r->method_name;
+        ngx_str_t method = ngx_http_modsecurity_method_name(r);
 
         if (r->internal && r->request_line.len
             && (r->request_start == NULL || r->http_protocol.len))

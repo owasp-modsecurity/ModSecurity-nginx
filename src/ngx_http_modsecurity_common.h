@@ -133,17 +133,21 @@ typedef struct {
     unsigned processed:1;
     /*
      * State of the native logging phase, msc_process_logging(), which
-     * ngx_http_modsecurity_log_handler() runs at most once per transaction:
+     * ngx_http_modsecurity_log_transaction() or the log thread pool runs at
+     * most once per transaction:
      *
      *   logged  native_logging_failed
      *     0       0                    not attempted yet
-     *     1       1                    attempt in progress, or it failed
+     *     1       1                    attempt in progress, handed to the
+     *                                  log thread pool, or it failed
      *     1       0                    attempt completed successfully
      *
-     * "logged" is set before the native call and never cleared, so neither a
-     * repeated call nor a call re-entering from libModSecurity runs the
-     * logging phase again. An attempt only counts as successful once
-     * msc_process_logging() has returned 1.
+     * "logged" is set before the native call, so neither a repeated call nor
+     * a call re-entering from libModSecurity runs the logging phase again.
+     * It is cleared only when posting the attempt to the log thread pool
+     * fails, before any native call. An attempt only counts as successful
+     * once msc_process_logging() has returned 1 on the event loop; the
+     * result of an attempt in the thread pool is logged by the thread.
      */
     unsigned logged:1;
     unsigned native_logging_failed:1;

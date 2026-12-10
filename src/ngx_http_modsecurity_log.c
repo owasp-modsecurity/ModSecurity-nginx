@@ -162,6 +162,7 @@ ngx_http_modsecurity_log_transaction(ngx_http_request_t *r,
 static void
 ngx_http_modsecurity_log_thread_handler(void *data, ngx_log_t *log)
 {
+    int                               ret;
     ngx_flag_t                        locked;
     ngx_http_modsecurity_log_task_t  *lt = data;
 
@@ -169,8 +170,16 @@ ngx_http_modsecurity_log_thread_handler(void *data, ngx_log_t *log)
     lt->msclog.log = log;
 
     locked = ngx_http_modsecurity_log_lock(log);
-    msc_process_logging(lt->transaction);
+    ret = msc_process_logging(lt->transaction);
     ngx_http_modsecurity_log_unlock(locked, log);
+
+    /* the request context may be gone too: report the result only here */
+    if (ret != 1) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "ModSecurity: the logging phase %s (%d)",
+                      ret == 0 ? "failed" : "returned an unexpected result",
+                      ret);
+    }
 
     /* the completion handler does not run if the worker exits first */
     msc_transaction_cleanup(lt->transaction);
@@ -226,7 +235,19 @@ ngx_http_modsecurity_log_offload(ngx_http_request_t *r,
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "ModSecurity: posting logging to the thread pool");
 
+    /*
+     * Claim the attempt here, on the event loop, before posting: the thread
+     * must not write the context, which may be gone by the time it runs.
+     * The attempt counts as failed, as the result never comes back here;
+     * the thread logs a failure itself.
+     */
+    ctx->logged = 1;
+    ctx->native_logging_failed = 1;
+
     if (ngx_thread_task_post(mcf->log_thread_pool, &lt->task) != NGX_OK) {
+        /* nothing was attempted: release the claim for the inline fallback */
+        ctx->logged = 0;
+        ctx->native_logging_failed = 0;
         return NGX_ERROR;
     }
 
@@ -269,14 +290,16 @@ ngx_http_modsecurity_log_phase_handler(ngx_http_request_t *r)
     }
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
-    if (ctx == NULL || ctx->logged || ctx->modsec_transaction == NULL) {
+    if (ctx == NULL) {
         return NGX_OK;
     }
 
 #if (NGX_THREADS) && (NGX_PCRE2)
     mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
 
-    if (mcf->log_thread_pool != NULL && ctx->log_task != NULL) {
+    if (!ctx->logged && ctx->modsec_transaction != NULL
+        && mcf->log_thread_pool != NULL && ctx->log_task != NULL)
+    {
         if (ngx_http_modsecurity_log_offload(r, ctx, mcf) == NGX_OK) {
             return NGX_OK;
         }
@@ -298,9 +321,11 @@ ngx_http_modsecurity_log_phase_handler(ngx_http_request_t *r)
 
 /*
  * Runs the native logging phase (phase 5 rules and the audit log) of the
- * request's transaction. It is called from the NGINX LOG phase and, for an
- * intervention in the access phase, from
- * ngx_http_modsecurity_process_intervention() ("early logging").
+ * request's transaction, for an intervention in the access phase: it is
+ * called from ngx_http_modsecurity_process_intervention() ("early logging").
+ * The NGINX LOG phase runs ngx_http_modsecurity_log_phase_handler(), which
+ * can hand the transaction to the log thread pool instead. Both run the
+ * phase through ngx_http_modsecurity_log_transaction().
  *
  * msc_process_logging() runs at most once per transaction, whether the first
  * attempt succeeded or not; later calls return the stored result. NGX_ERROR

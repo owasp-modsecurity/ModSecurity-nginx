@@ -115,6 +115,7 @@ typedef struct {
     unsigned native_logging_failed:1;
     unsigned intervention_triggered:1;
     unsigned request_body_processed:1;
+    unsigned response_body:1;
     /*
      * Set by ngx_http_modsecurity_process_intervention() when the
      * intervention it applied was a redirect, i.e. it installed the
@@ -148,6 +149,7 @@ typedef struct {
 
     ngx_flag_t                 enable;
     ngx_flag_t                 use_error_log;
+    ngx_flag_t                 response_body;
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     ngx_flag_t                 sanity_checks_enabled;
 #endif

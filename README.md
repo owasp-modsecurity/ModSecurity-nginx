@@ -87,7 +87,10 @@ address alone, such as an IP block list. It does not apply to HTTP/2 and
 HTTP/3, where nginx may have read the headers already when it rejects the
 pseudo-headers: there the interventions are enforced, and a request that
 nginx rejected before it stored `:path` gets a 500 before the rules see its
-headers. The phase 3 and phase 4
+headers. From libmodsecurity 3.0.15, the JSON audit log still reports an
+intervention that is not enforced with `"is_interrupted": true`:
+libmodsecurity sets it when the module fetches the intervention, which it
+does whether or not it enforces it. The phase 3 and phase 4
 rules inspect the response nginx sends for such a request, and their
 interventions are enforced as for any other response: a phase 3 rule that
 matches on the client address or on a value set in phase 1 or 2 can still

@@ -142,6 +142,37 @@ ngx_http_modsecurity_store_ctx_header(ngx_http_request_t *r, ngx_str_t *name, ng
 #endif
 
 
+/*
+ * Hands one response header to libmodsecurity, recording it for the sanity
+ * check build and warning if the library refused it. Current libmodsecurity
+ * releases always accept a header (Transaction::addResponseHeader() ends in
+ * an unconditional return 1), so the warning is a belt-and-braces check on
+ * the documented C API contract rather than a path we expect to hit.
+ */
+static ngx_int_t
+ngx_http_modsecurity_add_response_header(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_str_t *name, ngx_str_t *value)
+{
+    ngx_int_t  rc;
+
+#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
+    ngx_http_modsecurity_store_ctx_header(r, name, value);
+#endif
+
+    rc = msc_add_n_response_header(ctx->modsec_transaction,
+        (const unsigned char *) name->data, name->len,
+        (const unsigned char *) value->data, value->len);
+
+    if (rc != 1) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+            "ModSecurity: failed to add response header \"%V\" "
+            "for inspection", name);
+    }
+
+    return rc;
+}
+
+
 static ngx_int_t
 ngx_http_modsecurity_resolv_header_server(ngx_http_request_t *r, ngx_str_t name, off_t offset)
 {
@@ -186,15 +217,7 @@ ngx_http_modsecurity_resolv_header_server(ngx_http_request_t *r, ngx_str_t name,
         value.len =  h->value.len;
     }
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-    ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-
-    return msc_add_n_response_header(ctx->modsec_transaction,
-        (const unsigned char *) name.data,
-        name.len,
-        (const unsigned char *) value.data,
-        value.len);
+    return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
 }
 
 
@@ -222,15 +245,7 @@ ngx_http_modsecurity_resolv_header_date(ngx_http_request_t *r, ngx_str_t name, o
         date.len = h->value.len;
     }
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-    ngx_http_modsecurity_store_ctx_header(r, &name, &date);
-#endif
-
-    return msc_add_n_response_header(ctx->modsec_transaction,
-        (const unsigned char *) name.data,
-        name.len,
-        (const unsigned char *) date.data,
-        date.len);
+    return ngx_http_modsecurity_add_response_header(r, ctx, &name, &date);
 }
 
 
@@ -342,14 +357,7 @@ ngx_http_modsecurity_resolv_header_content_length(ngx_http_request_t *r, ngx_str
         value.data = (unsigned char *)buf;
         value.len = strlen(buf);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-        ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-        return msc_add_n_response_header(ctx->modsec_transaction,
-            (const unsigned char *) name.data,
-            name.len,
-            (const unsigned char *) value.data,
-            value.len);
+        return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
     }
 
     return 1;
@@ -370,15 +378,8 @@ ngx_http_modsecurity_resolv_header_content_type(ngx_http_request_t *r, ngx_str_t
     if (r->headers_out.content_type.len > 0)
     {
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-        ngx_http_modsecurity_store_ctx_header(r, &name, &r->headers_out.content_type);
-#endif
-
-        return msc_add_n_response_header(ctx->modsec_transaction,
-            (const unsigned char *) name.data,
-            name.len,
-            (const unsigned char *) r->headers_out.content_type.data,
-            r->headers_out.content_type.len);
+        return ngx_http_modsecurity_add_response_header(r, ctx, &name,
+            &r->headers_out.content_type);
     }
 
     return 1;
@@ -412,15 +413,7 @@ ngx_http_modsecurity_resolv_header_last_modified(ngx_http_request_t *r, ngx_str_
         name = r->headers_out.last_modified->key;
         value = r->headers_out.last_modified->value;
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-        ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-
-        return msc_add_n_response_header(ctx->modsec_transaction,
-            (const unsigned char *) name.data,
-            name.len,
-            (const unsigned char *) value.data,
-            value.len);
+        return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
     }
 
     /*
@@ -440,15 +433,7 @@ ngx_http_modsecurity_resolv_header_last_modified(ngx_http_request_t *r, ngx_str_
     value.data = buf;
     value.len = (int)(p-buf);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-    ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-
-    return msc_add_n_response_header(ctx->modsec_transaction,
-        (const unsigned char *) name.data,
-        name.len,
-        (const unsigned char *) value.data,
-        value.len);
+    return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
 }
 
 
@@ -507,15 +492,7 @@ ngx_http_modsecurity_resolv_header_connection(ngx_http_request_t *r, ngx_str_t n
             value.data = buf;
             value.len = strlen((char *)buf);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-            ngx_http_modsecurity_store_ctx_header(r, &name2, &value);
-#endif
-
-            msc_add_n_response_header(ctx->modsec_transaction,
-                (const unsigned char *) name2.data,
-                name2.len,
-                (const unsigned char *) value.data,
-                value.len);
+            (void) ngx_http_modsecurity_add_response_header(r, ctx, &name2, &value);
         }
     } else {
         connection = "close";
@@ -524,15 +501,7 @@ ngx_http_modsecurity_resolv_header_connection(ngx_http_request_t *r, ngx_str_t n
     value.data = (u_char *) connection;
     value.len = strlen(connection);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-    ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-
-    return msc_add_n_response_header(ctx->modsec_transaction,
-        (const unsigned char *) name.data,
-        name.len,
-        (const unsigned char *) value.data,
-        value.len);
+    return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
 }
 
 static ngx_int_t
@@ -545,15 +514,7 @@ ngx_http_modsecurity_resolv_header_transfer_encoding(ngx_http_request_t *r, ngx_
 
         ctx = ngx_http_modsecurity_get_module_ctx(r);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-        ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-
-        return msc_add_n_response_header(ctx->modsec_transaction,
-            (const unsigned char *) name.data,
-            name.len,
-            (const unsigned char *) value.data,
-            value.len);
+        return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
     }
 
     return 1;
@@ -572,15 +533,7 @@ ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, o
 
         ctx = ngx_http_modsecurity_get_module_ctx(r);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-        ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-
-        return msc_add_n_response_header(ctx->modsec_transaction,
-            (const unsigned char *) name.data,
-            name.len,
-            (const unsigned char *) value.data,
-            value.len);
+        return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
     }
 #endif
 
@@ -662,6 +615,103 @@ ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
 }
 
 
+/*
+ * nginx's terminal header filters (HTTP/1, HTTP/2 and HTTP/3), which run
+ * after this one, turn a relative Location into an absolute URL when
+ * absolute_redirect is on.  Build the same value so that the rules see the
+ * Location that is sent.  Returns the value as it is when nginx leaves it
+ * alone.
+ */
+static ngx_int_t
+ngx_http_modsecurity_location(ngx_http_request_t *r, ngx_str_t *value)
+{
+    ngx_http_core_loc_conf_t  *clcf;
+    ngx_http_core_srv_conf_t  *cscf;
+    ngx_connection_t          *c;
+    ngx_str_t                  host;
+    ngx_uint_t                 port;
+    ngx_uint_t                 https;
+    u_char                    *p;
+    u_char                     addr[NGX_SOCKADDR_STRLEN];
+
+    *value = r->headers_out.location->value;
+
+    if (value->len == 0 || value->data[0] != '/') {
+        return NGX_OK;
+    }
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+#if defined(nginx_version) && nginx_version >= 1011008
+    if (!clcf->absolute_redirect) {
+        return NGX_OK;
+    }
+#endif
+
+    c = r->connection;
+
+    if (clcf->server_name_in_redirect) {
+        cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+        host = cscf->server_name;
+
+    } else if (r->headers_in.server.len) {
+        host = r->headers_in.server;
+
+    } else {
+        host.len = NGX_SOCKADDR_STRLEN;
+        host.data = addr;
+
+        if (ngx_connection_local_sockaddr(c, &host, 0) != NGX_OK) {
+            return NGX_ERROR;
+        }
+    }
+
+    https = 0;
+
+#if defined(nginx_version) && nginx_version >= 1025000
+    if (r->http_version >= NGX_HTTP_VERSION_30) {
+        https = 1;
+    }
+#endif
+
+#if (NGX_HTTP_SSL)
+    if (c->ssl) {
+        https = 1;
+    }
+#endif
+
+    port = 0;
+
+    if (clcf->port_in_redirect) {
+        port = ngx_inet_get_port(c->local_sockaddr);
+        if (port == (https ? 443 : 80)) {
+            port = 0;
+        }
+    }
+
+    p = ngx_pnalloc(r->pool, sizeof("https://:65535") - 1 + host.len
+                             + r->headers_out.location->value.len);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    value->data = p;
+
+    p = ngx_sprintf(p, "%s://%V", https ? "https" : "http", &host);
+
+    if (port) {
+        p = ngx_sprintf(p, ":%ui", port);
+    }
+
+    p = ngx_cpymem(p, r->headers_out.location->value.data,
+                   r->headers_out.location->value.len);
+
+    value->len = p - value->data;
+
+    return NGX_OK;
+}
+
+
 ngx_int_t
 ngx_http_modsecurity_header_filter_init(void)
 {
@@ -678,6 +728,8 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     ngx_http_modsecurity_ctx_t *ctx;
     ngx_list_part_t *part = &r->headers_out.headers.part;
     ngx_table_elt_t *data = part->elts;
+    ngx_str_t key;
+    ngx_str_t value;
     ngx_uint_t i = 0;
     int ret = 0;
     ngx_uint_t status;
@@ -752,9 +804,10 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
             (int) ngx_http_modsecurity_headers_out[i].name.len,
             ngx_http_modsecurity_headers_out[i].name.data);
 
-                ngx_http_modsecurity_headers_out[i].resolver(r,
-                    ngx_http_modsecurity_headers_out[i].name,
-                    ngx_http_modsecurity_headers_out[i].offset);
+        /* The resolver warns itself if libmodsecurity refused the header. */
+        (void) ngx_http_modsecurity_headers_out[i].resolver(r,
+            ngx_http_modsecurity_headers_out[i].name,
+            ngx_http_modsecurity_headers_out[i].offset);
     }
 
     for (i = 0 ;; i++)
@@ -794,18 +847,21 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
             continue;
         }
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-        ngx_http_modsecurity_store_ctx_header(r, &data[i].key, &data[i].value);
-#endif
+        key = data[i].key;
+        value = data[i].value;
 
-        /*
-         * Doing this ugly cast here, explanation on the request_header
-         */
-        msc_add_n_response_header(ctx->modsec_transaction,
-            (const unsigned char *) data[i].key.data,
-            data[i].key.len,
-            (const unsigned char *) data[i].value.data,
-            data[i].value.len);
+        if (&data[i] == r->headers_out.location) {
+            if (ngx_http_modsecurity_location(r, &value) != NGX_OK) {
+                return NGX_ERROR;
+            }
+
+            /* nginx sends an absolute Location under this name */
+            if (value.data != data[i].value.data) {
+                ngx_str_set(&key, "Location");
+            }
+        }
+
+        (void) ngx_http_modsecurity_add_response_header(r, ctx, &key, &value);
     }
 
     /* prepare extra paramters for msc_process_response_headers() */

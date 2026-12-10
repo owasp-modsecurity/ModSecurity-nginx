@@ -80,7 +80,8 @@ jobs:
           sudo apt-get update -y -qq
           sudo apt-get install -y make autoconf automake pcre2-utils libpcre2-dev zlib1g-dev libssl-dev openssl libyajl-dev libxml2-dev libmaxminddb-dev libcurl4-gnutls-dev $COMPDEPS $PCREDEPS
           # HTTP/3 tests: CryptX for the Test::Nginx::HTTP3 client.
-          sudo apt-get install -y libcryptx-perl
+          # SSL tests: IO::Socket::SSL for Test::Nginx's socket_ssl check.
+          sudo apt-get install -y libcryptx-perl libio-socket-ssl-perl
       - name: Get libModSecurity source
         uses: actions/checkout@v7
         with:
@@ -101,6 +102,11 @@ jobs:
           persist-credentials: false
           path: ModSecurity-nginx
           fetch-depth: 1
+      - name: Run request phase regressions
+        working-directory: ModSecurity-nginx
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests -p test_request_phase_runtime.py -v
       - name: Resolve latest Nginx version
         id: nginx_ref
         shell: bash
@@ -391,6 +397,13 @@ jobs:
           persist-credentials: false
           path: ModSecurity-nginx
           fetch-depth: 1
+      - name: Run request phase regressions
+        working-directory: ModSecurity-nginx
+        shell: cmd
+        env:
+          CC: cl
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s tests -p test_request_phase_runtime.py -v
       - name: Resolve latest Nginx version
         id: nginx_ref
         shell: bash
@@ -516,10 +529,11 @@ jobs:
           objs/nginx.exe -V
           objs/nginx.exe -V 2>&1 | grep -F "built with OpenSSL ${OPENSSL_VERSION} "
       - name: Run ModSecurity-nginx tests
+        timeout-minutes: 10
         working-directory: nginx/test
         shell: cmd  # tests need to run on a "windows" shell
         run: |
           md temp
           set TEMP=temp
           set TEST_NGINX_BINARY=..\objs\nginx.exe
-          prove modsecurity*.t
+          prove -v modsecurity*.t

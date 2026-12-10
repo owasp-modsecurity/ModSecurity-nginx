@@ -118,16 +118,29 @@ http {
             modsecurity off;
             proxy_pass http://backend;
         }
+
+        # nginx closes the body file once it sends the upstream response,
+        # before the post_action request runs
+        location /postaction {
+            modsecurity off;
+            proxy_pass http://backend;
+            post_action /after;
+        }
+
+        location /after {
+            root %%TESTDIR%%;
+        }
     }
 }
 EOF
 
 $t->write_file('403.html', 'CUSTOM 403');
+$t->write_file('after', 'AFTER');
 
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
-$t->plan(17);
+$t->plan(19);
 
 ###############################################################################
 
@@ -157,6 +170,23 @@ like(http_body('/redirect', 'x' x 20000), qr/GOT 20000 bytes/,
 	'deleted file, pass');
 like(http_body('/redirect', 'x' x 20000 . 'BAD BODY'), qr/^HTTP.*403/,
 	'deleted file, block');
+
+# a post_action after a location without ModSecurity: the body file is
+# already closed, and is skipped without an error
+
+like(http_body('/postaction', 'x' x 20000), qr/GOT 20000 bytes/,
+	'closed file, post_action');
+
+my $closed;
+
+for (1 .. 50) {
+	$closed = $t->read_file('error.log') =~ /already closed, not inspected/;
+	last if $closed;
+	select undef, undef, undef, 0.1;
+}
+
+ok($closed && $t->read_file('error.log') !~ /\[crit\].*pread\(\)/,
+	'closed file, skipped without an error');
 
 # a block with a custom error page: the request for the error page is not
 # inspected again, and the body is not passed to the library a second time

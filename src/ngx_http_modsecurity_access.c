@@ -87,8 +87,9 @@ ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
  * it again by name can fail (no free descriptors, or the file was already
  * unlinked), and the body would then pass uninspected.
  *
- * Returns NGX_OK, NGX_DONE when the library takes no more of the body,
- * NGX_ERROR or the status of an intervention.
+ * Returns NGX_OK, NGX_DONE when the library takes no more of the body or
+ * the file was closed after the response header was sent, NGX_ERROR or the
+ * status of an intervention.
  */
 static ngx_int_t
 ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
@@ -99,6 +100,26 @@ ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
     u_char     *data;
     ssize_t     n;
     ngx_int_t   rc;
+
+    if (b->file->fd == NGX_INVALID_FILE) {
+        /*
+         * Closed by ngx_http_upstream_send_response() once the response
+         * header is sent, e.g. this is a post_action after a location
+         * without ModSecurity: nothing could be enforced any more.  Closed
+         * before that, the body must not pass uninspected.
+         */
+        if (r->header_sent) {
+            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                          "ModSecurity: request body file \"%V\" already "
+                          "closed, not inspected", &b->file->name);
+            return NGX_DONE;
+        }
+
+        ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
+                      "ModSecurity: request body file \"%V\" closed before "
+                      "the response", &b->file->name);
+        return NGX_ERROR;
+    }
 
     data = ngx_palloc(r->pool, NGX_HTTP_MODSECURITY_FILE_READ_SIZE);
     if (data == NULL) {

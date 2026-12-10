@@ -24,11 +24,13 @@ nginx you are running, and the relevant nginx and ModSecurity configuration.
 
 ### Third-Party Bug Bounty Platforms
 
-The ModSecurity project has not authorized any third-party platform to accept
-vulnerability reports or pay bounties on its behalf. Reports submitted
-through such platforms may never reach us, and their terms may allow them to
-sell your findings to others. Please report vulnerabilities to us directly,
-as described above.
+The ModSecurity project does not run a bug bounty program and does not pay
+for vulnerability reports. Apart from GitHub's private vulnerability
+reporting described above, it has not authorized any third-party platform
+to accept vulnerability reports or pay bounties on its behalf. Reports
+submitted through such platforms may never reach us, and their terms may
+allow them to sell your findings to others. Please report vulnerabilities
+to us directly, as described above.
 
 ## Scope
 

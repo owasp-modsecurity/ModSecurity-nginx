@@ -506,10 +506,11 @@ jobs:
           objs/nginx.exe -V
           objs/nginx.exe -V 2>&1 | grep -F "built with OpenSSL ${OPENSSL_VERSION} "
       - name: Run ModSecurity-nginx tests
+        timeout-minutes: 10
         working-directory: nginx/test
         shell: cmd  # tests need to run on a "windows" shell
         run: |
           md temp
           set TEMP=temp
           set TEST_NGINX_BINARY=..\objs\nginx.exe
-          prove modsecurity*.t
+          prove -v modsecurity*.t

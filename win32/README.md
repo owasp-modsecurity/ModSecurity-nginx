@@ -95,7 +95,7 @@
  8. Setup environment variables for nginx build
     ```shell
     # remove (or move) /usr/bin/link conflicting with MSVC link.exe
-    rm /usr/bin/link
+    rm -f /usr/bin/link
 
     # nginx build on windows requires a native perl build (see prerequisites)
     export PATH=/c/Strawberry/perl/bin:$PATH
@@ -154,6 +154,10 @@ The build runs the ModSecurity-nginx tests. These build arguments (`--build-arg 
  * `MOD_SECURITY_NGINX_REPO`: the ModSecurity-nginx repository (default `https://github.com/owasp-modsecurity/ModSecurity-nginx.git`).
  * `MOD_SECURITY_NGINX_TAG`: a branch, tag or commit SHA of that repository (default `master`).
  * `RUN_TESTS=0`: skips the tests, to run them in a container of the image instead.
+
+NOTE: On Windows the test run sometimes hangs, in the suites that use `run_daemon()`, and then the `docker build` does not finish. To run the tests with a time limit of your own, build with `--build-arg RUN_TESTS=0` and run them in a container of the image:
+
+ * `docker run --rm -w C:\src\nginx\test -e TEST_NGINX_BINARY=..\objs\nginx.exe --entrypoint cmd modsecurity_nginx:latest /S /C prove modsecurity*.t`
 
 NOTE: `build-nginx.sh` fetches PCRE2, zlib and OpenSSL with the `.github/scripts` of the ModSecurity-nginx checkout, so `MOD_SECURITY_NGINX_TAG` must name a version that has `.github/scripts/fetch-nginx-libs.sh` (v1.0.4 and older do not).
 

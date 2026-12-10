@@ -2,6 +2,11 @@ name: win32
 
 # Checks the Windows build that win32/README.md describes: the Docker image of
 # win32/docker, and the README's build and test steps directly on the runner.
+#
+# It runs only for changes to the files of that build: the Docker job alone
+# takes more than an hour. Changes to config, src/ and tests/ are checked on
+# Windows by the Windows jobs of test.yml, which build with the same toolchain
+# and run the same tests, but not by this workflow.
 
 on:
   pull_request:

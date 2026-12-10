@@ -546,23 +546,24 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
                     chain->buf->last - data);
             }
 
-            if (chain->buf->last_buf) {
-                break;
-            }
-            chain = chain->next;
-
-/* XXX: chains are processed one-by-one, maybe worth to pass all chains and then call intervention() ? */
-
-            /**
-             * ModSecurity may perform stream inspection on this buffer,
-             * it may ask for a intervention in consequence of that.
-             *
+            /*
+             * Over SecRequestBodyLimit, SecRequestBodyLimitAction Reject
+             * leaves a 403 pending in the transaction (rule engine On).
+             * Take it here, also for the last buffer (usually the only one
+             * when the body is in memory): phase 2 evaluates a rule before
+             * it looks at a pending intervention, and that rule could
+             * replace or clear it.
              */
             ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
             if (ret > 0) {
                 ctx->intervention_triggered = 1;
                 return ngx_http_modsecurity_access_intervention(r, ret);
             }
+
+            if (chain->buf->last_buf) {
+                break;
+            }
+            chain = chain->next;
         }
 
         /**

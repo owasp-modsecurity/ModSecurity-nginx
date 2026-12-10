@@ -164,8 +164,6 @@ jobs:
 
           # 10. Build nginx
           nmake
-
-          objs/nginx.exe -V 2>&1 | grep -F "built with OpenSSL ${OPENSSL_VERSION} "
       - name: "Tests 2.-4. Get nginx-tests, libModSecurity.dll and the tests"
         working-directory: nginx
         shell: cmd
@@ -174,6 +172,14 @@ jobs:
           copy objs\lib\ModSecurity\build\win32\build\Release\libModSecurity.dll objs || exit /b
           cd test || exit /b
           copy ..\objs\lib\ModSecurity-nginx\tests\*.*
+      # nginx.exe starts only with libModSecurity.dll next to it (Tests 3.)
+      - name: Check the OpenSSL version nginx was built with
+        working-directory: nginx
+        run: |
+          set -e
+          set -a; . objs/lib/versions.env; set +a
+          objs/nginx.exe -V
+          objs/nginx.exe -V 2>&1 | grep -F "built with OpenSSL ${OPENSSL_VERSION} "
       - name: "Tests 5. Run ModSecurity-nginx tests"
         timeout-minutes: 10
         working-directory: nginx/test

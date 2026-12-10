@@ -4,8 +4,9 @@
 # rejected with 400 before nginx stored its method name or its URI, sent on
 # by an error_page: an HTTP/2 request without :method through one to a
 # named location, a request without a URI, HTTP/2 or HTTP/1.x, through one
-# to a URI, and an HTTP/1.x HEAD request with neither; and an HTTP/2
-# request without :method sent on by a post_action).
+# to a URI, and an HTTP/1.x HEAD request with neither, whose method nginx
+# has parsed; and, sent on by a post_action, an HTTP/2 request without
+# :method and an HTTP/1.x GET request with neither).
 
 ###############################################################################
 
@@ -25,7 +26,12 @@ use Test::Nginx::HTTP2;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http http_v2 proxy/)->plan(16);
+my $t = Test::Nginx->new()->has(qw/http http_v2 proxy/);
+
+plan(skip_all => 'no "http2" directive before nginx 1.25.1')
+	unless $t->has_version('1.25.1');
+
+$t->plan(20);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -40,7 +46,8 @@ http {
     %%TEST_GLOBALS_HTTP%%
 
     server {
-        listen       127.0.0.1:8080 http2;
+        listen       127.0.0.1:8080;
+        http2 on;
         server_name  localhost;
 
         modsecurity on;
@@ -64,8 +71,9 @@ http {
     # empty
 
     server {
-        listen       127.0.0.1:8082 http2;
+        listen       127.0.0.1:8082;
         listen       127.0.0.1:8083;
+        http2 on;
         server_name  localhost;
 
         modsecurity on;
@@ -85,7 +93,8 @@ http {
     # so that its log line cannot be taken for another case's
 
     server {
-        listen       127.0.0.1:8085 http2;
+        listen       127.0.0.1:8085;
+        http2 on;
         server_name  localhost;
 
         modsecurity on;
@@ -105,7 +114,9 @@ http {
     # post_action to a URI does not set the method to GET
 
     server {
-        listen       127.0.0.1:8084 http2;
+        listen       127.0.0.1:8084;
+        listen       127.0.0.1:8086;
+        http2 on;
         server_name  localhost;
 
         modsecurity on;
@@ -174,14 +185,22 @@ like($t->read_file('error.log'),
 	'HTTP/1.0, REQUEST_URI is empty');
 
 # a request line that does not parse: nginx has stored neither the method
-# name nor the URI, and a HEAD keeps its method through an error_page to a
-# URI, so both are empty
+# name nor the URI, but has parsed the method, and a HEAD keeps it through
+# an error_page to a URI
 
 like(http("HEAD /x Y\r\n\r\n", PeerAddr => '127.0.0.1:' . port(8083)),
 	qr/^HTTP\/1\.1 400 /, 'HEAD, request line that does not parse');
 like($t->read_file('error.log'),
-	qr/\[id "2"\] \[rev "[^"]*"\] \[msg "uri \[\] method \[\] HTTP\/1\.0"\]/,
-	'HEAD, request line that does not parse, method and URI empty');
+	qr/\[id "2"\] \[rev "[^"]*"\] \[msg "uri \[\] method \[HEAD\] HTTP\/1\.0"\]/,
+	'HEAD, request line that does not parse, method parsed, URI empty');
+
+# the same with a post_action, which keeps the method
+
+like(http("GET /x Y\r\n\r\n", PeerAddr => '127.0.0.1:' . port(8086)),
+	qr/^HTTP\/1\.1 400 /, 'request line that does not parse, post_action');
+
+my $re = qr/\[id "3"\] \[rev "[^"]*"\] \[msg "post_action method \[GET\]"\]/;
+like(wait_log($t, $re), $re, 'post_action, method parsed');
 
 # no :method, then post_action to a URI: the method is still empty
 
@@ -189,7 +208,7 @@ like(h2_response_port(8084, @request), qr/^400 /, 'no :method, post_action');
 
 # post_action runs after the response has been sent: wait for its log line
 
-my $re = qr/\[id "3"\] \[rev "[^"]*"\] \[msg "post_action method \[\]"\]/;
+$re = qr/\[id "3"\] \[rev "[^"]*"\] \[msg "post_action method \[\]"\]/;
 like(wait_log($t, $re), $re,
 	'no :method, post_action, rule matched with an empty method');
 
@@ -203,6 +222,12 @@ my @seen = (
 like(h2_response(@seen), qr/^400 /, 'no :method, rule');
 like($t->read_file('error.log'), qr/\[id "1"\] \[rev "[^"]*"\] \[msg "method \[\]"\]/,
 	'no :method, rule matched with an empty method');
+
+like(h2_response(@seen, { name => ':method', value => '' }), qr/^400 /,
+	'empty :method, rule');
+my $n = () = $t->read_file('error.log')
+	=~ /\[id "1"\] \[rev "[^"]*"\] \[msg "method \[\]"\]/g;
+is($n, 2, 'empty :method, rule matched with an empty method');
 
 ###############################################################################
 

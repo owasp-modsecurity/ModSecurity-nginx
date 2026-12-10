@@ -52,6 +52,54 @@ ngx_http_modsecurity_request_read(ngx_http_request_t *r)
 
 
 /*
+ * The HTTP/1.x parser sets r->method as soon as it has read a known method,
+ * and r->method_name only once the request line is complete: a request line
+ * rejected after the method keeps only the former (HTTP/2 and HTTP/3 store
+ * the name first).  Empty for NGX_HTTP_UNKNOWN, e.g. HTTP/2 without :method.
+ */
+static ngx_str_t
+ngx_http_modsecurity_method_name(ngx_http_request_t *r)
+{
+    ngx_uint_t  i;
+    static struct {
+        ngx_uint_t  method;
+        ngx_str_t   name;
+    } methods[] = {
+        { NGX_HTTP_GET, ngx_string("GET") },
+        { NGX_HTTP_HEAD, ngx_string("HEAD") },
+        { NGX_HTTP_POST, ngx_string("POST") },
+        { NGX_HTTP_PUT, ngx_string("PUT") },
+        { NGX_HTTP_DELETE, ngx_string("DELETE") },
+        { NGX_HTTP_MKCOL, ngx_string("MKCOL") },
+        { NGX_HTTP_COPY, ngx_string("COPY") },
+        { NGX_HTTP_MOVE, ngx_string("MOVE") },
+        { NGX_HTTP_OPTIONS, ngx_string("OPTIONS") },
+        { NGX_HTTP_PROPFIND, ngx_string("PROPFIND") },
+        { NGX_HTTP_PROPPATCH, ngx_string("PROPPATCH") },
+        { NGX_HTTP_LOCK, ngx_string("LOCK") },
+        { NGX_HTTP_UNLOCK, ngx_string("UNLOCK") },
+        { NGX_HTTP_PATCH, ngx_string("PATCH") },
+        { NGX_HTTP_TRACE, ngx_string("TRACE") },
+#ifdef NGX_HTTP_CONNECT
+        { NGX_HTTP_CONNECT, ngx_string("CONNECT") },
+#endif
+    };
+
+    if (r->method_name.len) {
+        return r->method_name;
+    }
+
+    for (i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        if (r->method == methods[i].method) {
+            return methods[i].name;
+        }
+    }
+
+    return r->method_name;
+}
+
+
+/*
  * With "satisfy any" the access phase checker takes a 401 or 403 (and,
  * since nginx 1.31.0, a 407) returned by a handler as one vote only and
  * serves the request if another access module (allow, auth_basic,
@@ -305,26 +353,30 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         }
 
         const char *n_uri = ngx_str_to_char(r->unparsed_uri, r->pool);
-        const char *n_method = ngx_str_to_char(r->method_name, r->pool);
+        const char *n_method = ngx_str_to_char(
+            ngx_http_modsecurity_method_name(r), r->pool);
         if (n_uri == (char*)-1 || n_method == (char*)-1) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
         /*
          * nginx can reject a request (400, 414, 505, ...) before it has
          * stored the method name or the URI, and still run the phases for
-         * it through an error_page or a post_action.  The method name can
-         * then be empty: e.g. an HTTP/2 request without :method sent on to
-         * a named location or by a post_action (an error_page redirect to
-         * a URI sets the method to GET, except for HEAD).  So can the URI:
-         * nginx refuses a named location while r->uri is empty, but an
-         * internal redirect to a URI sets r->uri, not r->unparsed_uri.
-         * msc_process_uri() requires C strings: pass them empty.  The empty
-         * URI is deliberate: REQUEST_URI is what nginx kept of the client's
-         * request line (r->unparsed_uri), as on any other error_page pass,
-         * and not the error_page target.  It can be empty even when nginx
-         * parsed the request line and rejected only its URI (for example
-         * "GET /../x HTTP/1.0"): the rules do not see the target the client
-         * sent then.
+         * it through an error_page or a post_action.  The method name is
+         * then taken from r->method, and stays empty only when nginx has
+         * not parsed a known method either: e.g. an HTTP/2 request without
+         * :method sent on to a named location or by a post_action (an
+         * error_page redirect to a URI sets the method to GET, or keeps
+         * HEAD).  @within is true for an empty REQUEST_METHOD: a method
+         * allow list rule (!@within) does not flag it.  The URI can be
+         * empty as well: nginx refuses a named location while r->uri is
+         * empty, but an internal redirect to a URI sets r->uri, not
+         * r->unparsed_uri.  msc_process_uri() requires C strings: pass
+         * them empty.  The empty URI is deliberate: REQUEST_URI is what
+         * nginx kept of the client's request line (r->unparsed_uri), as on
+         * any other error_page pass, and not the error_page target.  It
+         * can be empty even when nginx parsed the request line and rejected
+         * only its URI (for example "GET /../x HTTP/1.0"): the rules do not
+         * see the target the client sent then.
          */
         if (n_uri == NULL) {
             dd("uri is of length zero");

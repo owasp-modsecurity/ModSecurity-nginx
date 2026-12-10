@@ -98,6 +98,7 @@ typedef struct { ngx_str_t server_name; } ngx_http_core_srv_conf_t;
 struct ngx_http_request_s {
     ngx_pool_t *pool; ngx_connection_t *connection; ngx_http_request_t *main;
     int count, http_version, header_sent, error_page;
+    ngx_uint_t method;
     ngx_str_t http_protocol, unparsed_uri, method_name;
     struct { ngx_str_t server; ngx_list_t headers; } headers_in;
     ngx_http_request_body_t *request_body;
@@ -125,6 +126,24 @@ struct ngx_http_request_s {
 #define NGX_HTTP_VERSION_10 1000
 #define NGX_HTTP_VERSION_11 1001
 #define NGX_HTTP_VERSION_20 2000
+#define ngx_string(str) { sizeof(str) - 1, (u_char *) str }
+#define NGX_HTTP_UNKNOWN 0x00000001
+#define NGX_HTTP_GET 0x00000002
+#define NGX_HTTP_HEAD 0x00000004
+#define NGX_HTTP_POST 0x00000008
+#define NGX_HTTP_PUT 0x00000010
+#define NGX_HTTP_DELETE 0x00000020
+#define NGX_HTTP_MKCOL 0x00000040
+#define NGX_HTTP_COPY 0x00000080
+#define NGX_HTTP_MOVE 0x00000100
+#define NGX_HTTP_OPTIONS 0x00000200
+#define NGX_HTTP_PROPFIND 0x00000400
+#define NGX_HTTP_PROPPATCH 0x00000800
+#define NGX_HTTP_LOCK 0x00001000
+#define NGX_HTTP_UNLOCK 0x00002000
+#define NGX_HTTP_PATCH 0x00004000
+#define NGX_HTTP_TRACE 0x00008000
+#define NGX_HTTP_CONNECT 0x00010000
 #define NGX_SOCKADDR_STRLEN 64
 /* As nginx.h and modsecurity.h define them in a current build, so that the
  * handler is compiled with the same conditional code as there. */
@@ -168,7 +187,7 @@ static int finalize_calls, error_log_calls, error_log_level;
 static ngx_int_t finalized_with;
 static size_t expected_body_size = sizeof(REQUEST_BODY) - 1;
 static const char *expected_host = REQUEST_HOST, *expected_version = REQUEST_VERSION;
-static const char *expected_uri = REQUEST_URI;
+static const char *expected_uri = REQUEST_URI, *expected_method = REQUEST_METHOD;
 static int hostnames_set;
 static char error_log_message[256];
 
@@ -262,7 +281,7 @@ static int msc_process_uri(Transaction *t, const char *uri, const char *method,
     const char *version)
 {
     if (t != &transaction || strcmp(uri, expected_uri) != 0
-        || strcmp(method, REQUEST_METHOD) != 0 || strcmp(version, expected_version) != 0)
+        || strcmp(method, expected_method) != 0 || strcmp(version, expected_version) != 0)
     {
         bad_arguments = 1;
     }
@@ -419,7 +438,7 @@ int main(int argc, char **argv)
     else if (strcmp(state, "http2") == 0) {
         request.http_version = NGX_HTTP_VERSION_20; expected_version = "2.0";
     }
-    else if (strcmp(state, "none") != 0) return 2;
+    else if (strcmp(state, "none") != 0 && strcmp(scenario, "parsed-method") != 0) return 2;
 
     /* "native": the phase returns value; "intervention": a rule of the
      * phase asks for status value; "native-intervention": both, the phase
@@ -433,6 +452,12 @@ int main(int argc, char **argv)
     else if (strcmp(scenario, "empty-uri") == 0) {
         request.unparsed_uri.len = 0; expected_uri = "";
     }
+    else if (strcmp(scenario, "parsed-method") == 0) {
+        /* nginx parsed the method but did not store its name: value is
+         * r->method, and the state is the name expected ("none": empty). */
+        request.method_name.len = 0; request.method = (ngx_uint_t)value;
+        expected_method = strcmp(state, "none") == 0 ? "" : state;
+    }
     else if (strcmp(scenario, "allow") != 0) return 2;
 
     result = ngx_http_modsecurity_access_handler(&request);
@@ -441,8 +466,11 @@ int main(int argc, char **argv)
     CHECK(pcre_inits == pcre_dones && !pcre_misuse && pcre_pool == &previous_pcre_pool);
     CHECK(!bad_arguments && request.ctx == &created && hostnames_set == 1);
 
-    /* An empty URI reaches the URI phase as "", and every phase runs. */
-    if (strcmp(scenario, "allow") == 0 || strcmp(scenario, "empty-uri") == 0) {
+    /* An empty URI or method reaches the URI phase as "", and every phase
+     * runs. */
+    if (strcmp(scenario, "allow") == 0 || strcmp(scenario, "empty-uri") == 0
+        || strcmp(scenario, "parsed-method") == 0)
+    {
         CHECK(result == NGX_DECLINED && outcome == SERVED);
         CHECK(finalize_calls == 0 && error_log_calls == 0 && status_updates == 0);
         CHECK(!created.intervention_triggered && created.request_body_processed);
@@ -530,6 +558,7 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_request_read", "void"),
         ("ngx_http_modsecurity_access_intervention", "static ngx_int_t"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
+        ("ngx_http_modsecurity_method_name", "static ngx_str_t"),
         ("ngx_http_modsecurity_access_handler", "ngx_int_t"),
     ):
         helpers += "\n" + result + "\n" + function_definition(access, name) + "\n"
@@ -538,6 +567,14 @@ def program(access: str) -> str:
 
 PHASES = {"connection": 0, "uri": 1, "request headers": 2}
 SATISFY = ("all", "any")
+METHODS = {
+    0x00000002: "GET", 0x00000004: "HEAD", 0x00000008: "POST",
+    0x00000010: "PUT", 0x00000020: "DELETE", 0x00000040: "MKCOL",
+    0x00000080: "COPY", 0x00000100: "MOVE", 0x00000200: "OPTIONS",
+    0x00000400: "PROPFIND", 0x00000800: "PROPPATCH", 0x00001000: "LOCK",
+    0x00002000: "UNLOCK", 0x00004000: "PATCH", 0x00008000: "TRACE",
+    0x00010000: "CONNECT",
+}
 
 
 class RequestPhaseRuntimeTests(unittest.TestCase):
@@ -634,6 +671,16 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
         for satisfy in SATISFY:
             with self.subTest(satisfy=satisfy):
                 self.case("empty-uri", 0, 0, satisfy)
+
+    def test_method_name_comes_from_the_parsed_method(self):
+        # NGX_HTTP_* from ngx_http_request.h
+        for method, name in METHODS.items():
+            with self.subTest(method=name):
+                self.case("parsed-method", 0, method, "all", name)
+
+    def test_unknown_method_without_a_name_is_passed_empty(self):
+        # NGX_HTTP_UNKNOWN, e.g. HTTP/2 without :method
+        self.case("parsed-method", 0, 0x1, "all")
 
     def test_interventions_are_enforced_as_before(self):
         for name, phase in PHASES.items():

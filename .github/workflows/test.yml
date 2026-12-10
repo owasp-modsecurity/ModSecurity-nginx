@@ -91,11 +91,11 @@ jobs:
           persist-credentials: false
           path: ModSecurity-nginx
           fetch-depth: 1
-      - name: Run request phase regressions
+      - name: Run runtime regressions
         working-directory: ModSecurity-nginx
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -m unittest discover -s tests -p test_request_phase_runtime.py -v
+        run: python3 -m unittest discover -s tests -p 'test_*_runtime.py' -v
       - name: Resolve latest Nginx version
         id: nginx_ref
         shell: bash
@@ -386,13 +386,14 @@ jobs:
           persist-credentials: false
           path: ModSecurity-nginx
           fetch-depth: 1
-      - name: Run request phase regressions
+      - name: Run runtime regressions
         working-directory: ModSecurity-nginx
         shell: cmd
         env:
           CC: cl
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest discover -s tests -p test_request_phase_runtime.py -v
+        # cmd does not expand wildcards, so the pattern needs no quotes
+        run: python -m unittest discover -s tests -p test_*_runtime.py -v
       - name: Resolve latest Nginx version
         id: nginx_ref
         shell: bash

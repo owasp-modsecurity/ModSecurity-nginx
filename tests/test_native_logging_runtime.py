@@ -6,9 +6,17 @@ small NGINX and libModSecurity doubles. The doubles let msc_process_logging()
 return any value and re-enter the handler, which a real libModSecurity does
 not do; modsecurity-audit-log-once.t covers the native NGINX behaviour.
 
-Run: python3 -m unittest discover -s tests -p 'test_native_logging_runtime.py'
-CC selects the compiler, CFLAGS adds flags (for example -fsanitize=address)
-and TEST_RUNTIME_WRAPPER runs each case through a tool such as valgrind.
+Run from the repository root with GCC or Clang:
+
+    CC=gcc python3 -m unittest discover -s tests -p test_native_logging_runtime.py -v
+
+Or from a Visual Studio developer command prompt with MSVC:
+
+    set CC=cl
+    python -m unittest discover -s tests -p test_native_logging_runtime.py -v
+
+CFLAGS adds compiler flags (for example -fsanitize=address,undefined) and
+TEST_RUNTIME_WRAPPER runs each case through a tool such as valgrind.
 """
 
 from __future__ import annotations
@@ -59,6 +67,9 @@ def context_struct(header: str) -> str:
 
 
 PREAMBLE = r"""
+#ifdef _MSC_VER
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -108,7 +119,8 @@ struct ngx_http_request_s {
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; \
 } } while (0)
 
-static Transaction transaction;
+/* not "transaction": it would hide a parameter of process_intervention() (C4459) */
+static Transaction native_transaction;
 static ngx_table_elt_t pushed_header;
 static ngx_http_request_t *active_request;
 static int log_result = 1, log_calls, log_reenter, error_calls, failure_messages;
@@ -160,8 +172,9 @@ msc_intervention(Transaction *t, ModSecurityIntervention *it)
     it->log = malloc(8);
     if (it->log != NULL) memcpy(it->log, "matched", 8);
     if (intervention_url != NULL) {
-        it->url = malloc(strlen(intervention_url) + 1);
-        if (it->url != NULL) strcpy(it->url, intervention_url);
+        size_t size = strlen(intervention_url) + 1;
+        it->url = malloc(size);
+        if (it->url != NULL) memcpy(it->url, intervention_url, size);
     }
     return 1;
 }
@@ -175,8 +188,15 @@ msc_update_status_code(Transaction *t, int status)
 """
 
 PCRE1 = r"""
-static void *(*pcre_malloc)(size_t) = malloc;
-static void (*pcre_free)(void *) = free;
+/*
+ * Own defaults instead of malloc and free: with the DLL runtime (/MD) the
+ * address of an imported function in an initializer differs from the one
+ * that the function name yields in an expression.
+ */
+static void *default_pcre_malloc(size_t size) { return malloc(size); }
+static void default_pcre_free(void *p) { free(p); }
+static void *(*pcre_malloc)(size_t) = default_pcre_malloc;
+static void (*pcre_free)(void *) = default_pcre_free;
 static void *(*old_pcre_malloc)(size_t);
 static void (*old_pcre_free)(void *ptr);
 static ngx_pool_t *ngx_http_modsec_pcre_pool = NULL;
@@ -212,7 +232,7 @@ static int
 pcre_restored(void)
 {
 #if TEST_PCRE1
-    CHECK(pcre_malloc == malloc && pcre_free == free);
+    CHECK(pcre_malloc == default_pcre_malloc && pcre_free == default_pcre_free);
     CHECK(ngx_http_modsec_pcre_pool == NULL);
     CHECK(log_calls == 0 || pcre_swapped_during_call);
 #endif
@@ -226,7 +246,7 @@ setup(ngx_http_request_t *request, ngx_pool_t *pool, ngx_connection_t *connectio
     memset(ctx, 0, sizeof(*ctx));
     request->pool = pool; request->connection = connection;
     request->ctx = ctx; request->conf = conf;
-    ctx->modsec_transaction = &transaction;
+    ctx->modsec_transaction = &native_transaction;
     active_request = request;
 }
 
@@ -251,7 +271,7 @@ run_logging(const char *scenario, int parameter)
         return pcre_restored();
     }
     CHECK(ctx.logged && result == (parameter == 1 && ctx.modsec_transaction != NULL ? NGX_OK : NGX_ERROR));
-    CHECK(ctx.native_logging_failed == (result != NGX_OK));
+    CHECK((ctx.native_logging_failed != 0) == (result != NGX_OK));
     CHECK(log_calls == (ctx.modsec_transaction != NULL ? 1 : 0));
     CHECK(failure_messages == (result != NGX_OK) && error_calls == failure_messages);
     if (log_reenter) CHECK(nested_log_result == NGX_ERROR);
@@ -260,7 +280,7 @@ run_logging(const char *scenario, int parameter)
     CHECK(ngx_http_modsecurity_log_handler(&request) == result);
     CHECK(log_calls == (ctx.modsec_transaction != NULL ? 1 : 0));
     CHECK(failure_messages == (result != NGX_OK) && error_calls == failure_messages);
-    CHECK(ctx.logged && ctx.native_logging_failed == (result != NGX_OK));
+    CHECK(ctx.logged && (ctx.native_logging_failed != 0) == (result != NGX_OK));
     CHECK(!connection.error && !request.header_sent && request.headers_out.location == NULL);
     return pcre_restored();
 }
@@ -309,11 +329,11 @@ run_intervention(const char *scenario, int parameter)
         intervention_status = 0; expected = 0; logged_early = 0;
     } else if (strcmp(scenario, "early") != 0) return 2;
 
-    result = ngx_http_modsecurity_process_intervention(&transaction, &request, early);
+    result = ngx_http_modsecurity_process_intervention(&native_transaction, &request, early);
     /* the logging result never changes the intervention */
     CHECK(result == expected);
-    CHECK(log_calls == logged_early && ctx.logged == logged_early);
-    CHECK(ctx.native_logging_failed == (logged_early && parameter != 1));
+    CHECK(log_calls == logged_early && (ctx.logged != 0) == logged_early);
+    CHECK((ctx.native_logging_failed != 0) == (logged_early && parameter != 1));
     CHECK(failure_messages == (logged_early && parameter != 1));
     if (intervention_status == 403) CHECK(update_calls == 1 && updated_status == 403);
     else CHECK(update_calls == 0);
@@ -327,13 +347,13 @@ run_intervention(const char *scenario, int parameter)
     CHECK(pcre_restored() == 0);
     /* a second intervention check logs nothing more */
     if (intervention_status == 403) {
-        result = ngx_http_modsecurity_process_intervention(&transaction, &request, early);
+        result = ngx_http_modsecurity_process_intervention(&native_transaction, &request, early);
         CHECK(result == expected && log_calls == logged_early);
     }
     /* the LOG phase runs the logging phase only if early logging did not */
     result = (int) ngx_http_modsecurity_log_handler(&request);
     CHECK(result == (parameter == 1 ? NGX_OK : NGX_ERROR));
-    CHECK(log_calls == 1 && ctx.logged && ctx.native_logging_failed == (parameter != 1));
+    CHECK(log_calls == 1 && ctx.logged && (ctx.native_logging_failed != 0) == (parameter != 1));
     CHECK(failure_messages == (parameter != 1));
     return pcre_restored();
 }
@@ -376,9 +396,17 @@ def program(pcre1: bool) -> str:
 class NativeLoggingRuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        compiler = shlex.split(os.environ.get("CC", "cc"))
-        if not compiler or shutil.which(compiler[0]) is None:
-            raise RuntimeError("set CC to a GCC- or Clang-compatible C17 compiler")
+        cc = os.environ.get("CC", "cc")
+        # A complete executable path may contain Windows backslashes or spaces.
+        executable = shutil.which(cc)
+        compiler = [cc] if executable is not None else shlex.split(cc)
+        if executable is None and compiler:
+            executable = shutil.which(compiler[0])
+        if executable is None:
+            raise RuntimeError("set CC to GCC, Clang or MSVC cl")
+        msvc = Path(compiler[0]).name.lower() in {"cl", "cl.exe"}
+        # Preserve invocation names such as gcc -> ccache symlinks.
+        compiler[0] = os.path.abspath(executable)
         flags = shlex.split(os.environ.get("CFLAGS", ""))
         cls.wrapper = shlex.split(os.environ.get("TEST_RUNTIME_WRAPPER", ""))
         workspace = tempfile.TemporaryDirectory(prefix="nginx-native-logging-")
@@ -389,13 +417,21 @@ class NativeLoggingRuntimeTests(unittest.TestCase):
             source = directory / f"logging-{variant}.c"
             source.write_text(program(variant == "pcre1"), encoding="utf-8")
             binary = directory / (f"logging-{variant}.exe" if os.name == "nt" else f"logging-{variant}")
+            if msvc:
+                object_file = directory / f"logging-{variant}.obj"
+                options = ["/nologo", "/std:c17", "/W4", "/WX", *flags, str(source),
+                           f"/Fe{binary}", f"/Fo{object_file}"]
+            else:
+                options = ["-std=c17", "-Wall", "-Wextra", "-Werror", *flags,
+                           str(source), "-o", str(binary)]
             build = subprocess.run(
-                [*compiler, "-std=c17", "-Wall", "-Wextra", "-Werror", *flags,
-                 str(source), "-o", str(binary)],
-                capture_output=True, text=True, check=False, timeout=60,
+                [*compiler, *options], cwd=directory,
+                capture_output=True, text=True, check=False, timeout=120,
             )
             if build.returncode:
-                raise AssertionError(f"Native logging helper build failed:\n{build.stderr}")
+                # MSVC reports compile errors on stdout
+                raise AssertionError(
+                    f"Native logging helper build failed ({variant}):\n{build.stdout}{build.stderr}")
             cls.binaries[variant] = binary
 
     def case(self, name: str, parameter: int = 1) -> None:

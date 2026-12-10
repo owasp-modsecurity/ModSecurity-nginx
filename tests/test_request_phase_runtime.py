@@ -6,9 +6,14 @@ msc_process_request_headers() can return any value.  The released
 libModSecurity versions always return 1 from them, so their failure paths
 cannot be reached by the native suites (modsecurity*.t).
 
-Run from the repository root with Python 3 and GCC or Clang:
+Run from the repository root with GCC or Clang:
 
-    CC=gcc python3 -m unittest discover -s tests -p 'test_request_phase_runtime.py' -v
+    CC=gcc python3 -m unittest discover -s tests -p test_request_phase_runtime.py -v
+
+Or from a Visual Studio developer command prompt with MSVC:
+
+    set CC=cl
+    python -m unittest discover -s tests -p test_request_phase_runtime.py -v
 """
 
 from __future__ import annotations
@@ -42,13 +47,17 @@ def function_definition(source: str, name: str) -> str:
 
 
 PREAMBLE = r"""
+#ifdef _MSC_VER
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 typedef unsigned char u_char;
-typedef long ngx_int_t;
-typedef unsigned long ngx_uint_t;
+typedef intptr_t ngx_int_t;
+typedef uintptr_t ngx_uint_t;
 typedef struct { size_t len; u_char *data; } ngx_str_t;
 typedef struct { int unused; } ngx_pool_t;
 typedef struct { int unused; } Transaction;
@@ -360,9 +369,9 @@ int main(int argc, char **argv)
     ngx_http_core_loc_conf_t core_conf = {NGX_HTTP_SATISFY_ALL};
     ngx_http_core_srv_conf_t core_srv_conf = {{sizeof(SERVER_NAME) - 1, (u_char *)SERVER_NAME}};
     u_char bytes[] = REQUEST_BODY;
-    ngx_buf_t buffer = {bytes, bytes + sizeof(REQUEST_BODY) - 1, 1};
-    ngx_chain_t chain = {&buffer, NULL};
-    ngx_http_request_body_t body = {NULL, &chain};
+    ngx_buf_t buffer = {0};
+    ngx_chain_t chain = {0};
+    ngx_http_request_body_t body = {0};
     ngx_http_request_t request = {0};
     const char *scenario, *state;
     int phase, value, failed, intervened, earlier, later, before, header_count = 2;
@@ -373,6 +382,8 @@ int main(int argc, char **argv)
     scenario = argv[1]; phase = atoi(argv[2]); value = atoi(argv[3]); state = argv[5];
     CHECK(phase >= CONNECTION && phase <= REQUEST_HEADERS);
 
+    buffer.pos = bytes; buffer.last = bytes + sizeof(REQUEST_BODY) - 1; buffer.last_buf = 1;
+    chain.buf = &buffer; body.bufs = &chain;
     request.pool = &pool; request.connection = &connection; request.main = &request;
     request.modsecurity_conf = &modsecurity_conf; request.core_conf = &core_conf;
     request.core_srv_conf = &core_srv_conf;
@@ -396,7 +407,8 @@ int main(int argc, char **argv)
     else if (strcmp(state, "error-page") == 0) request.error_page = 1;
     else if (strcmp(state, "no-headers") == 0) {
         request.headers_in.headers.part.elts = NULL;
-        request.headers_in.headers.part.nelts = header_count = 0;
+        request.headers_in.headers.part.nelts = 0;
+        header_count = 0;
     }
     else if (strcmp(state, "empty-header-value") == 0) headers[1].value.len = 0;
     else if (strcmp(state, "empty-body") == 0) { buffer.last = buffer.pos; expected_body_size = 0; }
@@ -536,22 +548,35 @@ SATISFY = ("all", "any")
 class RequestPhaseRuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        compiler = shlex.split(os.environ.get("CC", "cc"))
-        if not compiler or shutil.which(compiler[0]) is None:
-            raise RuntimeError("set CC to a GCC- or Clang-compatible C17 compiler")
+        cc = os.environ.get("CC", "cc")
+        # A complete executable path may contain Windows backslashes or spaces.
+        executable = shutil.which(cc)
+        compiler = [cc] if executable is not None else shlex.split(cc)
+        if executable is None and compiler:
+            executable = shutil.which(compiler[0])
+        if executable is None:
+            raise RuntimeError("set CC to GCC, Clang or MSVC cl")
+        msvc = Path(compiler[0]).name.lower() in {"cl", "cl.exe"}
+        # Preserve invocation names such as gcc -> ccache symlinks.
+        compiler[0] = os.path.abspath(executable)
         workspace = tempfile.TemporaryDirectory(prefix="nginx-request-phase-")
         cls.addClassCleanup(workspace.cleanup)
         directory = Path(workspace.name)
         source = directory / "request_phase.c"
         source.write_text(program(ACCESS.read_text(encoding="utf-8")), encoding="utf-8")
         cls.binary = directory / ("request_phase.exe" if os.name == "nt" else "request_phase")
+        if msvc:
+            flags = ["/nologo", "/std:c17", "/W4", "/WX", str(source),
+                     f"/Fe{cls.binary}", f"/Fo{directory / 'request_phase.obj'}"]
+        else:
+            flags = ["-std=c17", "-Wall", "-Wextra", "-Werror",
+                     str(source), "-o", str(cls.binary)]
         build = subprocess.run(
-            [*compiler, "-std=c17", "-Wall", "-Wextra", "-Werror",
-             str(source), "-o", str(cls.binary)],
+            [*compiler, *flags], cwd=directory,
             capture_output=True, text=True, check=False, timeout=60,
         )
         if build.returncode:
-            raise AssertionError(f"Request phase helper build failed:\n{build.stderr}")
+            raise AssertionError(f"Request phase helper build failed:\n{build.stdout}{build.stderr}")
 
     def case(self, scenario: str, phase: int, value: int, satisfy: str,
              state: str = "none") -> None:

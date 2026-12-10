@@ -10,27 +10,6 @@ on:
 permissions: {}
 
 jobs:
-  request-phase-unit-tests:
-    # The native suites cannot make libModSecurity fail a request phase, so
-    # these regressions run the access handler with doubles instead.
-    name: request-phase-unit-tests-${{ matrix.compiler }}
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        compiler: [gcc, clang]
-    env:
-      CC: "/usr/bin/${{ matrix.compiler }}"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-      - name: Run the request phase regressions
-        run: python3 -m unittest discover -s tests -p 'test_request_phase_runtime.py' -v
-
   build-linux:
     name: ${{ matrix.os }}-${{ matrix.compiler }}-nginx-${{ matrix.nginx_version }}${{ matrix.pcre == 'pcre1' && '-pcre1' || '' }}${{ matrix.libs == 'pinned' && '-pinned' || '' }}
     permissions:
@@ -112,6 +91,11 @@ jobs:
           persist-credentials: false
           path: ModSecurity-nginx
           fetch-depth: 1
+      - name: Run request phase regressions
+        working-directory: ModSecurity-nginx
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests -p test_request_phase_runtime.py -v
       - name: Resolve latest Nginx version
         id: nginx_ref
         shell: bash
@@ -402,6 +386,13 @@ jobs:
           persist-credentials: false
           path: ModSecurity-nginx
           fetch-depth: 1
+      - name: Run request phase regressions
+        working-directory: ModSecurity-nginx
+        shell: cmd
+        env:
+          CC: cl
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s tests -p test_request_phase_runtime.py -v
       - name: Resolve latest Nginx version
         id: nginx_ref
         shell: bash

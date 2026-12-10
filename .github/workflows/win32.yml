@@ -83,9 +83,9 @@ jobs:
         shell: msys2 {0}
     steps:
       - name: "2. Set up MSVC C++ compiler environment"
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       - name: "3. MSYS2 UCRT64 shell that inherits PATH"
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         with:
           msystem: UCRT64
           path-type: inherit

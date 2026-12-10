@@ -281,14 +281,6 @@ ngx_http_modsecurity_log_phase_handler(ngx_http_request_t *r)
     ngx_http_modsecurity_conf_t  *mcf;
 #endif
 
-    /*
-     * subrequests share the main request's pool, so the cleanup scan in
-     * ngx_http_modsecurity_get_module_ctx() would return its context
-     */
-    if (r != r->main) {
-        return NGX_OK;
-    }
-
     ctx = ngx_http_modsecurity_get_module_ctx(r);
     if (ctx == NULL) {
         return NGX_OK;

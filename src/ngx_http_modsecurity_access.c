@@ -265,7 +265,9 @@ ngx_http_modsecurity_access_process_intervention(ngx_http_request_t *r,
  * request was not inspected, so it must not be served.  A rule of the phase
  * may have matched before the failure: enforce its intervention, with its
  * message, status and Location, on an error page too, as that is not served
- * either.  Otherwise end the request with a 500.  Either way mark the
+ * either (only logged for a request line nginx rejected, see
+ * ngx_http_modsecurity_access_process_intervention()).  Otherwise end the
+ * request with a 500.  Either way mark the
  * transaction the way an intervention does, so that neither a later run of
  * this handler nor the header and body filters process it; the log phase
  * still runs.  The access phase checker finalizes a 500 or NGX_ERROR under
@@ -291,8 +293,7 @@ ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
 
     ctx->intervention_triggered = 1;
 
-    status = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction,
-                                                       r, 1);
+    status = ngx_http_modsecurity_access_process_intervention(r, ctx, 1);
     if (status > 0) {
         return ngx_http_modsecurity_access_intervention(r, status);
     }
@@ -300,6 +301,15 @@ ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
     if (r->header_sent) {
         return NGX_ERROR;
     }
+
+    /*
+     * As for a redirect that cannot be applied
+     * (ngx_http_modsecurity_redirect_failed()): nginx answers the 500 with
+     * its own error page, not an error_page, which would pass the request
+     * that was not inspected on (intervention_triggered keeps the access
+     * handler from running again there).
+     */
+    r->error_page = 1;
 
     /*
      * The header filter skips the transaction now, so record the status

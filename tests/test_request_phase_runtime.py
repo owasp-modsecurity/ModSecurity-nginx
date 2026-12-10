@@ -573,6 +573,9 @@ int main(int argc, char **argv)
         CHECK(outcome == result && finalize_calls == 0);
         if (request.header_sent) CHECK(status_updates == 0 && !request.error_page);
         else CHECK(status_updates == 1 && updated_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
+        /* nginx answers the 500 with its own page: an error_page would pass
+         * the request that was not inspected on */
+        if (!request.header_sent) CHECK(request.error_page);
     }
 
     /* A later run of the handler for this request, for an error page after
@@ -694,6 +697,13 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
             for satisfy in SATISFY:
                 with self.subTest(phase=name, satisfy=satisfy):
                     self.case("intervention", phase, 403, satisfy, "rejected-line")
+
+    def test_rejected_request_line_native_failure_ends_with_500(self):
+        for scenario in ("native", "native-intervention"):
+            for name, phase in PHASES.items():
+                with self.subTest(scenario=scenario, phase=name):
+                    self.case(scenario, phase, 403 if scenario != "native" else 0,
+                              "all", "rejected-line")
 
 
 if __name__ == "__main__":

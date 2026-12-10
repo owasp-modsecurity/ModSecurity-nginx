@@ -84,7 +84,7 @@ struct ngx_http_request_s {
     int count, http_version, header_sent, error_page;
     int internal, discard_body, expect_tested, keepalive, lingering_close, filter_finalize;
     ngx_uint_t method;
-    u_char *request_start, *request_end;
+    u_char *request_start, *request_end, *method_end;
     ngx_str_t request_line, http_protocol, unparsed_uri, method_name;
     struct {
         ngx_str_t server; ngx_list_t headers;
@@ -225,8 +225,21 @@ static ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_create_ctx(ngx_http_requ
  * NUL-terminated already. */
 static char *ngx_str_to_char(ngx_str_t value, ngx_pool_t *pool)
 {
+    /* a NUL-terminated copy, as the module's: the method may be a part of
+     * the request line */
+    static char copies[4][256];
+    static int next;
+    char *copy;
     (void)pool;
-    return value.len == 0 ? NULL : (char *)value.data;
+    if (value.len == 0) return NULL;
+    if (value.len >= sizeof(copies[0])) {
+        fprintf(stderr, "ngx_str_to_char: %zu bytes, too long\n", value.len);
+        abort();
+    }
+    copy = copies[next++ % 4];
+    memcpy(copy, value.data, value.len);
+    copy[value.len] = '\0';
+    return copy;
 }
 static int ngx_inet_get_port(ngx_sockaddr_t *address)
 {
@@ -449,21 +462,48 @@ int main(int argc, char **argv)
         request.http_version = NGX_HTTP_VERSION_20; expected_version = "2.0";
     }
     else if (strcmp(state, "rejected-line") == 0) {
-        /* the error page pass of a request line nginx did not accept: no
-         * URI, the method from r->method (see the module's
-         * ngx_http_modsecurity_request_line_rejected()) */
+        /* the error page pass of a request line nginx did not accept (see
+         * the module's ngx_http_modsecurity_request_line_rejected()): no
+         * URI, and the method of the line.  A HEAD keeps r->method, and
+         * r->method_name stays empty, as the line never parsed. */
+        static u_char line[] = "HEAD /\x01 HTTP/1.1";
         request.internal = 1;
-        request.request_start = (u_char *)"POST /\x01 HTTP/1.1";
+        request.request_start = line; request.method_end = line + 3;
         request.unparsed_uri.len = 0; expected_uri = "";
-        request.method_name.len = 0;
+        request.method_name.len = 0; request.method = NGX_HTTP_HEAD;
+        expected_method = "HEAD";
+    }
+    else if (strcmp(state, "rejected-line-get") == 0) {
+        /* any other method: the error_page to a URI has changed r->method
+         * and r->method_name to GET, the line keeps the client's method */
+        static u_char line[] = "DELETE /x Y";
+        request.internal = 1;
+        request.request_start = line; request.method_end = line + 5;
+        request.unparsed_uri.len = 0; expected_uri = "";
+        request.method = NGX_HTTP_GET;
+        request.method_name.data = (u_char *)"GET"; request.method_name.len = 3;
+        expected_method = "DELETE";
     }
     else if (strcmp(state, "rejected-line-unknown-method") == 0) {
-        /* as above, with a method nginx did not know: an empty method */
+        /* as above, with a method nginx does not know */
+        static u_char line[] = "FOO /\x01 HTTP/1.1";
         request.internal = 1;
-        request.request_start = (u_char *)"FOO\x01 / HTTP/1.1";
+        request.request_start = line; request.method_end = line + 2;
         request.unparsed_uri.len = 0; expected_uri = "";
-        request.method_name.len = 0; request.method = NGX_HTTP_UNKNOWN;
-        expected_method = "";
+        request.method = NGX_HTTP_GET;
+        request.method_name.data = (u_char *)"GET"; request.method_name.len = 3;
+        expected_method = "FOO";
+    }
+    else if (strcmp(state, "rejected-line-no-method-end") == 0) {
+        /* the line ended before the space after the method: the method
+         * nginx set for the error page */
+        static u_char line[] = "FO\x01";
+        request.internal = 1;
+        request.request_start = line;
+        request.unparsed_uri.len = 0; expected_uri = "";
+        request.method = NGX_HTTP_GET;
+        request.method_name.data = (u_char *)"GET"; request.method_name.len = 3;
+        expected_method = "GET";
     }
     /* an empty URI that is not a rejected request line: an HTTP/1.x request
      * on its first pass, or an HTTP/2 or HTTP/3 one (no request_start) on an
@@ -676,8 +716,12 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
             with self.subTest(state=state):
                 self.case("empty-uri", 0, 0, "all", state)
 
-    def test_rejected_request_line_with_an_unknown_method(self):
-        self.case("allow", 0, 0, "all", "rejected-line-unknown-method")
+    def test_rejected_request_line_method(self):
+        for state in ("rejected-line", "rejected-line-get",
+                      "rejected-line-unknown-method",
+                      "rejected-line-no-method-end"):
+            with self.subTest(state=state):
+                self.case("allow", 0, 0, "all", state)
 
     def test_interventions_are_enforced_as_before(self):
         for name, phase in PHASES.items():

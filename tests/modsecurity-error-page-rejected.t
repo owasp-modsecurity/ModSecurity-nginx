@@ -146,7 +146,7 @@ my $custom_txt = "This is a custom error page.";
 mkdir($t->testdir() . '/http');
 $t->write_file("/http/err.html", $custom_txt);
 
-$t->run()->plan(24);
+$t->run()->plan(30);
 
 ###############################################################################
 
@@ -169,19 +169,25 @@ like(http_get('/' . 'x' x 1200), qr/^HTTP\/1\.1 414 .*$custom_txt/s,
 like(http("GET /x HTTP/1.1 junk\r\nHost: localhost\r\n\r\n"),
 	qr/^HTTP\/1\.1 400 .*$custom_txt/s, 'malformed request line: 400');
 
-# the same with HEAD: nginx keeps the method HEAD for the error page, and
-# the rules get it from r->method, although nginx has stored no method name
+# the same with HEAD
 
 like(http("HEAD /" . ('x' x 1200) . " HTTP/1.1\r\nHost: localhost\r\n\r\n"),
 	qr/^HTTP\/1\.1 414 /, 'too long URI, HEAD: 414');
 
-# a version nginx does not support, and a method nginx changes to GET for
-# the error page
+# a version nginx does not support, and a line nginx stops parsing after
+# the URI; nginx changes any method but HEAD to GET for the error page, the
+# rules get the method of the line however far nginx parsed it
 
 like(http("DELETE /x HTTP/2.0\r\nHost: localhost\r\n\r\n"),
 	qr/^HTTP\/1\.1 505 /, 'unsupported version: 505');
 like(http("DELETE /x Y\r\nHost: localhost\r\n\r\n"),
 	qr/^HTTP\/1\.1 400 .*$custom_txt/s, 'unparsed protocol: 400');
+like(http("DELETE /../y HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+	qr/^HTTP\/1\.1 400 .*$custom_txt/s, 'invalid URI, DELETE: 400');
+like(http("DELETE /" . ('y' x 1200) . " HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+	qr/^HTTP\/1\.1 414 /, 'too long URI, DELETE: 414');
+like(http("FOO /z Y\r\nHost: localhost\r\n\r\n"),
+	qr/^HTTP\/1\.1 400 .*$custom_txt/s, 'unknown method, unparsed protocol: 400');
 
 # recursive_error_pages
 
@@ -252,11 +258,17 @@ like($log, qr/id "11".*no Host.*request: "GET \/\.\.\/x /,
 like($log, qr/id "12".*method \[GET\].*not enforced.*request: "GET \/\.\.\/x /,
 	'rejected request line: phase 2 logged, not enforced');
 like($log, qr/id "12".*method \[HEAD\].*request: "HEAD \/x/,
-	'rejected request line, HEAD: method parsed');
-like($log, qr/id "12".*method \[GET\].*request: "DELETE \/x Y"/,
-	'unparsed protocol: method GET for the error page');
-like($log, qr/id "12".*request: "DELETE \/x HTTP\/2\.0"/,
-	'unsupported version: logged');
+	'rejected request line, HEAD: method of the line');
+like($log, qr/id "12".*method \[DELETE\].*request: "DELETE \/x Y"/,
+	'unparsed protocol: method of the line');
+like($log, qr/id "12".*method \[DELETE\].*request: "DELETE \/x HTTP\/2\.0"/,
+	'unsupported version: method of the line');
+like($log, qr/id "12".*method \[DELETE\].*request: "DELETE \/\.\.\/y /,
+	'invalid URI, DELETE: method of the line');
+like($log, qr/id "12".*method \[DELETE\].*request: "DELETE \/y/,
+	'too long URI, DELETE: method of the line');
+like($log, qr/id "12".*method \[FOO\].*request: "FOO \/z Y"/,
+	'unknown method: method of the line');
 like($log, qr/id "20".*recursive.*not enforced/, 'recursive_error_pages: logged');
 like($log, qr/id "30".*empty URI.*not enforced.*request: "GET \/\.\.\/x /,
 	'phase 3 server: phase 2 rule not enforced');

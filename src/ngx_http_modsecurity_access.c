@@ -520,6 +520,24 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             }
         }
 
+        if (ngx_http_modsecurity_request_line_rejected(r)
+            && r->method_end != NULL)
+        {
+            /*
+             * A request line nginx did not accept: for the error_page to a
+             * URI that serves it, ngx_http_send_error_page() changes any
+             * method but HEAD to GET (nginx refuses a named location while
+             * the URI is empty), and r->request_line is filled only if the
+             * error is logged.  When the parser reaches the space after the
+             * method, known or not, it points r->method_end at the method's
+             * last character, and ngx_http_alloc_large_header_buffer() moves
+             * it with the line: the client's method runs from
+             * r->request_start to there, however far the parser got.
+             */
+            method.data = r->request_start;
+            method.len = r->method_end - r->request_start + 1;
+        }
+
         const char *n_uri = ngx_str_to_char(r->unparsed_uri, r->pool);
         const char *n_method = ngx_str_to_char(method, r->pool);
         if (n_uri == (char*)-1 || n_method == (char*)-1) {
@@ -528,10 +546,10 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         if (ngx_http_modsecurity_request_line_rejected(r)) {
             /*
              * The rules see what nginx kept of the request line it did not
-             * accept: no URI, and the method nginx parsed, from r->method
-             * (a HEAD is kept for the error page; nginx changes any other
-             * method to GET for an error_page to a URI, and refuses a named
-             * location while the URI is empty).
+             * accept: no URI, and the client's method (see above).  A line
+             * nginx rejected before the space after the method (an invalid
+             * character, a method too long for the buffer) keeps the method
+             * nginx set for the error page (GET).
              */
             if (n_uri == NULL) {
                 n_uri = "";

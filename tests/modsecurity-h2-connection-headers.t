@@ -48,6 +48,9 @@ select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_v2 proxy/);
 
+plan(skip_all => 'no "http2" directive before nginx 1.25.1')
+	unless $t->has_version('1.25.1');
+
 $t->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -62,7 +65,12 @@ http {
 
     server {
         listen       127.0.0.1:8080;
-        listen       127.0.0.1:8081 http2;
+        listen       127.0.0.1:8081;
+
+        # "http2 on" applies to both listeners: the first one is not
+        # HTTP/1-only, it accepts HTTP/2 with prior knowledge as well.
+        # The HTTP/2 tests use the second one.
+        http2 on;
         server_name  localhost;
 
         modsecurity on;
@@ -127,13 +135,20 @@ $t->write_file('protocol', 'SEE-THIS');
 $t->write_file('protocol11', 'SEE-THIS');
 $t->run_daemon(\&http09_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8082));
-$t->plan(12);
+$t->plan(13);
 
 ###############################################################################
 
 # HTTP/1: both headers are sent, and seen.
 
-like(http_get('/connection'), qr/^HTTP.* 403/, 'Connection seen over HTTP/1');
+like(http_get('/connection'), qr/^HTTP.* 403/,
+	'Connection seen over HTTP/1.0');
+like(http(<<'EOF'), qr/^HTTP.* 403/, 'Connection seen over HTTP/1.1');
+GET /connection HTTP/1.1
+Host: localhost
+Connection: close
+
+EOF
 # A keepalive request, followed by one that closes the connection so that
 # http() does not wait for a timeout.
 like(http(<<'EOF'), qr/^HTTP.* 403/, 'Keep-Alive seen over HTTP/1');

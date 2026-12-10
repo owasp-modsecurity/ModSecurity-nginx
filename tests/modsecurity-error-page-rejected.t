@@ -170,7 +170,7 @@ like(http("GET /x HTTP/1.1 junk\r\nHost: localhost\r\n\r\n"),
 	qr/^HTTP\/1\.1 400 .*$custom_txt/s, 'malformed request line: 400');
 
 # the same with HEAD: nginx keeps the method HEAD for the error page, and
-# the rules get an empty method, as nginx has stored no method name
+# the rules get it from r->method, although nginx has stored no method name
 
 like(http("HEAD /" . ('x' x 1200) . " HTTP/1.1\r\nHost: localhost\r\n\r\n"),
 	qr/^HTTP\/1\.1 414 /, 'too long URI, HEAD: 414');
@@ -251,8 +251,8 @@ like($log, qr/id "11".*no Host.*request: "GET \/\.\.\/x /,
 	'rejected request line: phase 1 logged');
 like($log, qr/id "12".*method \[GET\].*not enforced.*request: "GET \/\.\.\/x /,
 	'rejected request line: phase 2 logged, not enforced');
-like($log, qr/id "12".*method \[\].*request: "HEAD \/x/,
-	'rejected request line, HEAD: empty method');
+like($log, qr/id "12".*method \[HEAD\].*request: "HEAD \/x/,
+	'rejected request line, HEAD: method parsed');
 like($log, qr/id "12".*method \[GET\].*request: "DELETE \/x Y"/,
 	'unparsed protocol: method GET for the error page');
 like($log, qr/id "12".*request: "DELETE \/x HTTP\/2\.0"/,

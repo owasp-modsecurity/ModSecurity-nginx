@@ -23,8 +23,19 @@
 
 #include "ngx_http_modsecurity_common.h"
 
+/*
+ * nginx 1.29.0 sends a 103 (Early Hints) through its own filter chain.
+ * freenginx shares the nginx_version numbering but has no Early Hints and
+ * no ngx_http_top_early_hints_filter: revisit if it adds them.
+ */
+#if defined(nginx_version) && nginx_version >= 1029000 && !defined(freenginx)
+#define NGX_HTTP_MODSECURITY_EARLY_HINTS  1
+#else
+#define NGX_HTTP_MODSECURITY_EARLY_HINTS  0
+#endif
+
 static ngx_http_output_header_filter_pt ngx_http_next_header_filter;
-#if defined(nginx_version) && nginx_version >= 1029000
+#if (NGX_HTTP_MODSECURITY_EARLY_HINTS)
 static ngx_http_output_header_filter_pt ngx_http_next_early_hints_filter;
 
 static ngx_int_t ngx_http_modsecurity_early_hints_filter(ngx_http_request_t *r);
@@ -673,7 +684,7 @@ ngx_http_modsecurity_header_filter_init(void)
     ngx_http_next_header_filter = ngx_http_top_header_filter;
     ngx_http_top_header_filter = ngx_http_modsecurity_header_filter;
 
-#if defined(nginx_version) && nginx_version >= 1029000
+#if (NGX_HTTP_MODSECURITY_EARLY_HINTS)
     ngx_http_next_early_hints_filter = ngx_http_top_early_hints_filter;
     ngx_http_top_early_hints_filter = ngx_http_modsecurity_early_hints_filter;
 #endif
@@ -682,7 +693,7 @@ ngx_http_modsecurity_header_filter_init(void)
 }
 
 
-#if defined(nginx_version) && nginx_version >= 1029000
+#if (NGX_HTTP_MODSECURITY_EARLY_HINTS)
 /*
  * A 103 (Early Hints) response leaves nginx through its own filter chain,
  * not through the header filter, and nginx clears r->headers_out after

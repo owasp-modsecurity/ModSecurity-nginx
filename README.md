@@ -250,8 +250,8 @@ proxies the request applies, even if that location has `modsecurity off`.
 A redirect before the access phase (`return` or `rewrite` into a
 `modsecurity off` location) leaves the request without a transaction.
 
-On nginx versions before 1.29.0 the directive is accepted and has no
-effect.
+On nginx versions before 1.29.0, and on freenginx, which has no Early
+Hints, the directive is accepted and has no effect.
 
 # Contributing
 

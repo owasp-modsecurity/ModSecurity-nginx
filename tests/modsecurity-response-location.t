@@ -43,6 +43,9 @@ select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_v2/);
 
+plan(skip_all => 'no "http2" directive before nginx 1.25.1')
+	unless $t->has_version('1.25.1');
+
 $t->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -57,7 +60,12 @@ http {
 
     server {
         listen       127.0.0.1:8080;
-        listen       127.0.0.1:8081 http2;
+        listen       127.0.0.1:8081;
+
+        # "http2 on" applies to both listeners: the first one is not
+        # HTTP/1-only, it accepts HTTP/2 with prior knowledge as well.
+        # The HTTP/2 tests use the second one.
+        http2 on;
         server_name  localhost;
 
         modsecurity on;

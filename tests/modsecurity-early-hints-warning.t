@@ -125,8 +125,15 @@ $t->try_run('no early_hints')->plan(4);
 
 ###############################################################################
 
-my @warnings = grep { /\[warn\].*"early_hints" has no effect/ }
+# on Windows each worker process reads the configuration again, so every
+# configuration-time message, nginx's own included, is logged once more by
+# each worker: count only the messages of the first process that logged one,
+# without the time stamp and the pid
+
+my @lines = map { /\[warn\] (\d+)#\d+: (.*)$/ ? [$1, $2] : () }
+	grep { /\[warn\].*"early_hints" has no effect/ }
 	split /\n/, $t->read_file('error.log');
+my @warnings = map { $_->[1] } grep { $_->[0] == $lines[0][0] } @lines;
 
 is(scalar @warnings, 1, 'one warning');
 like($warnings[0] // '', qr/location "\/default-drop\/"/,

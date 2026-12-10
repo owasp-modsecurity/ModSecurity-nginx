@@ -73,6 +73,7 @@ typedef struct {
     unsigned request_body_processed:1;
     unsigned intervention_redirect:1;
     unsigned response_body_processed:1;
+    unsigned access_fallback:1;
 } ngx_http_modsecurity_ctx_t;
 typedef struct { int enable; } ngx_http_modsecurity_conf_t;
 typedef struct { ngx_uint_t satisfy; } ngx_http_core_loc_conf_t;
@@ -116,6 +117,8 @@ struct ngx_http_request_s {
 #define NGX_LOG_ALERT 2
 #define NGX_LOG_ERR 4
 #define NGX_LOG_WARN 5
+#define NGX_LOG_DEBUG_HTTP 0x100
+#define ngx_log_debug0(level, log, err, fmt) ((void)(log))
 #define dd(...) ((void)0)
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; \
@@ -301,11 +304,13 @@ static int ngx_http_modsecurity_process_intervention(Transaction *t, ngx_http_re
     ++intervention_calls[active_phase];
     return intervention_results[active_phase];
 }
+/* NGX_AGAIN: the body is still on its way, the post handler resumes. */
+static ngx_int_t body_read_result = NGX_OK;
 static ngx_int_t ngx_http_read_client_request_body(ngx_http_request_t *r,
     void (*post_handler)(ngx_http_request_t *))
 {
     (void)r; (void)post_handler; ++body_reads;
-    return NGX_OK;
+    return body_read_result;
 }
 """
 
@@ -343,6 +348,119 @@ static int processing_count(void)
 
 static const char *phase_names[] = {"connection", "URI", "request headers"};
 
+static void reset_counters(void)
+{
+    int phase;
+    for (phase = CONNECTION; phase < PHASES; ++phase) {
+        native_calls[phase] = 0; intervention_calls[phase] = 0;
+    }
+    pcre_inits = pcre_dones = headers_added = body_reads = body_appends = body_files = 0;
+    hostnames_set = finalize_calls = 0; active_phase = -1;
+}
+
+/* Every phase once, with the body read in one go: what an allowed request
+ * costs. */
+static int ran_every_phase_once(void)
+{
+    int phase;
+    for (phase = CONNECTION; phase < PHASES; ++phase) {
+        if (native_calls[phase] != 1) return 0;
+    }
+    return headers_added == 2 && body_reads == 1 && body_appends == 1
+           && pcre_inits == pcre_dones && !pcre_misuse && !bad_arguments;
+}
+
+/*
+ * ngx_http_modsecurity_precontent_handler(): the request phases run there
+ * only when the access phase handler did not run for the main request.
+ */
+static int precontent_cases(ngx_http_request_t *request)
+{
+    ngx_http_request_t parent = *request, subrequest = *request;
+    ngx_int_t result;
+
+    /* A subrequest: the access phase skips it, so does this handler. */
+    subrequest.main = &parent; subrequest.ctx = NULL;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(&subrequest) == NGX_DECLINED);
+    CHECK(processing_count() == 0 && subrequest.ctx == NULL);
+
+    /* ModSecurity off in the location: nothing to do. */
+    request->modsecurity_conf->enable = 0;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0 && request->ctx == NULL);
+    request->modsecurity_conf->enable = 1;
+
+    /* The access phase handler ran: the precontent handler leaves it. */
+    reset_counters();
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    CHECK(ran_every_phase_once() && !created.access_fallback);
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0);
+
+    /* On an error page the access phase handler stops after the request
+     * headers phase; the precontent handler does not go on to the body. */
+    request->ctx = NULL;
+    request->error_page = 1;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    CHECK(native_calls[REQUEST_HEADERS] == 1 && body_reads == 0);
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0);
+    request->error_page = 0;
+
+    /* The access phase ended before the access phase handler ran ("satisfy
+     * any"): the precontent handler runs every phase once. */
+    request->ctx = NULL;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(request->ctx == &created && created.access_fallback);
+    CHECK(ran_every_phase_once() && created.request_body_processed);
+
+    /* Entered again (try_files, an internal redirect): no phase repeats,
+     * neither from the precontent nor from the access phase handler. */
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0);
+
+    /* The body arrives later: the precontent handler waits for it, and when
+     * the post handler resumes the phase handlers, it goes on with the
+     * transaction it started and inspects the body once. */
+    request->ctx = NULL;
+    reset_counters();
+    body_read_result = NGX_AGAIN;
+    result = ngx_http_modsecurity_precontent_handler(request);
+    body_read_result = NGX_OK;
+    CHECK(result == NGX_DONE && created.waiting_more_body && created.access_fallback);
+    CHECK(native_calls[REQUEST_HEADERS] == 1 && native_calls[REQUEST_BODY_PHASE] == 0);
+    request->count = 1;
+    ngx_http_modsecurity_request_read(request);
+    CHECK(!created.waiting_more_body && request->count == 0);
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(ran_every_phase_once() && created.request_body_processed);
+
+    /* A rule of the request headers phase: the intervention is enforced
+     * from the precontent phase too, under either "satisfy" mode. */
+    request->ctx = NULL;
+    reset_counters();
+    intervention_results[REQUEST_HEADERS] = NGX_HTTP_FORBIDDEN;
+    request->core_conf->satisfy = NGX_HTTP_SATISFY_ANY;
+    result = ngx_http_modsecurity_precontent_handler(request);
+    CHECK(result == NGX_DONE && finalize_calls == 1 && finalized_with == NGX_HTTP_FORBIDDEN);
+    CHECK(created.intervention_triggered && body_reads == 0);
+    request->ctx = NULL;
+    reset_counters();
+    request->core_conf->satisfy = NGX_HTTP_SATISFY_ALL;
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_HTTP_FORBIDDEN);
+    CHECK(finalize_calls == 0 && body_reads == 0);
+    intervention_results[REQUEST_HEADERS] = 0;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     ngx_pool_t pool = {0};
@@ -360,9 +478,8 @@ int main(int argc, char **argv)
     ngx_int_t result, outcome;
     char expected[128];
 
-    CHECK(argc == 6);
-    scenario = argv[1]; phase = atoi(argv[2]); value = atoi(argv[3]); state = argv[5];
-    CHECK(phase >= CONNECTION && phase <= REQUEST_HEADERS);
+    CHECK(argc == 6 || argc == 2);
+    scenario = argv[1];
 
     buffer.pos = bytes; buffer.last = bytes + sizeof(REQUEST_BODY) - 1; buffer.last_buf = 1;
     chain.buf = &buffer; body.bufs = &chain;
@@ -381,6 +498,13 @@ int main(int argc, char **argv)
     connection.sockaddr = &client_sockaddr; connection.local_sockaddr = &server_sockaddr;
     connection.addr_text.data = (u_char *)CLIENT_ADDRESS;
     connection.addr_text.len = sizeof(CLIENT_ADDRESS) - 1;
+
+    if (argc == 2) {
+        return strcmp(scenario, "precontent") == 0 ? precontent_cases(&request) : 2;
+    }
+
+    phase = atoi(argv[2]); value = atoi(argv[3]); state = argv[5];
+    CHECK(phase >= CONNECTION && phase <= REQUEST_HEADERS);
 
     if (strcmp(argv[4], "any") == 0) core_conf.satisfy = NGX_HTTP_SATISFY_ANY;
     else if (strcmp(argv[4], "all") != 0) return 2;
@@ -517,7 +641,9 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_request_read", "void"),
         ("ngx_http_modsecurity_access_intervention", "static ngx_int_t"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
+        ("ngx_http_modsecurity_request_phases", "static ngx_int_t"),
         ("ngx_http_modsecurity_access_handler", "ngx_int_t"),
+        ("ngx_http_modsecurity_precontent_handler", "ngx_int_t"),
     ):
         helpers += "\n" + result + "\n" + function_definition(access, name) + "\n"
     return PREAMBLE + helpers + CASES
@@ -599,6 +725,13 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
                 for satisfy in SATISFY:
                     with self.subTest(phase=name, status=status, satisfy=satisfy):
                         self.case("intervention", phase, status, satisfy)
+
+    def test_precontent_handler_runs_the_phases_only_without_the_access_handler(self):
+        result = subprocess.run(
+            [str(self.binary), "precontent"],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_error_page_request_headers_intervention_as_before(self):
         for satisfy in SATISFY:

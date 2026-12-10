@@ -681,6 +681,9 @@ static ngx_int_t
 ngx_http_modsecurity_init(ngx_conf_t *cf)
 {
     ngx_http_handler_pt *h_access;
+#if defined(nginx_version) && nginx_version >= 1013004
+    ngx_http_handler_pt *h_precontent;
+#endif
     ngx_http_handler_pt *h_log;
     ngx_http_core_main_conf_t *cmcf;
     int rc = 0;
@@ -705,6 +708,22 @@ ngx_http_modsecurity_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
     *h_access = ngx_http_modsecurity_access_handler;
+
+#if defined(nginx_version) && nginx_version >= 1013004
+    /*
+     * Under "satisfy any" another access module can end the access phase
+     * before the handler above runs; the precontent phase handler then
+     * runs the request phases.  See ngx_http_modsecurity_precontent_handler().
+     */
+    h_precontent = ngx_array_push(
+        &cmcf->phases[NGX_HTTP_PRECONTENT_PHASE].handlers);
+    if (h_precontent == NULL)
+    {
+        dd("Not able to create a new NGX_HTTP_PRECONTENT_PHASE handle");
+        return NGX_ERROR;
+    }
+    *h_precontent = ngx_http_modsecurity_precontent_handler;
+#endif
 
 
     /**

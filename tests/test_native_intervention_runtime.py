@@ -17,6 +17,10 @@ the compiler supports them, which catches a Location header that still points
 at the freed "url". Set INTERVENTION_RUNNER to run the plain builds under a
 tool, for example INTERVENTION_RUNNER="valgrind --error-exitcode=99
 --leak-check=full".
+
+Run from the repository root with Python 3 and GCC, Clang or MSVC (CC=cl):
+
+    CC=gcc python3 -m unittest discover -s tests -p 'test_native_intervention_runtime.py' -v
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ def function_definition(source: str, name: str) -> str:
                 return source[start:end + 1]
     raise AssertionError(f"{name} definition was not found")
 
+
 PREAMBLE = r"""
 #ifdef _MSC_VER
 #define _CRT_SECURE_NO_WARNINGS
@@ -66,8 +71,12 @@ PREAMBLE = r"""
 #include <stdlib.h>
 #include <string.h>
 
-#define nginx_version 1031010
-#define dd(...)
+/* As nginx.h and modsecurity.h define them in a current build, so that the
+ * function is compiled with the same conditional code as there. */
+#define nginx_version 1030000
+#define MODSECURITY_VERSION_NUM 30140100
+#define MODSECURITY_CHECK_VERSION(a) (MODSECURITY_VERSION_NUM <= a)
+#define dd(...) ((void)0)
 
 typedef unsigned char u_char;
 typedef intptr_t ngx_int_t;
@@ -102,13 +111,24 @@ typedef struct {
     char *log;
     int disruptive;
 } ModSecurityIntervention;
+typedef struct ngx_http_request_s ngx_http_request_t;
+/* A copy of ngx_http_modsecurity_ctx_t in src/ngx_http_modsecurity_common.h
+ * (without the sanity check headers): the function is compiled against it,
+ * so add a field here when the function starts to use a new one. */
 typedef struct {
+    ngx_http_request_t *r;
     Transaction *modsec_transaction;
+    ModSecurityIntervention *delayed_intervention;
+    unsigned waiting_more_body:1;
+    unsigned body_requested:1;
+    unsigned processed:1;
     unsigned logged:1;
+    unsigned intervention_triggered:1;
+    unsigned request_body_processed:1;
     unsigned intervention_redirect:1;
+    unsigned response_body_processed:1;
 } ngx_http_modsecurity_ctx_t;
 typedef struct { ngx_int_t use_error_log; } ngx_http_modsecurity_conf_t;
-typedef struct ngx_http_request_s ngx_http_request_t;
 struct ngx_http_request_s {
     ngx_pool_t *pool;
     ngx_connection_t *connection;

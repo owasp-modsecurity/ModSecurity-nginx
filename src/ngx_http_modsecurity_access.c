@@ -134,8 +134,18 @@ ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
 }
 
 
-ngx_int_t
-ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
+/*
+ * Runs the request phases, 1 and 2, of the transaction.  It is entered
+ * again after an NGX_DONE, from the phase it returned it in: when the
+ * request body arrives, ngx_http_modsecurity_request_read() resumes the
+ * phase handlers there.  "fallback" says which handler started the
+ * transaction: 0 for the access phase handler, 1 for the precontent phase
+ * fallback; a transaction the fallback started is marked so, that the
+ * fallback goes on with it when it is entered again.
+ */
+static ngx_int_t
+ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
+    ngx_uint_t fallback)
 {
 
     ngx_pool_t                   *old_pool;
@@ -183,6 +193,8 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
                           "ModSecurity: failed to set up the transaction");
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
+
+        ctx->access_fallback = fallback;
 
         /**
          * FIXME: Check if it is possible to hook on nginx on a earlier phase.
@@ -566,3 +578,56 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
     return NGX_DECLINED;
 }
 
+
+ngx_int_t
+ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
+{
+    return ngx_http_modsecurity_request_phases(r, 0);
+}
+
+
+#if defined(nginx_version) && nginx_version >= 1013004
+
+/*
+ * Under "satisfy any" the access phase ends at the first access handler
+ * that returns NGX_OK, so an access module whose handler runs before
+ * ngx_http_modsecurity_access_handler(), such as one loaded with
+ * "load_module" after this module, can grant access before ModSecurity has
+ * seen the request.  Within a phase nginx runs the handlers in the reverse
+ * order of their modules, and that order is not ours to choose, so this
+ * handler, in the precontent phase, runs the request phases when the
+ * access phase handler did not: "satisfy" does not apply to this phase,
+ * and the limit_req and limit_conn handlers, in the preaccess phase, still
+ * run before ModSecurity.
+ *
+ * Subrequests skip the access phase and are not inspected; neither are
+ * they here.  A transaction the access phase handler started is left to
+ * it.  This handler never returns NGX_OK, which would end the precontent
+ * phase before try_files and mirror run.
+ */
+ngx_int_t
+ngx_http_modsecurity_precontent_handler(ngx_http_request_t *r)
+{
+    ngx_http_modsecurity_ctx_t  *ctx;
+
+    if (r != r->main) {
+        return NGX_DECLINED;
+    }
+
+    ctx = ngx_http_modsecurity_get_module_ctx(r);
+
+    if (ctx != NULL && !ctx->access_fallback) {
+        return NGX_DECLINED;
+    }
+
+    if (ctx == NULL) {
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "ModSecurity: the access phase ended before "
+                       "its handler ran, inspecting the request in the "
+                       "precontent phase");
+    }
+
+    return ngx_http_modsecurity_request_phases(r, 1);
+}
+
+#endif

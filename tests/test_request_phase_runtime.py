@@ -288,12 +288,14 @@ static int msc_process_request_headers(Transaction *t)
     if (t != &transaction) bad_arguments = 1;
     return native(REQUEST_HEADERS);
 }
+/* 0: the library takes no more of the body (ProcessPartial over the limit) */
+static int append_result = 1;
 static int msc_append_request_body(Transaction *t, const u_char *data, size_t size)
 {
     (void)data;
     if (t != &transaction || size != expected_body_size) bad_arguments = 1;
     active_phase = REQUEST_BODY_PHASE; ++body_appends;
-    return 1;
+    return append_result;
 }
 /* Stands in for the helper that passes a body buffer saved to a file; its
  * own reads are not modelled here. */
@@ -377,8 +379,9 @@ int main(int argc, char **argv)
     ngx_http_core_loc_conf_t core_conf = {NGX_HTTP_SATISFY_ALL};
     ngx_http_core_srv_conf_t core_srv_conf = {{sizeof(SERVER_NAME) - 1, (u_char *)SERVER_NAME}};
     u_char bytes[] = REQUEST_BODY;
-    ngx_buf_t buffer = {0};
+    ngx_buf_t buffer = {0}, second = {0};
     ngx_file_t body_file = {{0, NULL}};
+    ngx_chain_t next = {0};
     ngx_chain_t chain = {0};
     ngx_http_request_body_t body = {0};
     ngx_http_request_t request = {0};
@@ -443,6 +446,18 @@ int main(int argc, char **argv)
         /* the body is in a file; its helper returns value */
         buffer.in_file = 1; buffer.file = &body_file; body_file_result = value;
     }
+    else if (strcmp(scenario, "body-stop") == 0) {
+        /* Over the limit with ProcessPartial, the library takes no more of
+         * the body after the first buffer, in memory (value 0) or in a file
+         * (value 1).  A second buffer follows in memory. */
+        second = buffer; buffer.last_buf = 0;
+        next.buf = &second; chain.next = &next;
+        if (value) {
+            buffer.in_file = 1; buffer.file = &body_file; body_file_result = NGX_DONE;
+        } else {
+            append_result = 0;
+        }
+    }
     else if (strcmp(scenario, "allow") != 0) return 2;
 
     result = ngx_http_modsecurity_access_handler(&request);
@@ -492,6 +507,16 @@ int main(int argc, char **argv)
         before = processing_count();
         CHECK(ngx_http_modsecurity_access_handler(&request) == NGX_HTTP_INTERNAL_SERVER_ERROR);
         CHECK(processing_count() == before && status_updates == (request.header_sent ? 0 : 1));
+        return 0;
+    }
+
+    if (strcmp(scenario, "body-stop") == 0) {
+        /* The second buffer is not passed, and the body phase runs on what
+         * the library kept. */
+        CHECK(result == NGX_DECLINED && outcome == SERVED);
+        CHECK(body_reads == 1 && body_files == value && body_appends == !value);
+        CHECK(native_calls[REQUEST_BODY_PHASE] == 1 && created.request_body_processed);
+        CHECK(status_updates == 0 && !created.intervention_triggered);
         return 0;
     }
 
@@ -695,6 +720,11 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
             for satisfy in SATISFY:
                 with self.subTest(state=state, satisfy=satisfy):
                     self.case("body-file", 0, -1, satisfy, state)
+
+    def test_body_stops_when_the_library_takes_no_more(self):
+        for value, where in ((0, "memory"), (1, "file")):
+            with self.subTest(first=where):
+                self.case("body-stop", 0, value, "all")
 
     def test_interventions_are_enforced_as_before(self):
         for name, phase in PHASES.items():

@@ -87,7 +87,8 @@ ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
  * it again by name can fail (no free descriptors, or the file was already
  * unlinked), and the body would then pass uninspected.
  *
- * Returns NGX_OK, NGX_ERROR or the status of an intervention.
+ * Returns NGX_OK, NGX_DONE when the library takes no more of the body,
+ * NGX_ERROR or the status of an intervention.
  */
 static ngx_int_t
 ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
@@ -128,12 +129,16 @@ ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
         /*
          * Over SecRequestBodyLimit, the library keeps the part within the
          * limit and returns 0 under SecRequestBodyLimitAction ProcessPartial:
-         * stop reading.  Under Reject it raises the 403 intervention checked
-         * below, but only when the rule engine is On: in DetectionOnly it
+         * stop reading, here and in the caller.  Under Reject it raises the
+         * 403 intervention checked below, but only when the rule engine is
+         * On.  Otherwise (Reject in DetectionOnly, or no action set) it
          * discards the chunk and returns 1, and the file is read to its end
-         * (as the in-memory buffers are all passed).
+         * (as the in-memory buffers are all passed); a later, smaller chunk
+         * that still fits is kept, so the library can see the body with a
+         * gap.  The limit is the library's: it has to handle that.
          */
         if (msc_append_request_body(ctx->modsec_transaction, data, n) != 1) {
+            rc = NGX_DONE;
             break;
         }
 
@@ -615,14 +620,21 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
                     ctx->intervention_triggered = 1;
                     return ngx_http_modsecurity_access_intervention(r, ret);
                 }
+                if (ret == NGX_DONE) {
+                    break;
+                }
 
             } else {
                 u_char *data = chain->buf->pos;
 
                 dd("inspection request body in memory.");
 
-                msc_append_request_body(ctx->modsec_transaction, data,
-                    chain->buf->last - data);
+                /* as for a file: ProcessPartial takes no more of the body */
+                if (msc_append_request_body(ctx->modsec_transaction, data,
+                        chain->buf->last - data) != 1)
+                {
+                    break;
+                }
             }
 
             /*

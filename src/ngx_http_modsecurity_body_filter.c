@@ -70,7 +70,16 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
             chain->buf->file_pos = chain->buf->file_last;
         }
 
-        return ngx_http_next_body_filter(r, NULL);
+        /*
+         * Once the page has been sent, there is nothing to flush: a NULL
+         * chain would then reach the write filter with nothing in it, as
+         * the postpone filter, which would swallow it, runs before this one.
+         */
+        if (r->connection->buffered) {
+            return ngx_http_next_body_filter(r, NULL);
+        }
+
+        return NGX_OK;
     }
 
     if (ctx->intervention_triggered || ctx->response_body_processed) {

@@ -142,11 +142,45 @@ ngx_http_modsecurity_store_ctx_header(ngx_http_request_t *r, ngx_str_t *name, ng
 #endif
 
 
+/*
+ * Hands one response header to libmodsecurity, recording it for the sanity
+ * check build and warning if the library refused it. Current libmodsecurity
+ * releases always accept a header (Transaction::addResponseHeader() ends in
+ * an unconditional return 1), so the warning is a belt-and-braces check on
+ * the documented C API contract rather than a path we expect to hit.
+ */
+static ngx_int_t
+ngx_http_modsecurity_add_response_header(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_str_t *name, ngx_str_t *value)
+{
+    ngx_int_t  rc;
+
+#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
+    ngx_http_modsecurity_store_ctx_header(r, name, value);
+#endif
+
+    rc = msc_add_n_response_header(ctx->modsec_transaction,
+        (const unsigned char *) name->data, name->len,
+        (const unsigned char *) value->data, value->len);
+
+    if (rc != 1) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+            "ModSecurity: failed to add response header \"%V\" "
+            "for inspection", name);
+    }
+
+    return rc;
+}
+
+
 static ngx_int_t
 ngx_http_modsecurity_resolv_header_server(ngx_http_request_t *r, ngx_str_t name, off_t offset)
 {
     static char ngx_http_server_full_string[] = NGINX_VER;
     static char ngx_http_server_string[] = "nginx";
+#if defined(nginx_version) && nginx_version >= 1011010
+    static char ngx_http_server_build_string[] = NGINX_VER_BUILD;
+#endif
 
     ngx_http_core_loc_conf_t *clcf = NULL;
     ngx_http_modsecurity_ctx_t *ctx = NULL;
@@ -156,6 +190,12 @@ ngx_http_modsecurity_resolv_header_server(ngx_http_request_t *r, ngx_str_t name,
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
     if (r->headers_out.server == NULL) {
+#if defined(nginx_version) && nginx_version >= 1011010
+        if (clcf->server_tokens == NGX_HTTP_SERVER_TOKENS_BUILD) {
+            value.data = (u_char *)ngx_http_server_build_string;
+            value.len = sizeof(ngx_http_server_build_string) - 1;
+        } else
+#endif
         if (clcf->server_tokens) {
             value.data = (u_char *)ngx_http_server_full_string;
             value.len = sizeof(ngx_http_server_full_string) - 1;
@@ -165,19 +205,19 @@ ngx_http_modsecurity_resolv_header_server(ngx_http_request_t *r, ngx_str_t name,
         }
     } else {
         ngx_table_elt_t *h = r->headers_out.server;
+
+        /* deleted (e.g. more_clear_headers Server): nginx sends no Server */
+        if (h->hash == 0) {
+            return 1;
+        }
+
+        /* the key as sent: lowercase from an HTTP/2 or gRPC upstream */
+        name = h->key;
         value.data = h->value.data;
         value.len =  h->value.len;
     }
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-    ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-
-    return msc_add_n_response_header(ctx->modsec_transaction,
-        (const unsigned char *) name.data,
-        name.len,
-        (const unsigned char *) value.data,
-        value.len);
+    return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
 }
 
 
@@ -194,19 +234,99 @@ ngx_http_modsecurity_resolv_header_date(ngx_http_request_t *r, ngx_str_t name, o
         date.len = ngx_cached_http_time.len;
     } else {
         ngx_table_elt_t *h = r->headers_out.date;
+
+        /* deleted: nginx sends no Date */
+        if (h->hash == 0) {
+            return 1;
+        }
+
+        name = h->key;
         date.data = h->value.data;
         date.len = h->value.len;
     }
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-    ngx_http_modsecurity_store_ctx_header(r, &name, &date);
+    return ngx_http_modsecurity_add_response_header(r, ctx, &name, &date);
+}
+
+
+/*
+ * nginx drops Content-Length and Content-Type from a 204 in its terminal
+ * header filters, which run after this one: always for HTTP/2 and HTTP/3,
+ * and for HTTP/1 when it builds the status line itself (a status line passed
+ * through from an upstream keeps the headers as received).  The rules must
+ * not see headers that are not sent.
+ */
+static ngx_int_t
+ngx_http_modsecurity_204_stripped(ngx_http_request_t *r)
+{
+    if (r->headers_out.status != NGX_HTTP_NO_CONTENT) {
+        return 0;
+    }
+
+#if defined(nginx_version) && nginx_version >= 1009005
+    if (r->http_version >= NGX_HTTP_VERSION_20) {
+        return 1;
+    }
 #endif
 
-    return msc_add_n_response_header(ctx->modsec_transaction,
-        (const unsigned char *) name.data,
-        name.len,
-        (const unsigned char *) date.data,
-        date.len);
+    return r->headers_out.status_line.len == 0;
+}
+
+
+/*
+ * nginx's chunked header filter runs after this one, so r->chunked is not
+ * set yet when the rules see the headers.  Mirror its decision so that the
+ * rules see what goes on the wire: 1 when it will send the body chunked, -1
+ * when it cannot chunk a body of unknown length and closes the connection
+ * instead (r->keepalive = 0), and 0 when it leaves the response alone.
+ *
+ * The HTTP/2 and HTTP/3 header filters end the chain before the chunked
+ * filter runs, and a filter running after this one (gzip) can still drop
+ * the length; that case is not covered here.
+ */
+static ngx_int_t
+ngx_http_modsecurity_chunked_outcome(ngx_http_request_t *r)
+{
+    ngx_http_core_loc_conf_t *clcf;
+    ngx_uint_t trailers = 0;
+
+#if defined(nginx_version) && nginx_version >= 1009005
+    if (r->http_version >= NGX_HTTP_VERSION_20) {
+        return 0;
+    }
+#endif
+
+    if (r->headers_out.status == NGX_HTTP_NOT_MODIFIED
+        || r->headers_out.status == NGX_HTTP_NO_CONTENT
+        || r->headers_out.status < NGX_HTTP_OK
+        || r != r->main
+        || r->method == NGX_HTTP_HEAD
+#if defined(nginx_version) && nginx_version >= 1029003
+        || (r->method == NGX_HTTP_CONNECT
+            && r->headers_out.status < NGX_HTTP_SPECIAL_RESPONSE)
+#endif
+       )
+    {
+        return 0;
+    }
+
+#if defined(nginx_version) && nginx_version >= 1013002
+    trailers = r->expect_trailers;
+#endif
+
+    if (r->headers_out.content_length_n != -1 && !trailers) {
+        return 0;
+    }
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    if (r->http_version >= NGX_HTTP_VERSION_11
+        && clcf->chunked_transfer_encoding)
+    {
+        return 1;
+    }
+
+    return r->headers_out.content_length_n == -1 ? -1 : 0;
 }
 
 
@@ -219,20 +339,25 @@ ngx_http_modsecurity_resolv_header_content_length(ngx_http_request_t *r, ngx_str
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
-    if (r->headers_out.content_length_n > 0)
+    /* a 204 built by nginx (try_files =204, a DAV PUT) has a zero length */
+    if (ngx_http_modsecurity_204_stripped(r)) {
+        return 1;
+    }
+
+#if defined(nginx_version) && nginx_version >= 1013002
+    /* The chunked filter drops the length when it sends trailers. */
+    if (r->expect_trailers && ngx_http_modsecurity_chunked_outcome(r) == 1) {
+        return 1;
+    }
+#endif
+
+    if (r->headers_out.content_length_n >= 0)
     {
         ngx_sprintf((u_char *)buf, "%O%Z", r->headers_out.content_length_n);
         value.data = (unsigned char *)buf;
         value.len = strlen(buf);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-        ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-        return msc_add_n_response_header(ctx->modsec_transaction,
-            (const unsigned char *) name.data,
-            name.len,
-            (const unsigned char *) value.data,
-            value.len);
+        return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
     }
 
     return 1;
@@ -246,18 +371,15 @@ ngx_http_modsecurity_resolv_header_content_type(ngx_http_request_t *r, ngx_str_t
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
+    if (ngx_http_modsecurity_204_stripped(r)) {
+        return 1;
+    }
+
     if (r->headers_out.content_type.len > 0)
     {
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-        ngx_http_modsecurity_store_ctx_header(r, &name, &r->headers_out.content_type);
-#endif
-
-        return msc_add_n_response_header(ctx->modsec_transaction,
-            (const unsigned char *) name.data,
-            name.len,
-            (const unsigned char *) r->headers_out.content_type.data,
-            r->headers_out.content_type.len);
+        return ngx_http_modsecurity_add_response_header(r, ctx, &name,
+            &r->headers_out.content_type);
     }
 
     return 1;
@@ -277,20 +399,41 @@ ngx_http_modsecurity_resolv_header_last_modified(ngx_http_request_t *r, ngx_str_
         return 1;
     }
 
+    /*
+     * A Last-Modified entry in the header list (an upstream's) is sent as
+     * is, whatever the status: nginx's terminal header filters only reset
+     * the dedicated field, and still write the list entry.  The list walk
+     * skips that entry, so submit its value here.
+     */
+    if (r->headers_out.last_modified != NULL) {
+        if (r->headers_out.last_modified->hash == 0) {
+            return 1;
+        }
+
+        name = r->headers_out.last_modified->key;
+        value = r->headers_out.last_modified->value;
+
+        return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
+    }
+
+    /*
+     * A Last-Modified built from last_modified_time is only sent with 200,
+     * 206 and 304 (the terminal header filters, which run after this one,
+     * drop it otherwise).
+     */
+    if (r->headers_out.status != NGX_HTTP_OK
+        && r->headers_out.status != NGX_HTTP_PARTIAL_CONTENT
+        && r->headers_out.status != NGX_HTTP_NOT_MODIFIED)
+    {
+        return 1;
+    }
+
     p = ngx_http_time(buf, r->headers_out.last_modified_time);
 
     value.data = buf;
     value.len = (int)(p-buf);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-    ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-
-    return msc_add_n_response_header(ctx->modsec_transaction,
-        (const unsigned char *) name.data,
-        name.len,
-        (const unsigned char *) value.data,
-        value.len);
+    return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
 }
 
 
@@ -305,9 +448,40 @@ ngx_http_modsecurity_resolv_header_connection(ngx_http_request_t *r, ngx_str_t n
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
+    /*
+     * Connection and Keep-Alive are HTTP/1 only: HTTP/2 and HTTP/3 forbid
+     * connection-specific header fields (RFC 9113 8.2.2, RFC 9114 4.2) and
+     * nginx does not send them there. An HTTP/2 stream is recognised by
+     * r->stream, as nginx's HTTP/2 header filter does: r->http_version
+     * drops to HTTP/0.9 when an upstream (or a cached entry) has no status
+     * line. For HTTP/0.9, nginx's HTTP/1 header filter sends no header at
+     * all.
+     */
+#if (NGX_HTTP_V2)
+    if (r->stream) {
+        return 1;
+    }
+#endif
+
+#if defined(NGX_HTTP_VERSION_20)
+    if (r->http_version >= NGX_HTTP_VERSION_20) {
+        return 1;
+    }
+#endif
+
+    if (r->http_version < NGX_HTTP_VERSION_10) {
+        return 1;
+    }
+
+    /*
+     * The chunked filter and, while the worker shuts down, the HTTP/1 header
+     * filter clear r->keepalive after this filter has run.
+     */
     if (r->headers_out.status == NGX_HTTP_SWITCHING_PROTOCOLS) {
         connection = "upgrade";
-    } else if (r->keepalive) {
+    } else if (r->keepalive && !ngx_terminate && !ngx_exiting
+               && ngx_http_modsecurity_chunked_outcome(r) != -1)
+    {
         connection = "keep-alive";
         if (clcf->keepalive_header)
         {
@@ -318,15 +492,7 @@ ngx_http_modsecurity_resolv_header_connection(ngx_http_request_t *r, ngx_str_t n
             value.data = buf;
             value.len = strlen((char *)buf);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-            ngx_http_modsecurity_store_ctx_header(r, &name2, &value);
-#endif
-
-            msc_add_n_response_header(ctx->modsec_transaction,
-                (const unsigned char *) name2.data,
-                name2.len,
-                (const unsigned char *) value.data,
-                value.len);
+            (void) ngx_http_modsecurity_add_response_header(r, ctx, &name2, &value);
         }
     } else {
         connection = "close";
@@ -335,15 +501,7 @@ ngx_http_modsecurity_resolv_header_connection(ngx_http_request_t *r, ngx_str_t n
     value.data = (u_char *) connection;
     value.len = strlen(connection);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-    ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-
-    return msc_add_n_response_header(ctx->modsec_transaction,
-        (const unsigned char *) name.data,
-        name.len,
-        (const unsigned char *) value.data,
-        value.len);
+    return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
 }
 
 static ngx_int_t
@@ -351,20 +509,12 @@ ngx_http_modsecurity_resolv_header_transfer_encoding(ngx_http_request_t *r, ngx_
 {
     ngx_http_modsecurity_ctx_t *ctx = NULL;
 
-    if (r->chunked) {
+    if (ngx_http_modsecurity_chunked_outcome(r) == 1) {
         ngx_str_t value = ngx_string("chunked");
 
         ctx = ngx_http_modsecurity_get_module_ctx(r);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-        ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-
-        return msc_add_n_response_header(ctx->modsec_transaction,
-            (const unsigned char *) name.data,
-            name.len,
-            (const unsigned char *) value.data,
-            value.len);
+        return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
     }
 
     return 1;
@@ -383,20 +533,184 @@ ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, o
 
         ctx = ngx_http_modsecurity_get_module_ctx(r);
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-        ngx_http_modsecurity_store_ctx_header(r, &name, &value);
-#endif
-
-        return msc_add_n_response_header(ctx->modsec_transaction,
-            (const unsigned char *) name.data,
-            name.len,
-            (const unsigned char *) value.data,
-            value.len);
+        return ngx_http_modsecurity_add_response_header(r, ctx, &name, &value);
     }
 #endif
 
     return 1;
 }
+
+/*
+ * Replace the response with the redirect that
+ * ngx_http_modsecurity_process_intervention() set up.
+ *
+ * This is ngx_http_filter_finalize_request(), except that the Location
+ * header survives: nginx's ngx_http_clean_header() (static, so it is
+ * copied here) drops every response header, Location included, and the
+ * client would get a 302 without one. Everything else is cleared the
+ * same way, so no header of the replaced response (Set-Cookie,
+ * Cache-Control, ...) reaches the client, and the response then goes
+ * through ngx_http_special_response_handler() like a redirect returned
+ * from the access phase: error_page and msie_refresh apply, and nginx
+ * sends its own redirect page. As for ngx_http_filter_finalize_request(),
+ * filter_finalize and the NGX_ERROR result stop the content handler from
+ * sending the original body.
+ */
+static ngx_int_t
+ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
+{
+    void             *ctx;
+    ngx_int_t         rc;
+    ngx_str_t         url;
+    ngx_table_elt_t  *location;
+
+    url = r->headers_out.location->value;
+
+    ngx_memzero(&r->headers_out.status,
+                sizeof(ngx_http_headers_out_t)
+                    - offsetof(ngx_http_headers_out_t, status));
+
+    r->headers_out.headers.part.nelts = 0;
+    r->headers_out.headers.part.next = NULL;
+    r->headers_out.headers.last = &r->headers_out.headers.part;
+
+#if defined(nginx_version) && nginx_version >= 1013002
+    r->headers_out.trailers.part.nelts = 0;
+    r->headers_out.trailers.part.next = NULL;
+    r->headers_out.trailers.last = &r->headers_out.trailers.part;
+#endif
+
+    r->headers_out.content_length_n = -1;
+    r->headers_out.last_modified_time = -1;
+
+    location = ngx_list_push(&r->headers_out.headers);
+    if (location == NULL) {
+        return NGX_ERROR;
+    }
+    location->hash = 1;
+    ngx_str_set(&location->key, "Location");
+    location->value = url;
+#if defined(nginx_version) && nginx_version >= 1023000
+    location->next = NULL;
+#endif
+    r->headers_out.location = location;
+
+    ctx = r->ctx[ngx_http_modsecurity_module.ctx_index];
+    ngx_memzero(r->ctx, sizeof(void *) * ngx_http_max_module);
+    r->ctx[ngx_http_modsecurity_module.ctx_index] = ctx;
+
+    r->filter_finalize = 1;
+
+    rc = ngx_http_special_response_handler(r, status);
+
+    switch (rc) {
+
+    case NGX_OK:
+    case NGX_DONE:
+        return NGX_ERROR;
+
+    default:
+        return rc;
+    }
+}
+
+
+/*
+ * nginx's terminal header filters (HTTP/1, HTTP/2 and HTTP/3), which run
+ * after this one, turn a relative Location into an absolute URL when
+ * absolute_redirect is on.  Build the same value so that the rules see the
+ * Location that is sent.  Returns the value as it is when nginx leaves it
+ * alone.
+ */
+static ngx_int_t
+ngx_http_modsecurity_location(ngx_http_request_t *r, ngx_str_t *value)
+{
+    ngx_http_core_loc_conf_t  *clcf;
+    ngx_http_core_srv_conf_t  *cscf;
+    ngx_connection_t          *c;
+    ngx_str_t                  host;
+    ngx_uint_t                 port;
+    ngx_uint_t                 https;
+    u_char                    *p;
+    u_char                     addr[NGX_SOCKADDR_STRLEN];
+
+    *value = r->headers_out.location->value;
+
+    if (value->len == 0 || value->data[0] != '/') {
+        return NGX_OK;
+    }
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+#if defined(nginx_version) && nginx_version >= 1011008
+    if (!clcf->absolute_redirect) {
+        return NGX_OK;
+    }
+#endif
+
+    c = r->connection;
+
+    if (clcf->server_name_in_redirect) {
+        cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+        host = cscf->server_name;
+
+    } else if (r->headers_in.server.len) {
+        host = r->headers_in.server;
+
+    } else {
+        host.len = NGX_SOCKADDR_STRLEN;
+        host.data = addr;
+
+        if (ngx_connection_local_sockaddr(c, &host, 0) != NGX_OK) {
+            return NGX_ERROR;
+        }
+    }
+
+    https = 0;
+
+#if defined(nginx_version) && nginx_version >= 1025000
+    if (r->http_version >= NGX_HTTP_VERSION_30) {
+        https = 1;
+    }
+#endif
+
+#if (NGX_HTTP_SSL)
+    if (c->ssl) {
+        https = 1;
+    }
+#endif
+
+    port = 0;
+
+    if (clcf->port_in_redirect) {
+        port = ngx_inet_get_port(c->local_sockaddr);
+        if (port == (https ? 443 : 80)) {
+            port = 0;
+        }
+    }
+
+    p = ngx_pnalloc(r->pool, sizeof("https://:65535") - 1 + host.len
+                             + r->headers_out.location->value.len);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    value->data = p;
+
+    p = ngx_sprintf(p, "%s://%V", https ? "https" : "http", &host);
+
+    if (port) {
+        p = ngx_sprintf(p, ":%ui", port);
+    }
+
+    p = ngx_cpymem(p, r->headers_out.location->value.data,
+                   r->headers_out.location->value.len);
+
+    value->len = p - value->data;
+
+    return NGX_OK;
+}
+
 
 ngx_int_t
 ngx_http_modsecurity_header_filter_init(void)
@@ -414,6 +728,8 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     ngx_http_modsecurity_ctx_t *ctx;
     ngx_list_part_t *part = &r->headers_out.headers.part;
     ngx_table_elt_t *data = part->elts;
+    ngx_str_t key;
+    ngx_str_t value;
     ngx_uint_t i = 0;
     int ret = 0;
     ngx_uint_t status;
@@ -422,6 +738,18 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
 
 
 /* XXX: if NOT_MODIFIED, do we need to process it at all?  see xslt_header_filter() */
+
+    /*
+     * subrequest output reaches the body filter as part of the main
+     * response; keep it in memory so that file buffers are inspected too
+     */
+    if (r != r->main) {
+        if (ngx_http_modsecurity_get_module_ctx(r->main) != NULL) {
+            r->filter_need_in_memory = 1;
+        }
+
+        return ngx_http_next_header_filter(r);
+    }
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
@@ -476,9 +804,10 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
             (int) ngx_http_modsecurity_headers_out[i].name.len,
             ngx_http_modsecurity_headers_out[i].name.data);
 
-                ngx_http_modsecurity_headers_out[i].resolver(r,
-                    ngx_http_modsecurity_headers_out[i].name,
-                    ngx_http_modsecurity_headers_out[i].offset);
+        /* The resolver warns itself if libmodsecurity refused the header. */
+        (void) ngx_http_modsecurity_headers_out[i].resolver(r,
+            ngx_http_modsecurity_headers_out[i].name,
+            ngx_http_modsecurity_headers_out[i].offset);
     }
 
     for (i = 0 ;; i++)
@@ -494,18 +823,45 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
             i = 0;
         }
 
-#if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
-        ngx_http_modsecurity_store_ctx_header(r, &data[i].key, &data[i].value);
-#endif
+        /*
+         * A header deleted by another filter (ssi, sub_filter, headers-more,
+         * ...) has its hash set to 0 and is not sent; nginx's own header
+         * filter skips it the same way.
+         */
+        if (data[i].hash == 0) {
+            continue;
+        }
 
         /*
-         * Doing this ugly cast here, explanation on the request_header
+         * Server, Date and Last-Modified were submitted by the resolvers
+         * above.  When they come from an upstream or another module, the
+         * dedicated fields point at entries of this very list, so skip those
+         * entries (by identity, not by name: a second header of the same name
+         * is still sent and must still be inspected).
          */
-        msc_add_n_response_header(ctx->modsec_transaction,
-            (const unsigned char *) data[i].key.data,
-            data[i].key.len,
-            (const unsigned char *) data[i].value.data,
-            data[i].value.len);
+        if (&data[i] == r->headers_out.server
+            || &data[i] == r->headers_out.date
+            || (&data[i] == r->headers_out.last_modified
+                && r->headers_out.last_modified_time != -1))
+        {
+            continue;
+        }
+
+        key = data[i].key;
+        value = data[i].value;
+
+        if (&data[i] == r->headers_out.location) {
+            if (ngx_http_modsecurity_location(r, &value) != NGX_OK) {
+                return NGX_ERROR;
+            }
+
+            /* nginx sends an absolute Location under this name */
+            if (value.data != data[i].value.data) {
+                ngx_str_set(&key, "Location");
+            }
+        }
+
+        (void) ngx_http_modsecurity_add_response_header(r, ctx, &key, &value);
     }
 
     /* prepare extra paramters for msc_process_response_headers() */
@@ -516,13 +872,20 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     }
 
     /*
-     * NGINX always sends HTTP response with HTTP/1.1, except cases when
-     * HTTP V2 module is enabled, and request has been posted with HTTP/2.0.
+     * nginx answers HTTP/1.x requests with HTTP/1.1, and HTTP/2 and HTTP/3
+     * requests with their own version. An HTTP/2 stream is recognised by
+     * r->stream, as nginx's HTTP/2 header filter does: r->http_version
+     * drops to HTTP/0.9 when an upstream has no status line.
      */
     http_response_ver = "HTTP 1.1";
 #if (NGX_HTTP_V2)
     if (r->stream) {
         http_response_ver = "HTTP 2.0";
+    }
+#endif
+#if defined(NGX_HTTP_VERSION_30)
+    if (r->http_version == NGX_HTTP_VERSION_30) {
+        http_response_ver = "HTTP 3.0";
     }
 #endif
 
@@ -534,6 +897,9 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         return ngx_http_next_header_filter(r);
     }
     if (ret > 0) {
+        if (ctx->intervention_redirect) {
+            return ngx_http_modsecurity_finalize_redirect(r, ret);
+        }
         return ngx_http_filter_finalize_request(r, &ngx_http_modsecurity_module, ret);
     }
 

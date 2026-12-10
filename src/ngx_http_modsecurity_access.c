@@ -51,6 +51,89 @@ ngx_http_modsecurity_request_read(ngx_http_request_t *r)
 }
 
 
+/*
+ * With "satisfy any" the access phase checker takes a 401 or 403 (and,
+ * since nginx 1.31.0, a 407) returned by a handler as one vote only and
+ * serves the request if another access module (allow, auth_basic,
+ * auth_request) admits the client.  An intervention is final, so under
+ * "satisfy any" finalize the request here instead of returning its status
+ * to the checker; auth_delay does not apply to a 401 or 407 from a rule
+ * there.  Under "satisfy all" return the status: the checker finalizes the
+ * request with it, after auth_delay for a 401 or 407.
+ */
+static ngx_int_t
+ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
+    ngx_int_t status)
+{
+    ngx_http_core_loc_conf_t  *clcf;
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    if (clcf->satisfy == NGX_HTTP_SATISFY_ALL) {
+        return status;
+    }
+
+    ngx_http_finalize_request(r, status);
+
+    return NGX_DONE;
+}
+
+
+/*
+ * msc_process_connection(), msc_process_uri() and
+ * msc_process_request_headers() return 1 when they processed the phase and
+ * 0 when they failed; no other value is defined.  Anything but 1 means the
+ * request was not inspected, so it must not be served.  A rule of the phase
+ * may have matched before the failure: enforce its intervention, with its
+ * message, status and Location, on an error page too, as that is not served
+ * either.  Otherwise end the request with a 500.  Either way mark the
+ * transaction the way an intervention does, so that neither a later run of
+ * this handler nor the header and body filters process it; the log phase
+ * still runs.  The access phase checker finalizes a 500 or NGX_ERROR under
+ * "satisfy any" as well: it takes only a 401, 403 or 407 as a vote.  Once
+ * the response header is sent no 500 can follow, NGX_ERROR closes the
+ * request instead.
+ */
+static ngx_int_t
+ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, const char *phase, int ret)
+{
+    int  status;
+
+    if (ret == 0) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ModSecurity: %s phase processing failed", phase);
+
+    } else {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ModSecurity: %s phase processing returned "
+                      "an unexpected result: %d", phase, ret);
+    }
+
+    ctx->intervention_triggered = 1;
+
+    status = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction,
+                                                       r, 1);
+    if (status > 0) {
+        return ngx_http_modsecurity_access_intervention(r, status);
+    }
+
+    if (r->header_sent) {
+        return NGX_ERROR;
+    }
+
+    /*
+     * The header filter skips the transaction now, so record the status
+     * for the audit log here, as ngx_http_modsecurity_process_intervention()
+     * does for an intervention.
+     */
+    msc_update_status_code(ctx->modsec_transaction,
+                           NGX_HTTP_INTERNAL_SERVER_ERROR);
+
+    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+}
+
+
 ngx_int_t
 ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 {
@@ -113,7 +196,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         int server_port = ngx_inet_get_port(connection->local_sockaddr);
 
         const char *client_addr = ngx_str_to_char(addr_text, r->pool);
-        if (client_addr == (char*)-1) {
+        if (client_addr == (char*)-1 || client_addr == NULL) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
@@ -165,7 +248,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
         }
 
         const char *server_addr = ngx_str_to_char(s, r->pool);
-        if (server_addr == (char*)-1) {
+        if (server_addr == (char*)-1 || server_addr == NULL) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
@@ -174,23 +257,22 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             client_addr, client_port,
             server_addr, server_port);
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
-        if (ret != 1){
-            dd("Was not able to extract connection information.");
+        if (ret != 1) {
+            return ngx_http_modsecurity_request_phase_failed(r, ctx,
+                                                             "connection",
+                                                             ret);
         }
-        /**
-         *
-         * FIXME: Check how we can finalize a request without crash nginx.
-         *
-         * I don't think nginx is expecting to finalize a request at that
-         * point as it seems that it clean the ngx_http_request_t information
-         * and try to use it later.
-         *
+        /*
+         * An intervention is enforced through
+         * ngx_http_modsecurity_access_intervention(): under "satisfy any"
+         * it finalizes the request here, under "satisfy all" the access
+         * phase checker finalizes it with the returned status.
          */
         dd("Processing intervention with the connection information filled in");
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
         if (ret > 0) {
             ctx->intervention_triggered = 1;
-            return ret;
+            return ngx_http_modsecurity_access_intervention(r, ret);
         }
 
         const char *http_version;
@@ -232,14 +314,19 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
         old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
-        msc_process_uri(ctx->modsec_transaction, n_uri, n_method, http_version);
+        ret = msc_process_uri(ctx->modsec_transaction, n_uri, n_method,
+                              http_version);
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
+        if (ret != 1) {
+            return ngx_http_modsecurity_request_phase_failed(r, ctx, "URI",
+                                                             ret);
+        }
 
         dd("Processing intervention with the transaction information filled in (uri, method and version)");
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
         if (ret > 0) {
             ctx->intervention_triggered = 1;
-            return ret;
+            return ngx_http_modsecurity_access_intervention(r, ret);
         }
 
         /**
@@ -269,11 +356,16 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
              */
 
             dd("Adding request header: %.*s with value %.*s", (int)data[i].key.len, data[i].key.data, (int) data[i].value.len, data[i].value.data);
-            msc_add_n_request_header(ctx->modsec_transaction,
+            if (msc_add_n_request_header(ctx->modsec_transaction,
                 (const unsigned char *) data[i].key.data,
                 data[i].key.len,
                 (const unsigned char *) data[i].value.data,
-                data[i].value.len);
+                data[i].value.len) != 1)
+            {
+                ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                    "ModSecurity: failed to add request header \"%V\" "
+                    "for inspection", &data[i].key);
+            }
         }
 
         /**
@@ -282,8 +374,13 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
          */
 
         old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
-        msc_process_request_headers(ctx->modsec_transaction);
+        ret = msc_process_request_headers(ctx->modsec_transaction);
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
+        if (ret != 1) {
+            return ngx_http_modsecurity_request_phase_failed(r, ctx,
+                                                             "request headers",
+                                                             ret);
+        }
         dd("Processing intervention with the request headers information filled in");
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
         if (r->error_page) {
@@ -291,7 +388,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             }
         if (ret > 0) {
             ctx->intervention_triggered = 1;
-            return ret;
+            return ngx_http_modsecurity_access_intervention(r, ret);
         }
     }
 
@@ -437,7 +534,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
              */
             ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
             if (ret > 0) {
-                return ret;
+                return ngx_http_modsecurity_access_intervention(r, ret);
             }
         }
 
@@ -460,7 +557,7 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             return NGX_DECLINED;
             }
         if (ret > 0) {
-            return ret;
+            return ngx_http_modsecurity_access_intervention(r, ret);
         }
     }
 

@@ -46,7 +46,8 @@ ARG GIT_SHA256=4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f
 COPY git.inf C:\TEMP\
 ARG INSTALLER=C:\TEMP\${GIT_BINARY}
 ADD ${GIT_URL} ${INSTALLER}
-RUN powershell -NoProfile -Command "if ((Get-FileHash -Algorithm SHA256 $env:INSTALLER).Hash -ne $env:GIT_SHA256) { throw ('SHA-256 mismatch: ' + $env:INSTALLER) }" && `
+RUN powershell -NoProfile -Command "if ((Get-FileHash -Algorithm SHA256 $env:INSTALLER).Hash `
+        -ne $env:GIT_SHA256) { throw ('SHA-256 mismatch: ' + $env:INSTALLER) }" && `
     %INSTALLER% /SP- /VERYSILENT /SUPPRESSMSGBOXES /NOCANCEL `
     /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /LOADINF=git.inf
 
@@ -58,7 +59,8 @@ ARG CONAN_SHA256=427d1c6d7e2027766df56956a0d3904529d232dc55cb59be3ffb228027e5b42
 
 ARG INSTALLER=C:\TEMP\${CONAN_BINARY}
 ADD ${CONAN_URL} ${INSTALLER}
-RUN powershell -NoProfile -Command "if ((Get-FileHash -Algorithm SHA256 $env:INSTALLER).Hash -ne $env:CONAN_SHA256) { throw ('SHA-256 mismatch: ' + $env:INSTALLER) }" && `
+RUN powershell -NoProfile -Command "if ((Get-FileHash -Algorithm SHA256 $env:INSTALLER).Hash `
+        -ne $env:CONAN_SHA256) { throw ('SHA-256 mismatch: ' + $env:INSTALLER) }" && `
     %INSTALLER% /SP- /VERYSILENT /SUPPRESSMSGBOXES
 
 # download & setup Strawberry Perl (nginx requires a native Windows perl version to build)
@@ -70,7 +72,8 @@ ARG PERL_SHA256=b0adbd4f1b3fc0a91b96cdff647cabcb6d3dd4bf05d9ee6f4f4fb76913ac57cd
 
 ARG INSTALLER=C:\TEMP\${PERL_BINARY}
 ADD ${PERL_URL} ${INSTALLER}
-RUN powershell -NoProfile -Command "if ((Get-FileHash -Algorithm SHA256 $env:INSTALLER).Hash -ne $env:PERL_SHA256) { throw ('SHA-256 mismatch: ' + $env:INSTALLER) }" && `
+RUN powershell -NoProfile -Command "if ((Get-FileHash -Algorithm SHA256 $env:INSTALLER).Hash `
+        -ne $env:PERL_SHA256) { throw ('SHA-256 mismatch: ' + $env:INSTALLER) }" && `
     msiexec /i %INSTALLER% /quiet /qn /norestart
 
 # msys2 (to build nginx)

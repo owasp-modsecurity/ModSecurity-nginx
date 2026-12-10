@@ -57,6 +57,9 @@ jobs:
             nginx_version: "1.30.x"
             pcre: pcre1
             libs: apt
+          # nginx master can drop or break its PCRE1 support at any time. This
+          # job then fails in every pull request without a change of its own:
+          # switch it to the mainline "X.Y.x" (today "1.31.x") and open an issue.
           - os: ubuntu-24.04
             compiler: clang
             nginx_version: "master"

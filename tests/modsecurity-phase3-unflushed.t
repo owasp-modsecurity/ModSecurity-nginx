@@ -24,7 +24,6 @@ use warnings;
 use strict;
 
 use Test::More;
-use Time::HiRes qw/ time /;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
@@ -153,9 +152,8 @@ $t->write_file("errpage", "CUSTOM-ERROR-PAGE");
 
 # a large file: denied, it must not be read from disk while the error page
 # waits for the client's flow control window.  A sparse file, so it takes no
-# disk space; reading it through in the worker took about 25 ms per GB on
-# the test machine.  Not on Windows, where it may not be sparse; skipped
-# where the file cannot be made or is not sparse.
+# disk space.  Not on Windows, where it may not be sparse; skipped where the
+# file cannot be made or is not sparse.
 
 my $big_size = 64 * 1024 ** 3;
 my $big = $t->testdir() . '/big';
@@ -294,6 +292,8 @@ like($t->read_file('cache.log'),
 SKIP: {
 skip 'no large file', 3 if $^O eq 'MSWin32' || (-s $big // 0) != $big_size;
 
+my $read_before = read_bytes($t);
+
 my $s = Test::Nginx::HTTP2->new(port(8081));
 $s->h2_settings(0, 0x4 => 0);
 my $sid = $s->new_stream({ path => '/big?what=block403' });
@@ -301,15 +301,48 @@ $frames = $s->read(all => [{ sid => $sid, fin => 0x4 }]);
 my ($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
 is($frame->{headers}->{':status'}, 403, 'block 403 - large file, window 0');
 
-# reading the whole file would take about 1.6 s: a margin both ways
-
-my $start = time();
 like(http_get('/phase3'), qr/should be blocked/, 'other request served');
-cmp_ok(time() - $start, '<', 0.5, 'other request served at once');
+
+# the bytes nginx read, as Linux counts them: the file is not read
+
+SKIP: {
+my $read = read_bytes($t);
+skip 'no /proc/<pid>/io', 1 unless defined $read && defined $read_before;
+
+cmp_ok($read - $read_before, '<', 16 * 1024 ** 2, 'large file not read');
+
+}
 
 }
 
 ###############################################################################
+
+# bytes read through read() and pread() by nginx: the master and its workers,
+# from /proc/<pid>/io; undef where it cannot be read
+
+sub read_bytes {
+	my ($t) = @_;
+	my $pid = $t->read_file('nginx.pid');
+	return undef unless defined $pid && $pid =~ /^(\d+)/;
+	$pid = $1;
+
+	# the workers: without this file, the master alone would be measured
+	open(my $ch, '<', "/proc/$pid/task/$pid/children") or return undef;
+	my @pids = ($pid, split ' ', (<$ch> // ''));
+	close $ch;
+
+	my $total = 0;
+
+	for my $p (@pids) {
+		open(my $fh, '<', "/proc/$p/io") or return undef;
+		my ($rchar) = map { /^rchar:\s*(\d+)/ ? $1 : () } <$fh>;
+		close $fh;
+		return undef unless defined $rchar;
+		$total += $rchar;
+	}
+
+	return $total;
+}
 
 sub h2_block {
 	my ($path, $window) = @_;

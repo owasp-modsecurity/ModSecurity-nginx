@@ -163,14 +163,20 @@ Rules after an internal redirect: when an internal redirect (`try_files`,
 whose rules differ from those of the location it entered first (its own
 `modsecurity_rules*`, or inherited from a different block), the request is
 inspected again in a new transaction with the rules of the location it is
-redirected to. The rules of that location apply to the response (phases 3 and
-4) and to logging: response rules that only the first location defines do not
-run, so put response rules in the location that serves the request, or at
-`server` or `http` level. No new transaction is started after an intervention
-or once the response headers were sent. Nor is one started when the location
-the request is redirected to has `modsecurity off`: the current transaction
-goes on, and unless it raised an intervention, its rules apply to the response
-there (phases 3 and 4) and to logging.
+redirected to. The rules of that location apply in all phases: to the request
+(phases 1 and 2), to the response (phases 3 and 4) and to logging. Rules that
+only the first location defines do not apply there (its request rules have
+already run before the redirect), and neither do rule exclusions and other
+tuning that only it has (`SecRuleRemoveById`, `SecRuleUpdateTargetById`, ...):
+a request that passes the first location can be blocked in the location it is
+redirected to. Exclusions that only that location has do apply there. Put
+rules, exclusions and tuning for redirected requests in the location that
+serves the request, or at `server` or `http` level. No new transaction is
+started after an intervention or once the response headers were sent. Nor is
+one started when the location the request is redirected to has
+`modsecurity off`: the current transaction goes on, and unless it raised an
+intervention, its rules apply to the response there (phases 3 and 4) and to
+logging.
 
 Rules that both locations inherit run once in each transaction. Counters in
 persistent collections (`ip`, `global`, `session`, `user`), such as those of

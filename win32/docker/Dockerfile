@@ -134,10 +134,13 @@ RUN git submodule update --init --recursive && `
 
 WORKDIR ${NGINX_LIBS_DIR}
 
+# a branch, tag or commit of MOD_SECURITY_NGINX_REPO (fetched by name or SHA)
+ARG MOD_SECURITY_NGINX_REPO=https://github.com/owasp-modsecurity/ModSecurity-nginx.git
 ARG MOD_SECURITY_NGINX_TAG=master
-RUN git clone -c advice.detachedHead=false --depth 1 --branch %MOD_SECURITY_NGINX_TAG% https://github.com/owasp-modsecurity/ModSecurity-nginx.git
-
-RUN cmd.exe /C copy ModSecurity-nginx\tests\*.* ..\..\test
+RUN git init -q ModSecurity-nginx && `
+    git -C ModSecurity-nginx fetch -q --depth 1 %MOD_SECURITY_NGINX_REPO% %MOD_SECURITY_NGINX_TAG% && `
+    git -C ModSecurity-nginx -c advice.detachedHead=false checkout -q FETCH_HEAD && `
+    copy ModSecurity-nginx\tests\*.* ..\..\test
 
 # nginx w/ModSecurity-nginx
 #
@@ -149,10 +152,12 @@ COPY build-nginx-bootstrap.bat ${NGINX_DIR}
 
 RUN cmd.exe /C build-nginx-bootstrap.bat
 
-# execute ModSecurity-nginx tests
+# execute ModSecurity-nginx tests (RUN_TESTS=0 skips them, to run them in a
+# container of the image instead)
 WORKDIR ${NGINX_DIR}\test
 
-RUN set TEST_NGINX_BINARY=..\objs\nginx.exe && prove modsecurity*.t
+ARG RUN_TESTS=1
+RUN if "%RUN_TESTS%"=="1" (set "TEST_NGINX_BINARY=..\objs\nginx.exe" && prove modsecurity*.t)
 
 # setup container's entrypoint
 #

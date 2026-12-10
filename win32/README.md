@@ -147,7 +147,16 @@ To build the docker image, execute the following command (from the `win32\docker
 
  * `docker build -t modsecurity_nginx:latest -m 4GB .`
 
-NOTE: `build-nginx.sh` fetches PCRE2, zlib and OpenSSL with the `.github/scripts` of the ModSecurity-nginx checkout, so the `MOD_SECURITY_NGINX_TAG` build argument (default `master`) must name a version that has `.github/scripts/fetch-nginx-libs.sh` (v1.0.4 and older do not).
+The build runs the ModSecurity-nginx tests. These build arguments (`--build-arg NAME=value`) change what it builds:
+
+ * `MOD_SECURITY_TAG`: the libModSecurity branch or tag (default `v3/master`).
+ * `MOD_SECURITY_NGINX_REPO`: the ModSecurity-nginx repository (default `https://github.com/owasp-modsecurity/ModSecurity-nginx.git`).
+ * `MOD_SECURITY_NGINX_TAG`: a branch, tag or commit SHA of that repository (default `master`).
+ * `RUN_TESTS=0`: skips the tests, to run them in a container of the image instead.
+
+NOTE: `build-nginx.sh` fetches PCRE2, zlib and OpenSSL with the `.github/scripts` of the ModSecurity-nginx checkout, so `MOD_SECURITY_NGINX_TAG` must name a version that has `.github/scripts/fetch-nginx-libs.sh` (v1.0.4 and older do not).
+
+The `win32` workflow in `.github/workflows/win32.yml` builds this image and tests it, and it also follows the [build](#build) and [tests](#tests) steps of this README on a Windows Server 2022 runner.
 
 Once the image is generated, the built binaries are located in the `C:\src\nginx\objs` directory.
 

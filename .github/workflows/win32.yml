@@ -1,0 +1,184 @@
+name: win32
+
+# Checks the Windows build that win32/README.md describes: the Docker image of
+# win32/docker, and the README's build and test steps directly on the runner.
+
+on:
+  pull_request:
+    paths:
+      - "win32/**"
+      - ".github/scripts/**"
+      - ".github/workflows/win32.yml"
+  push:
+    branches: [master]
+    paths:
+      - "win32/**"
+      - ".github/scripts/**"
+      - ".github/workflows/win32.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Default: none
+permissions: {}
+
+jobs:
+  docker:
+    name: win32-docker
+    # The image is based on servercore:ltsc2022, which runs with process
+    # isolation only on a Windows Server 2022 host.
+    runs-on: windows-2022
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      IMAGE: modsecurity_nginx:ci
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the image
+        timeout-minutes: 150
+        working-directory: win32/docker
+        shell: cmd
+        env:
+          # The ModSecurity-nginx code under test: the commit this workflow runs
+          # for (the merge commit of a pull request), fetched by its SHA.
+          MOD_SECURITY_NGINX_REPO: ${{ github.server_url }}/${{ github.repository }}.git
+          MOD_SECURITY_NGINX_TAG: ${{ github.sha }}
+        # The tests run in the next steps, where a step timeout can stop them:
+        # the Windows test run sometimes hangs.
+        run: >-
+          docker build -t %IMAGE% -m 4GB
+          --build-arg MOD_SECURITY_NGINX_REPO=%MOD_SECURITY_NGINX_REPO%
+          --build-arg MOD_SECURITY_NGINX_TAG=%MOD_SECURITY_NGINX_TAG%
+          --build-arg RUN_TESTS=0 .
+      - name: Check nginx and libModSecurity.dll in the image
+        shell: cmd
+        run: |
+          docker run --rm --entrypoint C:\src\nginx\objs\nginx.exe %IMAGE% -V
+          docker run --rm --entrypoint C:\src\nginx\objs\nginx.exe %IMAGE% -V 2>&1 | findstr /C:"--add-module=objs/lib/ModSecurity-nginx"
+      - name: Run ModSecurity-nginx tests in the image
+        timeout-minutes: 10
+        shell: cmd
+        run: >-
+          docker run --rm -w C:\src\nginx\test -e TEST_NGINX_BINARY=..\objs\nginx.exe
+          --entrypoint cmd %IMAGE% /S /C prove -v modsecurity*.t
+
+  readme:
+    name: win32-readme
+    # Follows the "Build" and "Tests" steps of win32/README.md. The runner
+    # brings Git, Strawberry Perl and Python; Visual Studio 2022 comes from the
+    # runner too (not from C:\BuildTools), and MSYS2 from setup-msys2.
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: "2. Set up MSVC C++ compiler environment"
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: "3. MSYS2 UCRT64 shell that inherits PATH"
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+      - name: "Prerequisites: Conan"
+        shell: cmd
+        run: |
+          pip3 install conan==2.35.0
+          conan profile detect --force
+      - name: "4. Checkout nginx source code"
+        run: |
+          which cl nmake git conan
+          git clone -c advice.detachedHead=false --depth 1 https://github.com/nginx/nginx.git
+      - name: "5. Checkout ModSecurity-nginx (the code under test)"
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: nginx/objs/lib/ModSecurity-nginx
+      - name: "6.-10. Download libraries, build libModSecurity and nginx"
+        working-directory: nginx
+        run: |
+          set -e
+          # 6. Download third-party libraries
+          export NGINX_VERSION=release-$(sed -n 's/^#define NGINX_VERSION *"\([0-9.]*\)".*/\1/p' src/core/nginx.h)
+          export GITHUB_OUTPUT=/dev/null
+          export GITHUB_ENV=objs/lib/versions.env
+
+          bash objs/lib/ModSecurity-nginx/.github/scripts/resolve-nginx-ref.sh
+          set -a; . $GITHUB_ENV; set +a
+
+          bash objs/lib/ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh objs/lib
+
+          # 7. Checkout and build libModSecurity v3
+          cd objs/lib
+
+          git clone -c advice.detachedHead=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity.git
+
+          cd ModSecurity
+
+          git submodule update --init --recursive
+
+          cmd //c vcbuild.bat
+
+          cd ../../..
+
+          # 8. Setup environment variables for nginx build
+          rm -f /usr/bin/link
+          export PATH=/c/Strawberry/perl/bin:$PATH
+          export LC_ALL=C
+          export MODSECURITY_INC=objs/lib/ModSecurity/headers
+          export MODSECURITY_LIB=objs/lib/ModSecurity/build/win32/build/Release
+
+          # 9. Configure nginx build
+          auto/configure \
+              --with-cc=cl \
+              --with-debug \
+              --prefix= \
+              --conf-path=conf/nginx.conf \
+              --pid-path=logs/nginx.pid \
+              --http-log-path=logs/access.log \
+              --error-log-path=logs/error.log \
+              --sbin-path=nginx.exe \
+              --http-client-body-temp-path=temp/client_body_temp \
+              --http-proxy-temp-path=temp/proxy_temp \
+              --http-fastcgi-temp-path=temp/fastcgi_temp \
+              --http-scgi-temp-path=temp/scgi_temp \
+              --http-uwsgi-temp-path=temp/uwsgi_temp \
+              --with-cc-opt=-DFD_SETSIZE=1024 \
+              --with-pcre=objs/lib/pcre2-${PCRE2_VERSION} \
+              --with-zlib=objs/lib/zlib-${ZLIB_VERSION} \
+              --with-openssl=objs/lib/openssl-${OPENSSL_VERSION} \
+              --with-openssl-opt=no-asm \
+              --with-http_ssl_module \
+              --with-http_v2_module \
+              --with-http_auth_request_module \
+              --add-module=objs/lib/ModSecurity-nginx
+
+          # 10. Build nginx
+          nmake
+
+          objs/nginx.exe -V 2>&1 | grep -F "built with OpenSSL ${OPENSSL_VERSION} "
+      - name: "Tests 2.-4. Get nginx-tests, libModSecurity.dll and the tests"
+        working-directory: nginx
+        shell: cmd
+        run: |
+          git clone -c advice.detachedHead=false --depth 1 https://github.com/nginx/nginx-tests.git test
+          copy objs\lib\ModSecurity\build\win32\build\Release\libModSecurity.dll objs
+          cd test
+          copy ..\objs\lib\ModSecurity-nginx\tests\*.*
+      - name: "Tests 5. Run ModSecurity-nginx tests"
+        timeout-minutes: 10
+        working-directory: nginx/test
+        shell: cmd
+        # TEMP without spaces or "~" short names (see the README's notes)
+        run: |
+          if not exist C:\TEMP md C:\TEMP
+          set TEMP=C:\TEMP
+          set TEST_NGINX_BINARY=..\objs\nginx.exe
+          prove -v modsecurity*.t

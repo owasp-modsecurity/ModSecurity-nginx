@@ -115,6 +115,7 @@ struct ngx_http_request_s {
 #define ngx_http_clear_location(r) ((r)->headers_out.location = NULL)
 #define ngx_strlen(s) strlen((const char *) (s))
 #define ngx_memcpy(dst, src, n) (void) memcpy(dst, src, n)
+#define ngx_memzero(buf, n) (void) memset(buf, 0, n)
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; \
 } } while (0)

@@ -78,9 +78,9 @@ jobs:
 
   readme:
     name: win32-readme
-    # Follows the "Build" and "Tests" steps of win32/README.md. The runner
-    # brings Git, Strawberry Perl and Python; Visual Studio 2022 comes from the
-    # runner too (not from C:\BuildTools), and MSYS2 from setup-msys2.
+    # Follows the "First build" and "Tests" steps of win32/README.md. The
+    # runner brings Git, Strawberry Perl and Python; Visual Studio 2022 comes
+    # from the runner too (not from C:\BuildTools), and MSYS2 from setup-msys2.
     runs-on: windows-2022
     timeout-minutes: 60
     permissions:
@@ -89,18 +89,9 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - name: "2. Set up MSVC C++ compiler environment"
-        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
-      - name: "3. MSYS2 UCRT64 shell that inherits PATH"
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
-        with:
-          msystem: UCRT64
-          path-type: inherit
       - name: "Prerequisites: Conan"
         shell: cmd
-        run: |
-          pip3 install conan==2.35.0 || exit /b
-          conan profile detect --force
+        run: pip3 install conan==2.35.0
       - name: "Prerequisites: Retry rate-limited Conan downloads"
         shell: pwsh
         run: |
@@ -113,20 +104,31 @@ jobs:
           if ($LASTEXITCODE -or -not $conanHome) { throw "conan config home failed" }
           Add-Content (Join-Path $conanHome "global.conf") `
             "tools.files.download:retry=10", "tools.files.download:retry_wait=30"
-      - name: "4. Checkout nginx source code"
+      # Step 1 of the README: the compiler environment of the command prompt,
+      # and an MSYS2 UCRT64 shell that keeps the Windows PATH
+      - name: "1. Command prompt: MSVC compiler environment"
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - name: "1. MSYS2 shell (UCRT64, -use-full-path)"
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          path-type: inherit
+      - name: "2. MSYS2 shell: check the tools and create the Conan profile"
         run: |
           which cl nmake git conan
-          git clone -c advice.detachedHead=false -c core.autocrlf=false --depth 1 https://github.com/nginx/nginx.git
-      - name: "5. Checkout ModSecurity-nginx (the code under test)"
+          conan profile detect --force
+      - name: "3. MSYS2 shell: get nginx"
+        run: git clone -c advice.detachedHead=false -c core.autocrlf=false --depth 1 https://github.com/nginx/nginx.git
+      - name: "3. MSYS2 shell: get ModSecurity-nginx (the code under test)"
         uses: actions/checkout@v7
         with:
           persist-credentials: false
           path: nginx/objs/lib/ModSecurity-nginx
-      - name: "6.-10. Download libraries, build libModSecurity and nginx"
+      - name: "4.-6. MSYS2 shell: download the libraries, build libModSecurity and nginx"
         working-directory: nginx
         run: |
           set -e
-          # 6. Download third-party libraries
+          # 4. Download PCRE2, zlib and OpenSSL
           export NGINX_VERSION=release-$(sed -n 's/^#define NGINX_VERSION *"\([0-9.]*\)".*/\1/p' src/core/nginx.h)
           export GITHUB_OUTPUT=/dev/null
           export GITHUB_ENV=objs/lib/versions.env
@@ -136,7 +138,7 @@ jobs:
 
           bash objs/lib/ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh objs/lib
 
-          # 7. Checkout and build libModSecurity v3
+          # 5. Build libModSecurity
           cd objs/lib
 
           git clone -c advice.detachedHead=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity.git
@@ -148,15 +150,15 @@ jobs:
           cmd //c vcbuild.bat
 
           cd ../../..
+          ls objs/lib/ModSecurity/build/win32/build/Release/libModSecurity.dll
 
-          # 8. Setup environment variables for nginx build
+          # 6. Build nginx
           rm -f /usr/bin/link
           export PATH=/c/Strawberry/perl/bin:$PATH
           export LC_ALL=C
           export MODSECURITY_INC=objs/lib/ModSecurity/headers
           export MODSECURITY_LIB=objs/lib/ModSecurity/build/win32/build/Release
 
-          # 9. Configure nginx build
           auto/configure \
               --with-cc=cl \
               --with-debug \
@@ -181,31 +183,32 @@ jobs:
               --with-http_auth_request_module \
               --add-module=objs/lib/ModSecurity-nginx
 
-          # 10. Build nginx
           nmake
-      - name: "Tests 2.-4. Get nginx-tests, libModSecurity.dll and the tests"
-        working-directory: nginx
-        shell: cmd
-        run: |
-          git clone -c advice.detachedHead=false --depth 1 https://github.com/nginx/nginx-tests.git test || exit /b
-          copy objs\lib\ModSecurity\build\win32\build\Release\libModSecurity.dll objs || exit /b
-          cd test || exit /b
-          copy ..\objs\lib\ModSecurity-nginx\tests\*.*
-      # nginx.exe starts only with libModSecurity.dll next to it (Tests 3.)
-      - name: Check the OpenSSL version nginx was built with
+      - name: "7. MSYS2 shell: check nginx"
         working-directory: nginx
         run: |
           set -e
-          set -a; . objs/lib/versions.env; set +a
+          cp objs/lib/ModSecurity/build/win32/build/Release/libModSecurity.dll objs/
           objs/nginx.exe -V
+          # more than the README: nginx was built with the OpenSSL version
+          # that resolve-nginx-ref.sh picked
+          set -a; . objs/lib/versions.env; set +a
           objs/nginx.exe -V 2>&1 | grep -F "built with OpenSSL ${OPENSSL_VERSION} "
-      - name: "Tests 5. Run ModSecurity-nginx tests"
+      - name: "Tests: command prompt, get nginx-tests and the ModSecurity-nginx tests"
+        working-directory: nginx
+        shell: cmd
+        # cmd reports only the errorlevel of the last line: "|| exit /b" stops
+        # at the first failed command
+        run: |
+          git clone -c advice.detachedHead=false --depth 1 https://github.com/nginx/nginx-tests.git test || exit /b
+          cd test || exit /b
+          copy ..\objs\lib\ModSecurity-nginx\tests\*.*
+      - name: "Tests: command prompt, run the tests"
         timeout-minutes: 10
         working-directory: nginx/test
         shell: cmd
-        # TEMP without spaces or "~" short names (see the README's notes)
         run: |
-          if not exist C:\TEMP md C:\TEMP || exit /b
+          if not exist C:\TEMP mkdir C:\TEMP || exit /b
           set TEMP=C:\TEMP
           set TEST_NGINX_BINARY=..\objs\nginx.exe
           prove -v modsecurity*.t

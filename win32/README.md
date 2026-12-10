@@ -4,9 +4,11 @@
 
 - [References](#references)
 - [Prerequisites](#prerequisites)
-- [Build](#build)
-  - [Docker container](#docker-container)
+- [The two windows of the build](#the-two-windows-of-the-build)
+- [First build](#first-build)
 - [Tests](#tests)
+- [Rebuild](#rebuild)
+- [Docker container](#docker-container)
 - [Miscellaneous](#miscellaneous)
 
 ## References
@@ -17,21 +19,19 @@
 
 ## Prerequisites
 
+Install these once:
+
  * [Build Tools for Visual Studio 2022](https://aka.ms/vs/17/release/vs_buildtools.exe)
    * Install *Desktop development with C++* workload, which includes:
      * MSVC C++ compiler
      * Windows SDK
      * CMake
-   * NOTE: The build steps assume this has been installed in `C:\BuildTools`.
    * NOTE: Use Visual Studio 2022: libModSecurity's `vcbuild.bat` uses the `Visual Studio 17 2022` CMake generator.
  * [MSYS2](https://github.com/msys2/msys2-installer/releases/latest)
    * For nginx build on Windows
    * NOTE: The build steps assume this has been installed in `C:\msys64`.
  * [Conan package manager 2.35.0](https://github.com/conan-io/conan/releases/download/2.35.0/conan-2.35.0-windows-x86_64-installer.exe)
-   * Required to build libModSecurity v3 on Windows.
-   * Install and then setup the default Conan profile to use the MSVC C++ compiler:
-     1. Open a command-prompt and set the MSVC C++ compiler environment by executing: `C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat`
-     2. Execute: `conan profile detect --force`
+   * Required to build libModSecurity v3 on Windows. Step 2 of the [first build](#first-build) creates its default profile.
  * [Git for Windows 2.56.1](https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe)
    * NOTE: nginx's `auto/configure` and the scripts in `.github/scripts` run in bash, which fails on CRLF line endings (`$'\r': command not found`). Git for Windows checks out with CRLF by default (`core.autocrlf=true`), so the build steps clone nginx and ModSecurity-nginx with `-c core.autocrlf=false`. The Docker image installs Git with LF checkout (see `docker/git.inf`).
  * [Strawberry Perl for Windows 5.42.3.1](https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54231_64bit/strawberry-perl-5.42.3.1-64bit.msi)
@@ -41,104 +41,240 @@
         ```
    * NOTE: The build steps assume this has been installed in `C:\Strawberry\perl`.
 
-## Build
+## The two windows of the build
 
- 1. Open a command prompt
- 2. Set up MSVC C++ compiler environment by executing:
-    ```shell
-    C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat
-    ```
- 3. From this command prompt, launch a `MSYS2 UCRT64 Shell` that inherits the MSVC C++ compiler environment and the Windows `PATH`, so that it finds `cl`, `nmake`, `git` and `conan`. Without `MSYS2_PATH_TYPE=inherit`, MSYS2 replaces `PATH` with the Windows system directories. Run the following build steps in this shell (not in the command prompt).
-    ```shell
-    set MSYS2_PATH_TYPE=inherit
-    c:\msys64\ucrt64.exe
-    ```
- 4. Checkout nginx source code
-    ```shell
-    git clone -c advice.detachedHead=false -c core.autocrlf=false --depth 1 https://github.com/nginx/nginx.git
-    cd nginx
-    ```
- 5. Checkout ModSecurity-nginx
-    ```shell
-    mkdir -p objs/lib
-    git clone -c advice.detachedHead=false -c core.autocrlf=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity-nginx.git objs/lib/ModSecurity-nginx
-    ```
- 6. Download third-party libraries
-    * The CI scripts of ModSecurity-nginx pick the PCRE2, zlib and OpenSSL versions that the Windows CI jobs use (OpenSSL 4, or OpenSSL 3.5 LTS for nginx older than 1.29.8), download them from their GitHub releases and check their SHA-256 sums. `resolve-nginx-ref.sh` writes the versions to the file named by `GITHUB_ENV`, which sets them in the shell for the following steps.
-    ```shell
-    export NGINX_VERSION=release-$(sed -n 's/^#define NGINX_VERSION *"\([0-9.]*\)".*/\1/p' src/core/nginx.h)
-    export GITHUB_OUTPUT=/dev/null
-    export GITHUB_ENV=objs/lib/versions.env
+The build runs commands in two kinds of windows. Each step below names its window in the title, and its commands only work there:
 
-    bash objs/lib/ModSecurity-nginx/.github/scripts/resolve-nginx-ref.sh
-    set -a; . $GITHUB_ENV; set +a
+| Window | What it is | How to tell | Paths |
+|---|---|---|---|
+| **Command prompt** | `cmd.exe` with the MSVC compiler environment | the prompt ends in `>`, e.g. `C:\src>` | backslashes: `objs\lib` |
+| **MSYS2 shell** | the bash shell of MSYS2 (UCRT64), started from the command prompt in step 1 | `UCRT64` in the line above the `$` prompt | forward slashes: `objs/lib` |
 
-    bash objs/lib/ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh objs/lib
-    ```
- 7. Checkout and build libModSecurity v3
-    * For more information on libModSecurity v3 build options, see [libModSecurity Windows build information](https://github.com/owasp-modsecurity/ModSecurity/blob/v3/master/build/win32/README.md).
-    ```shell
-    cd objs/lib
+Both see the same folders: `C:\src\nginx` in the command prompt is `/c/src/nginx` in the MSYS2 shell. Step 1 starts the MSYS2 shell in the same window, and `exit` in the MSYS2 shell returns to the command prompt.
 
-    git clone -c advice.detachedHead=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity.git
+A command in the wrong window fails: `mkdir -p objs/lib` in the command prompt is a syntax error, and `copy` in the MSYS2 shell is "command not found".
 
-    cd ModSecurity
+## First build
 
-    # recursively: the build needs mbedtls' own tf-psa-crypto submodule
-    git submodule update --init --recursive
+These steps build nginx with ModSecurity-nginx in `C:\src\nginx`, once after you installed the [prerequisites](#prerequisites). To build somewhere else, change `C:\src` and `/c/src` in all steps.
 
-    # vcbuild.bat is a cmd script, and bash does not search the current directory
-    cmd //c vcbuild.bat
+### 1. Command prompt: start the MSYS2 shell
 
-    cd ../../..
-    ```
- 8. Setup environment variables for nginx build
-    ```shell
-    # remove (or move) /usr/bin/link conflicting with MSVC link.exe
-    rm -f /usr/bin/link
+Open *x64 Native Tools Command Prompt for VS 2022* from the Start menu: a command prompt with the MSVC compiler environment. Alternatively open a command prompt (`cmd`) and run `C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat`, the path for Build Tools installed in `C:\BuildTools`.
 
-    # nginx build on windows requires a native perl build (see prerequisites)
-    export PATH=/c/Strawberry/perl/bin:$PATH
-    # avoid perl 'Setting locale failed.' warnings
-    export LC_ALL=C
+```bat
+if not exist C:\src mkdir C:\src
+cd /d C:\src
+C:\msys64\msys2_shell.cmd -ucrt64 -defterm -no-start -here -use-full-path
+```
 
-    # provide location of libModsecurity headers & libraries for
-    # the ModSecurity-nginx module build
-    export MODSECURITY_INC=objs/lib/ModSecurity/headers
-    export MODSECURITY_LIB=objs/lib/ModSecurity/build/win32/build/Release
-    ```
- 9. Configure nginx build
-    ```shell
-    auto/configure \
-        --with-cc=cl \
-        --with-debug \
-        --prefix= \
-        --conf-path=conf/nginx.conf \
-        --pid-path=logs/nginx.pid \
-        --http-log-path=logs/access.log \
-        --error-log-path=logs/error.log \
-        --sbin-path=nginx.exe \
-        --http-client-body-temp-path=temp/client_body_temp \
-        --http-proxy-temp-path=temp/proxy_temp \
-        --http-fastcgi-temp-path=temp/fastcgi_temp \
-        --http-scgi-temp-path=temp/scgi_temp \
-        --http-uwsgi-temp-path=temp/uwsgi_temp \
-        --with-cc-opt=-DFD_SETSIZE=1024 \
-        --with-pcre=objs/lib/pcre2-${PCRE2_VERSION} \
-        --with-zlib=objs/lib/zlib-${ZLIB_VERSION} \
-        --with-openssl=objs/lib/openssl-${OPENSSL_VERSION} \
-        --with-openssl-opt=no-asm \
-        --with-http_ssl_module \
-        --with-http_v2_module \
-        --with-http_auth_request_module \
-        --add-module=objs/lib/ModSecurity-nginx
-    ```
- 10. Build nginx
-        ```shell
-        nmake
-        ```
+The last line starts the MSYS2 shell in this window, in `C:\src` (`/c/src`). `-use-full-path` keeps the Windows `PATH` and the compiler environment: without it (or `MSYS2_PATH_TYPE=inherit`), MSYS2 replaces `PATH` with the Windows system directories, and the shell finds neither `cl` and `nmake` nor `git` and `conan`.
 
-### Docker container
+### 2. MSYS2 shell: check the tools and create the Conan profile
+
+```bash
+which cl nmake git conan
+conan profile detect --force
+```
+
+`which` must print a path for each of the four tools. If one is missing, type `exit`, close the window and start again with step 1.
+
+`conan profile detect` creates the default Conan profile for the MSVC compiler, which the libModSecurity build in step 5 uses. Without it, step 5 stops with `The default build profile ... doesn't exist`.
+
+### 3. MSYS2 shell: get nginx and ModSecurity-nginx
+
+```bash
+git clone -c advice.detachedHead=false -c core.autocrlf=false --depth 1 https://github.com/nginx/nginx.git
+cd nginx
+
+mkdir -p objs/lib
+git clone -c advice.detachedHead=false -c core.autocrlf=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity-nginx.git objs/lib/ModSecurity-nginx
+```
+
+The following steps run in `/c/src/nginx`.
+
+### 4. MSYS2 shell: download PCRE2, zlib and OpenSSL
+
+The CI scripts of ModSecurity-nginx pick the PCRE2, zlib and OpenSSL versions that the Windows CI jobs use (OpenSSL 4, or OpenSSL 3.5 LTS for nginx older than 1.29.8), download them from their GitHub releases and check their SHA-256 sums. `resolve-nginx-ref.sh` writes the versions to `objs/lib/versions.env`, the file named by `GITHUB_ENV`, and the `set -a` line loads them into the shell for step 6.
+
+```bash
+export NGINX_VERSION=release-$(sed -n 's/^#define NGINX_VERSION *"\([0-9.]*\)".*/\1/p' src/core/nginx.h)
+export GITHUB_OUTPUT=/dev/null
+export GITHUB_ENV=objs/lib/versions.env
+
+bash objs/lib/ModSecurity-nginx/.github/scripts/resolve-nginx-ref.sh
+set -a; . $GITHUB_ENV; set +a
+
+bash objs/lib/ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh objs/lib
+```
+
+Each download ends with a line like `pcre2-10.49.tar.gz: OK`.
+
+### 5. MSYS2 shell: build libModSecurity
+
+For more information on libModSecurity v3 build options, see [libModSecurity Windows build information](https://github.com/owasp-modsecurity/ModSecurity/blob/v3/master/build/win32/README.md). The first build takes a while (about half an hour), because Conan builds some of libModSecurity's dependencies from source.
+
+```bash
+cd objs/lib
+
+git clone -c advice.detachedHead=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity.git
+
+cd ModSecurity
+
+# recursively: the build needs mbedtls' own tf-psa-crypto submodule
+git submodule update --init --recursive
+
+# vcbuild.bat is a cmd script, and bash does not search the current directory
+cmd //c vcbuild.bat
+
+cd ../../..
+ls objs/lib/ModSecurity/build/win32/build/Release/libModSecurity.dll
+```
+
+The last line shows the path of the DLL if the build worked.
+
+### 6. MSYS2 shell: build nginx
+
+```bash
+# remove (or move) /usr/bin/link conflicting with MSVC link.exe
+rm -f /usr/bin/link
+
+# nginx build on windows requires a native perl build (see prerequisites)
+export PATH=/c/Strawberry/perl/bin:$PATH
+# avoid perl 'Setting locale failed.' warnings
+export LC_ALL=C
+
+# provide location of libModsecurity headers & libraries for
+# the ModSecurity-nginx module build
+export MODSECURITY_INC=objs/lib/ModSecurity/headers
+export MODSECURITY_LIB=objs/lib/ModSecurity/build/win32/build/Release
+
+auto/configure \
+    --with-cc=cl \
+    --with-debug \
+    --prefix= \
+    --conf-path=conf/nginx.conf \
+    --pid-path=logs/nginx.pid \
+    --http-log-path=logs/access.log \
+    --error-log-path=logs/error.log \
+    --sbin-path=nginx.exe \
+    --http-client-body-temp-path=temp/client_body_temp \
+    --http-proxy-temp-path=temp/proxy_temp \
+    --http-fastcgi-temp-path=temp/fastcgi_temp \
+    --http-scgi-temp-path=temp/scgi_temp \
+    --http-uwsgi-temp-path=temp/uwsgi_temp \
+    --with-cc-opt=-DFD_SETSIZE=1024 \
+    --with-pcre=objs/lib/pcre2-${PCRE2_VERSION} \
+    --with-zlib=objs/lib/zlib-${ZLIB_VERSION} \
+    --with-openssl=objs/lib/openssl-${OPENSSL_VERSION} \
+    --with-openssl-opt=no-asm \
+    --with-http_ssl_module \
+    --with-http_v2_module \
+    --with-http_auth_request_module \
+    --add-module=objs/lib/ModSecurity-nginx
+
+nmake
+```
+
+### 7. MSYS2 shell: check nginx
+
+`nginx.exe` starts only with `libModSecurity.dll` next to it, so copy the DLL to `objs` first:
+
+```bash
+cp objs/lib/ModSecurity/build/win32/build/Release/libModSecurity.dll objs/
+objs/nginx.exe -V
+```
+
+The output lists `built with OpenSSL` and the version from step 4, and `--add-module=objs/lib/ModSecurity-nginx`.
+
+Type `exit` to return to the command prompt, and continue with the [tests](#tests).
+
+If you closed the MSYS2 shell between steps 4 and 6, the variables of step 4 are lost. Start the MSYS2 shell again (step 1), then load them again before you continue:
+
+```bash
+cd /c/src/nginx
+set -a; . objs/lib/versions.env; set +a
+```
+
+## Tests
+
+The tests run in the **command prompt**, after `exit` from the MSYS2 shell or in a new command prompt. They are the nginx test suite (nginx-tests) with the tests of ModSecurity-nginx copied in.
+
+```bat
+cd /d C:\src\nginx
+git clone -c advice.detachedHead=false --depth 1 https://github.com/nginx/nginx-tests.git test
+cd test
+copy ..\objs\lib\ModSecurity-nginx\tests\*.*
+if not exist C:\TEMP mkdir C:\TEMP
+set TEMP=C:\TEMP
+set TEST_NGINX_BINARY=..\objs\nginx.exe
+prove modsecurity*.t
+```
+
+The run ends with `All tests successful.`
+
+NOTES
+
+ * `prove` comes with Strawberry Perl. If the command prompt does not find it, run `set PATH=C:\Strawberry\perl\bin;%PATH%` first.
+ * `TEST_NGINX_BINARY` requires path with backslashes. nginx won't work with path with slashes.
+ * The tests generate nginx configuration and associated files (such as log files) on the temp directory indicated by the `TEMP` environment variable. nginx won't work if the path contains spaces or short path names with the `~` character, which is why the steps set `TEMP` to `C:\TEMP`.
+ * On Windows the test run sometimes hangs, in the suites that use `run_daemon()`. Stop it with Ctrl+C.
+
+To run the tests again later, for example after a [rebuild](#rebuild), skip the `git clone` line:
+
+```bat
+cd /d C:\src\nginx\test
+copy ..\objs\lib\ModSecurity-nginx\tests\*.*
+set TEMP=C:\TEMP
+set TEST_NGINX_BINARY=..\objs\nginx.exe
+prove modsecurity*.t
+```
+
+## Rebuild
+
+To build again after the first build, start the MSYS2 shell as in [step 1](#1-command-prompt-start-the-msys2-shell) and go to the nginx directory:
+
+```bash
+cd /c/src/nginx
+```
+
+Then follow the case that fits. The steps of the first build that are not listed here do not need to run again.
+
+**After a change to ModSecurity-nginx**, for example after editing its sources in `objs/lib/ModSecurity-nginx` or after `git -C objs/lib/ModSecurity-nginx pull`. In the **MSYS2 shell**:
+
+```bash
+rm -f /usr/bin/link
+export PATH=/c/Strawberry/perl/bin:$PATH
+nmake
+```
+
+`nmake` compiles the changed files and links `objs/nginx.exe` again. `rm -f /usr/bin/link` is there because an MSYS2 update can bring the file back. If the change touched the `config` file of ModSecurity-nginx (for example new source files), run `set -a; . objs/lib/versions.env; set +a` and then all of [step 6](#6-msys2-shell-build-nginx) instead.
+
+**After an update of libModSecurity.** In the **MSYS2 shell**:
+
+```bash
+cd objs/lib/ModSecurity
+git pull
+git submodule update --init --recursive
+cmd //c vcbuild.bat
+cd ../../..
+cp objs/lib/ModSecurity/build/win32/build/Release/libModSecurity.dll objs/
+```
+
+Then build nginx as after a change to ModSecurity-nginx.
+
+**For a newer nginx, or other PCRE2, zlib or OpenSSL versions**, start again in a new nginx directory. In the **MSYS2 shell**, delete the old one:
+
+```bash
+cd /c/src
+rm -rf nginx
+```
+
+Then run steps 3 to 7 of the [first build](#first-build). Step 2 is only needed again after you installed another Visual Studio version, and the libModSecurity build is faster this time, because Conan keeps its packages.
+
+After each rebuild, run the [tests](#tests) again in the **command prompt**.
+
+## Docker container
 
 A `Dockerfile` configuration file is provided in the `docker` subdir that creates a Windows container image which installs the [prerequisites](#prerequisites) and builds libModSecurity v3 and nginx w/ModSecurity-nginx.
 
@@ -161,7 +297,7 @@ NOTE: On Windows the test run sometimes hangs, in the suites that use `run_daemo
 
 NOTE: `build-nginx.sh` fetches PCRE2, zlib and OpenSSL with the `.github/scripts` of the ModSecurity-nginx checkout, so `MOD_SECURITY_NGINX_TAG` must name a version that has `.github/scripts/fetch-nginx-libs.sh` (v1.0.4 and older do not).
 
-The `win32` workflow in `.github/workflows/win32.yml` builds this image and tests it, and it also follows the [build](#build) and [tests](#tests) steps of this README on a Windows Server 2022 runner.
+The `win32` workflow in `.github/workflows/win32.yml` builds this image and tests it, and it also follows the [first build](#first-build) and [tests](#tests) steps of this README on a Windows Server 2022 runner.
 
 Once the image is generated, the built binaries are located in the `C:\src\nginx\objs` directory.
 
@@ -174,35 +310,6 @@ To extract the built binaries from the image, you can execute the following comm
 Additionally, the image can be used interactively for additional development work by executing:
 
  * `docker run -it modsecurity_nginx`
-
-## Tests
-
-In order to validate the nginx w/ModSecurity-nginx binary it's recommended that you set up and run ModSecurity-nginx tests following these steps:
-
- 1. Open a command prompt and go to the directory where `nginx` was built.
- 2. Clone nginx-tests
-    ```shell
-    git clone -c advice.detachedHead=false --depth 1 https://github.com/nginx/nginx-tests.git test
-    ```
- 3. Copy `libModSecurity.dll` to the directory where `nginx.exe` is located.
-    ```shell
-    copy objs\lib\ModSecurity\build\win32\build\Release\libModSecurity.dll objs
-    ```
- 4. Copy ModSecurity-nginx tests to the nginx tests directory.
-    ```shell
-    cd test
-    copy ..\objs\lib\ModSecurity-nginx\tests\*.*
-    ```
- 5. Run ModSecurity-nginx tests
-    ```shell
-    set TEST_NGINX_BINARY=..\objs\nginx.exe
-    prove modsecurity*.t
-    ```
-
-NOTES
-
- * `TEST_NGINX_BINARY` requires path with backslashes. nginx won't work with path with slashes.
- * The tests generate nginx configuration and associated files (such as log files) on the temp directory indicated by the `TEMP` environment variable. nginx won't work if the path contains spaces or short path names with the `~`  character. You may need to set the `TEMP` environment variable to a path that respects these limitations (such as `C:\TEMP`).
 
 ## Miscellaneous
 

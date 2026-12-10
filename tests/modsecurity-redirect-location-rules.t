@@ -135,6 +135,21 @@ http {
             }
         }
 
+        # redirected to a location with modsecurity off: no new transaction,
+        # the first one goes on there with the rules of the first location
+        location /tooff/ {
+            modsecurity_rules '
+                SecRule RESPONSE_HEADERS:X-Debug "@streq on" "id:71,phase:3,deny,status:403"
+            ';
+            root %%TESTDIR%%;
+            try_files $uri /off/index?$args;
+        }
+
+        location /off/ {
+            modsecurity off;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
         location /same/ {
             try_files $uri /static/file;
         }
@@ -219,7 +234,7 @@ mkdir($t->testdir() . '/dir');
 $t->write_file('dir/index.php', '');
 
 $t->run();
-$t->plan(29);
+$t->plan(31);
 
 ###############################################################################
 
@@ -293,6 +308,14 @@ like(http_get('/nested/missing?q=ok'), qr/BACKEND \/app\/nested\/index\?q=ok/,
 	'try_files reaches nested location');
 like(http_get('/nested/missing?q=attack'), qr/^HTTP.* 403 /,
 	'phase 1, try_files, inherited rules');
+
+# modsecurity off where the request is redirected to: the first transaction
+# goes on there, and its phase 3 rules run
+
+like(http_get('/tooff/missing?q=ok'), qr/BACKEND \/off\/index\?q=ok/,
+	'modsecurity off target - served');
+like(http_get('/tooff/missing?debug=on'), qr/^HTTP.* 403 /,
+	'modsecurity off target - phase 3 of the first location');
 
 # what the first transaction matched without an intervention is logged
 

@@ -25,6 +25,9 @@ select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_v2 proxy auth_request/);
 
+plan(skip_all => 'no "http2" directive before nginx 1.25.1')
+	unless $t->has_version('1.25.1');
+
 $t->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -45,7 +48,8 @@ http {
     }
 
     server {
-        listen       127.0.0.1:8080 http2;
+        listen       127.0.0.1:8080;
+        http2 on;
         server_name  localhost;
 
         modsecurity on;
@@ -185,7 +189,7 @@ is($frame->{headers}->{':status'}, 403, "${method} request body limit process pa
 }
 
 TODO: {
-# https://github.com/SpiderLabs/ModSecurity-nginx/issues/163
+# https://github.com/owasp-modsecurity/ModSecurity-nginx/issues/163
 # https://github.com/nginx/nginx/commit/6c89d752c8ab3a3cc0832927484808b68153f8c4
 local $TODO = 'not yet' unless $t->has_version('1.19.3');
 

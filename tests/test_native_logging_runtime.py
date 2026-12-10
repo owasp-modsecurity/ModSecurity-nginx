@@ -53,6 +53,7 @@ typedef intptr_t ngx_int_t;
 typedef uintptr_t ngx_uint_t;
 typedef struct { size_t len; u_char *data; } ngx_str_t;
 typedef struct { int unused; } ngx_log_t;
+typedef struct { ngx_log_t *log; } ngx_http_modsecurity_msclog_t;
 typedef struct { int unused; } ngx_pool_t;
 typedef struct { int unused; } Transaction;
 typedef struct {
@@ -359,6 +360,8 @@ def program(pcre1: bool) -> str:
     else:
         source += "#define TEST_PCRE1 0\n" + PCRE2
     source += NATIVE
+    source += "\nstatic ngx_int_t\n" + function_definition(
+        logging, "ngx_http_modsecurity_log_transaction") + "\n"
     source += "\nstatic ngx_int_t\n" + function_definition(
         logging, "ngx_http_modsecurity_log_handler") + "\n"
     source += "\nstatic int\n" + function_definition(

@@ -94,6 +94,15 @@ jobs:
         run: |
           pip3 install conan==2.35.0 || exit /b
           conan profile detect --force
+      - name: "Prerequisites: Retry rate-limited Conan downloads"
+        shell: pwsh
+        run: |
+          # As in test.yml: Conan builds the dependencies without a prebuilt
+          # binary from source, and by default it gives up on a failed source
+          # download after 2 retries, 5 seconds apart.
+          $conf = Join-Path (conan config home) "global.conf"
+          Add-Content $conf "tools.files.download:retry=10"
+          Add-Content $conf "tools.files.download:retry_wait=30"
       - name: "4. Checkout nginx source code"
         run: |
           which cl nmake git conan

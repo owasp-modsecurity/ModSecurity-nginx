@@ -58,3 +58,10 @@ auto/configure \
     --add-module=objs/lib/ModSecurity-nginx
 
 nmake
+
+# nginx.exe starts only with libModSecurity.dll next to it, which the
+# Dockerfile copied to objs before
+if ! objs/nginx.exe -V 2>&1 | grep -F "built with OpenSSL ${OPENSSL_VERSION} "; then
+    echo "nginx was not built with OpenSSL ${OPENSSL_VERSION}" >&2
+    exit 1
+fi

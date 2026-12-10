@@ -140,9 +140,16 @@ WORKDIR ${MOD_SECURITY_DIR}
 # fetch submodules (bindings/python, others/libinjection, others/mbedtls,
 # test/test-cases/secrules-language-tests), recursively: the build needs
 # mbedtls' own tf-psa-crypto submodule; then set up the conan profile for the
-# MSVC compiler, build, and copy the DLL to objs
+# MSVC compiler, build, and copy the DLL to objs.
+# Conan builds the dependencies without a prebuilt binary from source. As in
+# test.yml, their source downloads retry 10 times, 30 seconds apart, instead
+# of Conan's default of 2 retries, 5 seconds apart.
 RUN git submodule update --init --recursive && `
-    C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat && conan profile detect --force && vcbuild.bat && `
+    C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat && conan profile detect --force && `
+    powershell -NoProfile -Command "$conf = Join-Path (conan config home) 'global.conf'; `
+        Add-Content $conf 'tools.files.download:retry=10'; `
+        Add-Content $conf 'tools.files.download:retry_wait=30'" && `
+    vcbuild.bat && `
     copy build\win32\build\Release\libModSecurity.dll ..\..
 
 # ModSecurity-nginx

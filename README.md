@@ -236,16 +236,20 @@ the 103 headers are not in the audit log.
   proxied server is trusted to send nothing in a 103 that the rules would
   block.
 
-When a location has both `early_hints` and `modsecurity on`, and
+When a location with a content handler (such as `proxy_pass` or
+`grpc_pass`) has both `early_hints` and `modsecurity on`, and
 `modsecurity_early_hints` is set at no level, nginx logs a warning once
 when it loads the configuration, naming the first such location and its
 server. `nginx -t` always shows it; on a reload it reaches the error log
 only if `error_log` is at level `warn` or more verbose. Set
 `modsecurity_early_hints drop` explicitly to silence it. The check sees
-only the configuration: it does not evaluate the `early_hints`
-conditions or check whether the location proxies at all, and it does not
-cover a request redirected into a `modsecurity off` location (see
-below).
+only the configuration. A location whose `early_hints` values are all a
+constant `0` or empty string has Early Hints off and is not warned
+about; a value with variables is not evaluated. A location whose
+handler never sends a 103 (one set by `fastcgi_pass`, for example) is
+warned about too. The check does not cover a request redirected into a
+`modsecurity off` location (see below), or a third-party module that
+sends Early Hints from a location without a content handler.
 
 The setting applies whenever the request has a ModSecurity transaction,
 so `drop` also drops the 103 under `SecRuleEngine DetectionOnly` and

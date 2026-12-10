@@ -37,6 +37,9 @@ static void *ngx_http_modsecurity_create_conf(ngx_conf_t *cf);
 static char *ngx_http_modsecurity_merge_conf(ngx_conf_t *cf, void *parent, void *child);
 static void ngx_http_modsecurity_cleanup_instance(void *data);
 static void ngx_http_modsecurity_cleanup_rules(void *data);
+#if (NGX_HTTP_MODSECURITY_EARLY_HINTS)
+static ngx_flag_t ngx_http_modsecurity_early_hints_off(ngx_array_t *predicates);
+#endif
 
 
 /*
@@ -861,6 +864,39 @@ ngx_http_modsecurity_create_conf(ngx_conf_t *cf)
 }
 
 
+#if (NGX_HTTP_MODSECURITY_EARLY_HINTS)
+
+/*
+ * nginx sends a 103 if any "early_hints" value is neither empty nor "0";
+ * a value without variables is known at configuration time
+ */
+
+static ngx_flag_t
+ngx_http_modsecurity_early_hints_off(ngx_array_t *predicates)
+{
+    ngx_uint_t                 i;
+    ngx_http_complex_value_t  *cv;
+
+    cv = predicates->elts;
+
+    for (i = 0; i < predicates->nelts; i++) {
+        if (cv[i].lengths != NULL) {
+            return 0;
+        }
+
+        if (cv[i].value.len != 0
+            && (cv[i].value.len != 1 || cv[i].value.data[0] != '0'))
+        {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+#endif
+
+
 static char *
 ngx_http_modsecurity_merge_conf(ngx_conf_t *cf, void *parent, void *child)
 {
@@ -910,11 +946,17 @@ ngx_http_modsecurity_merge_conf(ngx_conf_t *cf, void *parent, void *child)
                                                   ngx_http_modsecurity_module);
 
         /*
-         * only a location proxies (no *_pass at server level): the
-         * server{} level itself, with an empty name, sends no 103
+         * only the upstream module sends a 103, for proxy_pass and
+         * grpc_pass, which set the content handler while the
+         * configuration is parsed: a location without one (a container
+         * of nested locations, "return", static files) and the server{}
+         * level itself send no 103; other handlers, such as
+         * fastcgi_pass, still match, as the proxy handler is not
+         * visible here
          */
         if (eh_clcf->early_hints != NULL
-            && eh_clcf->name.len != 0
+            && eh_clcf->handler != NULL
+            && !ngx_http_modsecurity_early_hints_off(eh_clcf->early_hints)
             && mmcf->early_hints_drop_file == NULL)
         {
             cscf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module);

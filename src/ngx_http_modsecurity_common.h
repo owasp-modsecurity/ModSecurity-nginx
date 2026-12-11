@@ -97,9 +97,44 @@ typedef struct {
     unsigned waiting_more_body:1;
     unsigned body_requested:1;
     unsigned processed:1;
+    /*
+     * State of the native logging phase, msc_process_logging(), which
+     * ngx_http_modsecurity_log_handler() runs at most once per transaction:
+     *
+     *   logged  native_logging_failed
+     *     0       0                    not attempted yet
+     *     1       1                    attempt in progress, or it failed
+     *     1       0                    attempt completed successfully
+     *
+     * "logged" is set before the native call and never cleared, so neither a
+     * repeated call nor a call re-entering from libModSecurity runs the
+     * logging phase again. An attempt only counts as successful once
+     * msc_process_logging() has returned 1.
+     */
     unsigned logged:1;
+    unsigned native_logging_failed:1;
     unsigned intervention_triggered:1;
     unsigned request_body_processed:1;
+    /*
+     * Set by ngx_http_modsecurity_process_intervention() when the
+     * intervention it applied was a redirect, i.e. it installed the
+     * Location header. The header filter branches on this, not on
+     * r->headers_out.location, which the response may carry anyway.
+     */
+    unsigned intervention_redirect:1;
+    /*
+     * msc_process_response_body() ran: the response-body phase is a one-shot
+     * finalize, so later body filter invocations for the same transaction
+     * (a subrequest sharing the pool, or nginx re-entering the filter chain
+     * after a finalize) must not append to or re-process it.
+     */
+    unsigned response_body_processed:1;
+    /*
+     * The transaction was started by ngx_http_modsecurity_precontent_handler()
+     * because the access phase ended before the access phase handler ran
+     * ("satisfy any"); the precontent handler goes on with it.
+     */
+    unsigned access_fallback:1;
 } ngx_http_modsecurity_ctx_t;
 
 
@@ -168,5 +203,8 @@ ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r);
 
 /* ngx_http_modsecurity_access.c */
 ngx_int_t ngx_http_modsecurity_access_handler(ngx_http_request_t *r);
+#if defined(nginx_version) && nginx_version >= 1013004
+ngx_int_t ngx_http_modsecurity_precontent_handler(ngx_http_request_t *r);
+#endif
 
 #endif /* _NGX_HTTP_MODSECURITY_COMMON_H_INCLUDED_ */

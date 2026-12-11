@@ -118,9 +118,11 @@ jobs:
           fi
 
           # leave the branch, and its approved checks, alone when it already
-          # holds this update
-          if git fetch -q --depth=1 origin "refs/heads/${BRANCH}" 2> /dev/null \
-             && git diff --quiet FETCH_HEAD HEAD; then
+          # holds this update on top of the current base; a branch on an older
+          # base can conflict with it even with the same files, so rebuild it
+          if git fetch -q --depth=2 origin "refs/heads/${BRANCH}" 2> /dev/null \
+             && git diff --quiet FETCH_HEAD HEAD \
+             && [ "$(git rev-parse -q --verify 'FETCH_HEAD^')" = "$(git rev-parse HEAD^)" ]; then
             echo "${BRANCH} already holds this update"
           elif ! git push -f origin "HEAD:refs/heads/${BRANCH}"; then
             echo "::error::Could not push ${BRANCH}: no pull request opened or updated."

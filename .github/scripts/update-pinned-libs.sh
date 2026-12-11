@@ -140,10 +140,18 @@ for entry in "${pin_list[@]}"; do
     continue
   fi
 
-  sed -i -e "s/^${var}_VERSION=\"[0-9.]*\"$/${var}_VERSION=\"${latest}\"/" \
-         -e "s/^${var}_SHA256=\"[0-9a-f]*\"$/${var}_SHA256=\"${sha256}\"/" "$pins"
+  # one sed for both lines: it replaces the file only when it succeeds
+  if ! sed -i -e "s/^${var}_VERSION=\"[0-9.]*\"$/${var}_VERSION=\"${latest}\"/" \
+              -e "s/^${var}_SHA256=\"[0-9a-f]*\"$/${var}_SHA256=\"${sha256}\"/" "$pins"; then
+    echo "::error::could not write ${var} ${latest} to $pins"
+    failed=1
+    continue
+  fi
   echo "${var}: ${current} -> ${latest} (SHA-256 ${sha256})"
-  echo "- ${name} ${current} → ${latest} (https://github.com/${repo}/releases/tag/${tag})" >> "$changes"
+  if ! echo "- ${name} ${current} → ${latest} (https://github.com/${repo}/releases/tag/${tag})" >> "$changes"; then
+    echo "::error::could not write to $changes"
+    exit 1
+  fi
 done
 
 exit "$failed"

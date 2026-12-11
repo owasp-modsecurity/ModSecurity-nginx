@@ -91,8 +91,11 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$BRANCH"
-          git commit -q -a -m "$title" -m "$(cat "${RUNNER_TEMP}/changes.md")"
+          if ! git switch -c "$BRANCH" \
+             || ! git commit -q -a -m "$title" -m "$(cat "${RUNNER_TEMP}/changes.md")"; then
+            echo "::error::Could not commit the update to ${BRANCH}."
+            exit 1
+          fi
 
           # leave the branch, and its checks, alone when it already holds this update
           if git fetch -q --depth=1 origin "refs/heads/${BRANCH}" 2> /dev/null \

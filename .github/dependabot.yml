@@ -1,0 +1,17 @@
+# Dependabot opens a pull request when a GitHub Action that the workflows use
+# has a new version, one pull request for all of them. The PCRE2, zlib and
+# OpenSSL versions pinned in .github/scripts/resolve-nginx-ref.sh are not a
+# Dependabot ecosystem: .github/workflows/update-pinned-libs.yml updates them.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: ci

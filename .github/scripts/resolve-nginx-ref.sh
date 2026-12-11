@@ -11,6 +11,8 @@ set -euo pipefail
 # job, and the SHA-256 of each release tarball (fetch-nginx-libs.sh checks them).
 # When bumping a version, update its sum: it is the "digest" GitHub shows for
 # the release asset, and OpenSSL also publishes it as <tarball>.sha256.
+# update-pinned-libs.yml proposes newer releases once a week and rewrites the
+# NAME_VERSION="..." and NAME_SHA256="..." lines below: keep that format.
 PCRE2_VERSION="10.49"
 PCRE2_SHA256="929f0b20e62879252a15886b06c89f1edef61a363cbd5826fb041080a5e557ae"
 ZLIB_VERSION="1.4"

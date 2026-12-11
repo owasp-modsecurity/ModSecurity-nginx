@@ -1,0 +1,104 @@
+name: Update pinned libraries
+
+# Once a week, looks for newer PCRE2, zlib and OpenSSL releases than the
+# versions pinned in .github/scripts/resolve-nginx-ref.sh (the Windows jobs
+# and the pinned Linux job of test.yml build nginx with them) and opens a
+# pull request that updates the versions and their SHA-256 sums, or updates
+# the one already open. Dependabot keeps the GitHub Actions up to date
+# (.github/dependabot.yml).
+#
+# Opening the pull request needs "Allow GitHub Actions to create and approve
+# pull requests" in Settings > Actions > General. A pull request opened with
+# the job's GITHUB_TOKEN starts no pull_request workflows, so the job starts
+# test.yml on the update branch itself; its checks show on the pull request.
+# A pull request closed without merging is not opened again for the same
+# versions.
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"  # Mondays, 04:23 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+# Default: none
+permissions: {}
+
+jobs:
+  update:
+    name: Update the pinned PCRE2, zlib and OpenSSL versions
+    # Forks run it only when started by hand
+    if: github.repository == 'owasp-modsecurity/ModSecurity-nginx' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # push the update branch
+      pull-requests: write  # open or update the pull request
+      actions: write        # start test.yml on the update branch
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: bot/update-pinned-libs
+      # the branch the workflow runs on: the default branch when scheduled
+      BASE: ${{ github.ref_name }}
+    steps:
+      - name: Get ModSecurity-nginx source code
+        uses: actions/checkout@v7
+        with:
+          # the job pushes the update branch with these credentials
+          persist-credentials: true
+          fetch-depth: 1
+      - name: Look for newer releases
+        id: update
+        run: bash .github/scripts/update-pinned-libs.sh "${RUNNER_TEMP}/changes.md"
+      - name: Open or update the pull request
+        # also when one library failed, for the updates of the others
+        if: ${{ !cancelled() && steps.update.outcome != 'skipped' }}
+        run: |
+          if git diff --quiet; then
+            echo "The pinned libraries are up to date"
+            exit 0
+          fi
+          git diff
+
+          # e.g. "ci: update the pinned libraries to PCRE2 10.49, OpenSSL 3.5.10"
+          title="ci: update the pinned libraries to $(awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $2, $5 }' "${RUNNER_TEMP}/changes.md")"
+          if gh pr list --head "$BRANCH" --base "$BASE" --state closed --limit 100 --json title,mergedAt \
+             | jq -e --arg title "$title" 'any(.[]; .title == $title and .mergedAt == null)' > /dev/null; then
+            echo "::notice::A pull request for these versions was closed without merging: not opening it again"
+            exit 0
+          fi
+
+          body="${RUNNER_TEMP}/body.md"
+          {
+            echo "Newer releases of the libraries that the Windows jobs and the pinned Linux job build nginx with (\`.github/scripts/resolve-nginx-ref.sh\`):"
+            echo
+            cat "${RUNNER_TEMP}/changes.md"
+            echo
+            echo "Each SHA-256 sum is the digest GitHub shows for the release asset; the workflow downloaded the archive and checked it against that digest."
+            echo
+            echo "Opened by the [Update pinned libraries](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) workflow, which also started the Quality Assurance checks. The workflow rewrites \`${BRANCH}\` when it finds newer releases."
+          } > "$body"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -q -a -m "$title" -m "$(cat "${RUNNER_TEMP}/changes.md")"
+
+          # leave the branch, and its checks, alone when it already holds this update
+          if git fetch -q --depth=1 origin "refs/heads/${BRANCH}" 2> /dev/null \
+             && git diff --quiet FETCH_HEAD HEAD; then
+            echo "${BRANCH} already holds this update"
+          else
+            git push -f origin "HEAD:refs/heads/${BRANCH}"
+            gh workflow run test.yml --ref "$BRANCH"
+          fi
+
+          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${pr}" -f title="$title" -F body=@"$body" --jq .html_url
+          elif ! gh pr create --base "$BASE" --head "$BRANCH" --title "$title" --body-file "$body"; then
+            echo "::error::Could not open the pull request for ${BRANCH}. Allow GitHub Actions to create pull requests in Settings > Actions > General."
+            exit 1
+          fi

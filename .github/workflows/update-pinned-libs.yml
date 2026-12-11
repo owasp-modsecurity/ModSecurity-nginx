@@ -1,0 +1,144 @@
+name: Update pinned libraries
+
+# Once a week, looks for newer PCRE2, zlib and OpenSSL releases than the
+# versions pinned in .github/scripts/resolve-nginx-ref.sh (the Windows jobs
+# and the pinned Linux job of test.yml build nginx with them) and opens a
+# pull request that updates the versions and their SHA-256 sums, or updates
+# the one already open. Dependabot keeps the GitHub Actions up to date
+# (.github/dependabot.yml).
+#
+# Opening the pull request needs "Allow GitHub Actions to create and approve
+# pull requests" in Settings > Actions > General. GitHub creates the
+# pull_request runs of a pull request that the job's GITHUB_TOKEN opened or
+# updated in an approval-required state: a maintainer starts the Quality
+# Assurance checks with "Approve workflows to run" on the pull request.
+# A pull request closed without merging is not opened again for the same
+# versions.
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"  # Mondays, 04:23 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+# Default: none
+permissions: {}
+
+jobs:
+  update:
+    name: Update the pinned PCRE2, zlib and OpenSSL versions
+    # Only on branches; forks run it only when started by hand
+    if: >-
+      github.ref_type == 'branch' &&
+      (github.repository == 'owasp-modsecurity/ModSecurity-nginx' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # push the update branch
+      pull-requests: write  # open or update the pull request
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      # the branch the workflow runs on: the default branch when scheduled
+      BASE: ${{ github.ref_name }}
+      # one update branch per base branch, so that a run started on another
+      # branch leaves the pull request into the default branch alone
+      BRANCH: bot/update-pinned-libs/${{ github.ref_name }}
+    steps:
+      - name: Get ModSecurity-nginx source code
+        uses: actions/checkout@v7
+        with:
+          # the job pushes the update branch with these credentials
+          persist-credentials: true
+          fetch-depth: 1
+      - name: Look for newer releases
+        id: update
+        run: bash .github/scripts/update-pinned-libs.sh "${RUNNER_TEMP}/changes.md"
+      - name: Open or update the pull request
+        # also when one library failed, for the updates of the others
+        if: ${{ !cancelled() && steps.update.outcome != 'skipped' }}
+        run: |
+          # The calls below that can fail on their own (GitHub API, push)
+          # report it; any other failing command stops the step, named here.
+          trap 'echo "::error::Line ${LINENO}: \"${BASH_COMMAND}\" failed (exit status $?)"' ERR
+
+          if git diff --quiet; then
+            echo "The pinned libraries are up to date"
+            exit 0
+          fi
+          git diff
+          # The title and description come from the change list: every line
+          # must be well formed, and the listed new versions must be exactly
+          # the rewritten ones. (A failed command here leaves a list empty,
+          # which fails the check.)
+          rewritten=$(git diff -U0 | sed -n 's/^+[A-Z0-9]*_VERSION="\([0-9.]*\)"$/\1/p' | sort) || true
+          listed=$(sed -n 's/^- [A-Za-z0-9]* [0-9.]* → \([0-9.]*\) (https:\/\/github\.com\/[^ ]*)$/\1/p' "${RUNNER_TEMP}/changes.md" | sort) || true
+          lines=$(grep -c '' "${RUNNER_TEMP}/changes.md") || true
+          if [ -z "$listed" ] || [ "$rewritten" != "$listed" ] \
+             || [ "${lines:-0}" -ne "$(grep -c '' <<< "$listed")" ]; then
+            echo "::error::The change list (${listed//$'\n'/ }; ${lines:-0} lines) does not match the rewritten pins (${rewritten//$'\n'/ }): not committing."
+            exit 1
+          fi
+
+          # e.g. "ci: update the pinned libraries to PCRE2 10.49, OpenSSL 3.5.10"
+          title="ci: update the pinned libraries to $(awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $2, $5 }' "${RUNNER_TEMP}/changes.md")"
+          if ! closed=$(gh pr list --head "$BRANCH" --base "$BASE" --state closed --limit 100 --json title,mergedAt); then
+            echo "::error::Could not look up the closed pull requests for ${BRANCH}."
+            exit 1
+          fi
+          if jq -e --arg title "$title" 'any(.[]; .title == $title and .mergedAt == null)' <<< "$closed" > /dev/null; then
+            echo "::notice::A pull request for these versions was closed without merging: not opening it again"
+            exit 0
+          fi
+
+          body="${RUNNER_TEMP}/body.md"
+          # "|| ...", not "if ! { ... } > file": bash does not negate the
+          # status of a group whose redirection fails
+          {
+            echo "Newer releases of the libraries that the Windows jobs and the pinned Linux job build nginx with (\`.github/scripts/resolve-nginx-ref.sh\`):"
+            echo
+            cat "${RUNNER_TEMP}/changes.md"
+            echo
+            echo "Each SHA-256 sum is the digest GitHub shows for the release asset; the workflow downloaded the archive and checked it against that digest."
+            echo
+            echo "Opened by the [Update pinned libraries](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) workflow. GitHub holds the Quality Assurance checks of a pull request opened by GitHub Actions until a maintainer selects **Approve workflows to run**. The workflow rewrites \`${BRANCH}\` when it finds newer releases."
+          } > "$body" || {
+            echo "::error::Could not write the pull request description to ${body}."
+            exit 1
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git switch -c "$BRANCH" \
+             || ! git commit -q -a -m "$title" -m "$(cat "${RUNNER_TEMP}/changes.md")"; then
+            echo "::error::Could not commit the update to ${BRANCH}."
+            exit 1
+          fi
+
+          # leave the branch, and its approved checks, alone when it already
+          # holds this update on top of the current base; a branch on an older
+          # base can conflict with it even with the same files, so rebuild it
+          if git fetch -q --depth=2 origin "refs/heads/${BRANCH}" 2> /dev/null \
+             && git diff --quiet FETCH_HEAD HEAD \
+             && [ "$(git rev-parse -q --verify 'FETCH_HEAD^')" = "$(git rev-parse HEAD^)" ]; then
+            echo "${BRANCH} already holds this update"
+          elif ! git push -f origin "HEAD:refs/heads/${BRANCH}"; then
+            echo "::error::Could not push ${BRANCH}: no pull request opened or updated."
+            exit 1
+          fi
+
+          if ! pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty'); then
+            echo "::error::Could not look up the open pull request for ${BRANCH}."
+            exit 1
+          fi
+          if [ -n "$pr" ]; then
+            if ! gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${pr}" -f title="$title" -F body=@"$body" --jq .html_url; then
+              echo "::error::Could not update the title and description of pull request #${pr}."
+              exit 1
+            fi
+          elif ! gh pr create --base "$BASE" --head "$BRANCH" --title "$title" --body-file "$body"; then
+            echo "::error::Could not open the pull request for ${BRANCH}. Allow GitHub Actions to create pull requests in Settings > Actions > General."
+            exit 1
+          fi

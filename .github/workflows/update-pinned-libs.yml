@@ -61,11 +61,19 @@ jobs:
         # also when one library failed, for the updates of the others
         if: ${{ !cancelled() && steps.update.outcome != 'skipped' }}
         run: |
+          # The calls below that can fail on their own (GitHub API, push)
+          # report it; any other failing command stops the step, named here.
+          trap 'echo "::error::Line ${LINENO}: \"${BASH_COMMAND}\" failed (exit status $?)"' ERR
+
           if git diff --quiet; then
             echo "The pinned libraries are up to date"
             exit 0
           fi
           git diff
+          if [ ! -s "${RUNNER_TEMP}/changes.md" ]; then
+            echo "::error::update-pinned-libs.sh changed files but listed no update."
+            exit 1
+          fi
 
           # e.g. "ci: update the pinned libraries to PCRE2 10.49, OpenSSL 3.5.10"
           title="ci: update the pinned libraries to $(awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $2, $5 }' "${RUNNER_TEMP}/changes.md")"
@@ -79,6 +87,8 @@ jobs:
           fi
 
           body="${RUNNER_TEMP}/body.md"
+          # "|| ...", not "if ! { ... } > file": bash does not negate the
+          # status of a group whose redirection fails
           {
             echo "Newer releases of the libraries that the Windows jobs and the pinned Linux job build nginx with (\`.github/scripts/resolve-nginx-ref.sh\`):"
             echo
@@ -87,7 +97,10 @@ jobs:
             echo "Each SHA-256 sum is the digest GitHub shows for the release asset; the workflow downloaded the archive and checked it against that digest."
             echo
             echo "Opened by the [Update pinned libraries](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) workflow, which also started the Quality Assurance checks. The workflow rewrites \`${BRANCH}\` when it finds newer releases."
-          } > "$body"
+          } > "$body" || {
+            echo "::error::Could not write the pull request description to ${body}."
+            exit 1
+          }
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

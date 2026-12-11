@@ -12,7 +12,10 @@
 # updated, and the script exits 1 at the end.
 #
 # Needs gh (GH_TOKEN in CI), curl, tar and sha256sum.
-set -euo pipefail
+set -Eeuo pipefail
+# The checks for each library handle their own failures (see below). Any other
+# failing command stops the script, named in an error annotation.
+trap 'echo "::error::update-pinned-libs.sh line ${LINENO}: \"${BASH_COMMAND}\" failed (exit status $?)"' ERR
 
 if [[ "$#" -ne 1 ]]; then
   echo "usage: $0 <changes file>" >&2
@@ -50,7 +53,7 @@ release_tags() {
       rm -f "$list.part"
       return 1
     fi
-    mv "$list.part" "$list"
+    mv "$list.part" "$list" || return 1
   fi
   cat "$list"
 }
@@ -133,7 +136,7 @@ for entry in "${pin_list[@]}"; do
   if ! top=$(tar -tzf "$work/$archive" | cut -d/ -f1 | sort -u); then
     top="no readable tar.gz"
   fi
-  rm -f "$work/$archive"
+  rm -f "$work/$archive" || true  # the EXIT trap removes it otherwise
   if [[ "$top" != "${archive_prefix}${latest}" ]]; then
     echo "::error::$archive does not hold only ${archive_prefix}${latest}/ (found: ${top//$'\n'/ })"
     failed=1

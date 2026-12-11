@@ -69,8 +69,11 @@ jobs:
 
           # e.g. "ci: update the pinned libraries to PCRE2 10.49, OpenSSL 3.5.10"
           title="ci: update the pinned libraries to $(awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $2, $5 }' "${RUNNER_TEMP}/changes.md")"
-          if gh pr list --head "$BRANCH" --base "$BASE" --state closed --limit 100 --json title,mergedAt \
-             | jq -e --arg title "$title" 'any(.[]; .title == $title and .mergedAt == null)' > /dev/null; then
+          if ! closed=$(gh pr list --head "$BRANCH" --base "$BASE" --state closed --limit 100 --json title,mergedAt); then
+            echo "::error::Could not look up the closed pull requests for ${BRANCH}."
+            exit 1
+          fi
+          if jq -e --arg title "$title" 'any(.[]; .title == $title and .mergedAt == null)' <<< "$closed" > /dev/null; then
             echo "::notice::A pull request for these versions was closed without merging: not opening it again"
             exit 0
           fi
@@ -97,7 +100,10 @@ jobs:
             echo "${BRANCH} already holds this update"
             head=$(git rev-parse FETCH_HEAD)
           else
-            git push -f origin "HEAD:refs/heads/${BRANCH}"
+            if ! git push -f origin "HEAD:refs/heads/${BRANCH}"; then
+              echo "::error::Could not push ${BRANCH}: no pull request opened or updated."
+              exit 1
+            fi
             head=$(git rev-parse HEAD)
           fi
           # start the checks unless test.yml already ran for the branch head,

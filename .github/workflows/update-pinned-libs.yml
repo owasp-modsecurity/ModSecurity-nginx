@@ -107,16 +107,27 @@ jobs:
             echo "::warning::could not look up the test.yml runs for ${head}: starting them"
             runs=0
           fi
+          # a failure to start them still opens or updates the pull request,
+          # and fails the job at the end; the next run starts them
+          status=0
           if [[ "$runs" =~ ^[1-9][0-9]*$ ]]; then
             echo "test.yml already ran for ${head}"
-          else
-            gh workflow run test.yml --ref "$BRANCH"
+          elif ! gh workflow run test.yml --ref "$BRANCH"; then
+            echo "::error::Could not start test.yml on ${BRANCH}: start it by hand or wait for the next run."
+            status=1
           fi
 
-          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty')
+          if ! pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty'); then
+            echo "::error::Could not look up the open pull request for ${BRANCH}."
+            exit 1
+          fi
           if [ -n "$pr" ]; then
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${pr}" -f title="$title" -F body=@"$body" --jq .html_url
+            if ! gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${pr}" -f title="$title" -F body=@"$body" --jq .html_url; then
+              echo "::error::Could not update the title and description of pull request #${pr}."
+              exit 1
+            fi
           elif ! gh pr create --base "$BASE" --head "$BRANCH" --title "$title" --body-file "$body"; then
             echo "::error::Could not open the pull request for ${BRANCH}. Allow GitHub Actions to create pull requests in Settings > Actions > General."
             exit 1
           fi
+          exit "$status"

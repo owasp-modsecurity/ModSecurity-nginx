@@ -8,10 +8,10 @@ name: Update pinned libraries
 # (.github/dependabot.yml).
 #
 # Opening the pull request needs "Allow GitHub Actions to create and approve
-# pull requests" in Settings > Actions > General. A pull request opened with
-# the job's GITHUB_TOKEN starts no pull_request workflows, so the job starts
-# test.yml on the update branch itself when the branch head has no run of it
-# yet; its checks show on the pull request.
+# pull requests" in Settings > Actions > General. GitHub creates the
+# pull_request runs of a pull request that the job's GITHUB_TOKEN opened or
+# updated in an approval-required state: a maintainer starts the Quality
+# Assurance checks with "Approve workflows to run" on the pull request.
 # A pull request closed without merging is not opened again for the same
 # versions.
 
@@ -38,7 +38,6 @@ jobs:
     permissions:
       contents: write       # push the update branch
       pull-requests: write  # open or update the pull request
-      actions: write        # start test.yml on the update branch
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -104,7 +103,7 @@ jobs:
             echo
             echo "Each SHA-256 sum is the digest GitHub shows for the release asset; the workflow downloaded the archive and checked it against that digest."
             echo
-            echo "Opened by the [Update pinned libraries](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) workflow, which also started the Quality Assurance checks. The workflow rewrites \`${BRANCH}\` when it finds newer releases."
+            echo "Opened by the [Update pinned libraries](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) workflow. GitHub holds the Quality Assurance checks of a pull request opened by GitHub Actions until a maintainer selects **Approve workflows to run**. The workflow rewrites \`${BRANCH}\` when it finds newer releases."
           } > "$body" || {
             echo "::error::Could not write the pull request description to ${body}."
             exit 1
@@ -118,33 +117,14 @@ jobs:
             exit 1
           fi
 
-          # leave the branch, and its checks, alone when it already holds this update
+          # leave the branch, and its approved checks, alone when it already
+          # holds this update
           if git fetch -q --depth=1 origin "refs/heads/${BRANCH}" 2> /dev/null \
              && git diff --quiet FETCH_HEAD HEAD; then
             echo "${BRANCH} already holds this update"
-            head=$(git rev-parse FETCH_HEAD)
-          else
-            if ! git push -f origin "HEAD:refs/heads/${BRANCH}"; then
-              echo "::error::Could not push ${BRANCH}: no pull request opened or updated."
-              exit 1
-            fi
-            head=$(git rev-parse HEAD)
-          fi
-          # start the checks unless test.yml already ran for the branch head,
-          # also when an earlier run pushed the branch but failed to start them
-          # (when the lookup fails, an extra run is better than none)
-          if ! runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/test.yml/runs?head_sha=${head}&per_page=1" --jq .total_count); then
-            echo "::warning::could not look up the test.yml runs for ${head}: starting them"
-            runs=0
-          fi
-          # a failure to start them still opens or updates the pull request,
-          # and fails the job at the end; the next run starts them
-          status=0
-          if [[ "$runs" =~ ^[1-9][0-9]*$ ]]; then
-            echo "test.yml already ran for ${head}"
-          elif ! gh workflow run test.yml --ref "$BRANCH"; then
-            echo "::error::Could not start test.yml on ${BRANCH}: start it by hand or wait for the next run."
-            status=1
+          elif ! git push -f origin "HEAD:refs/heads/${BRANCH}"; then
+            echo "::error::Could not push ${BRANCH}: no pull request opened or updated."
+            exit 1
           fi
 
           if ! pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty'); then
@@ -160,4 +140,3 @@ jobs:
             echo "::error::Could not open the pull request for ${BRANCH}. Allow GitHub Actions to create pull requests in Settings > Actions > General."
             exit 1
           fi
-          exit "$status"

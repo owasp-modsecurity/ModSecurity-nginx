@@ -102,11 +102,15 @@ jobs:
           fi
           # start the checks unless test.yml already ran for the branch head,
           # also when an earlier run pushed the branch but failed to start them
-          runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/test.yml/runs?head_sha=${head}&per_page=1" --jq .total_count)
-          if [ "$runs" -eq 0 ]; then
-            gh workflow run test.yml --ref "$BRANCH"
-          else
+          # (when the lookup fails, an extra run is better than none)
+          if ! runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/test.yml/runs?head_sha=${head}&per_page=1" --jq .total_count); then
+            echo "::warning::could not look up the test.yml runs for ${head}: starting them"
+            runs=0
+          fi
+          if [[ "$runs" =~ ^[1-9][0-9]*$ ]]; then
             echo "test.yml already ran for ${head}"
+          else
+            gh workflow run test.yml --ref "$BRANCH"
           fi
 
           pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty')

@@ -66,6 +66,14 @@ set_pin() {
          -e "s/^${var}_SHA256=\"[0-9a-f]*\"$/${var}_SHA256=\"${sha256}\"/" "$pins"
 }
 
+# Appends line $1 to the change list. It writes a copy and renames it over the
+# list, so that a failed or partial write leaves the list as it was.
+append_change() {
+  cp "$changes" "$changes.part" \
+    && printf '%s\n' "$1" >> "$changes.part" \
+    && mv "$changes.part" "$changes"
+}
+
 failed=0
 for entry in "${pin_list[@]}"; do
   read -r var repo tag_prefix archive_prefix name track <<< "$entry"
@@ -159,9 +167,10 @@ for entry in "${pin_list[@]}"; do
   fi
   # a pin update that is not in the list would be committed without a word
   # in the pull request: restore the pin when the list cannot be written
-  if ! echo "- ${name} ${current} → ${latest} (https://github.com/${repo}/releases/tag/${tag})" >> "$changes"; then
+  if ! append_change "- ${name} ${current} → ${latest} (https://github.com/${repo}/releases/tag/${tag})"; then
     echo "::error::could not write to $changes: ${var} stays ${current}"
     failed=1
+    rm -f "$changes.part" || true
     if ! set_pin "$var" "$current" "$current_sha256"; then
       echo "::error::could not restore ${var} ${current} in $pins"
       exit 1

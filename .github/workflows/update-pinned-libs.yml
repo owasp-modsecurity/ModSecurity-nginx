@@ -10,7 +10,8 @@ name: Update pinned libraries
 # Opening the pull request needs "Allow GitHub Actions to create and approve
 # pull requests" in Settings > Actions > General. A pull request opened with
 # the job's GITHUB_TOKEN starts no pull_request workflows, so the job starts
-# test.yml on the update branch itself; its checks show on the pull request.
+# test.yml on the update branch itself when the branch head has no run of it
+# yet; its checks show on the pull request.
 # A pull request closed without merging is not opened again for the same
 # versions.
 
@@ -29,8 +30,10 @@ permissions: {}
 jobs:
   update:
     name: Update the pinned PCRE2, zlib and OpenSSL versions
-    # Forks run it only when started by hand
-    if: github.repository == 'owasp-modsecurity/ModSecurity-nginx' || github.event_name == 'workflow_dispatch'
+    # Only on branches; forks run it only when started by hand
+    if: >-
+      github.ref_type == 'branch' &&
+      (github.repository == 'owasp-modsecurity/ModSecurity-nginx' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: write       # push the update branch
@@ -39,9 +42,11 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      BRANCH: bot/update-pinned-libs
       # the branch the workflow runs on: the default branch when scheduled
       BASE: ${{ github.ref_name }}
+      # one update branch per base branch, so that a run started on another
+      # branch leaves the pull request into the default branch alone
+      BRANCH: bot/update-pinned-libs/${{ github.ref_name }}
     steps:
       - name: Get ModSecurity-nginx source code
         uses: actions/checkout@v7
@@ -90,9 +95,18 @@ jobs:
           if git fetch -q --depth=1 origin "refs/heads/${BRANCH}" 2> /dev/null \
              && git diff --quiet FETCH_HEAD HEAD; then
             echo "${BRANCH} already holds this update"
+            head=$(git rev-parse FETCH_HEAD)
           else
             git push -f origin "HEAD:refs/heads/${BRANCH}"
+            head=$(git rev-parse HEAD)
+          fi
+          # start the checks unless test.yml already ran for the branch head,
+          # also when an earlier run pushed the branch but failed to start them
+          runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/test.yml/runs?head_sha=${head}&per_page=1" --jq .total_count)
+          if [ "$runs" -eq 0 ]; then
             gh workflow run test.yml --ref "$BRANCH"
+          else
+            echo "test.yml already ran for ${head}"
           fi
 
           pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty')

@@ -70,8 +70,12 @@ jobs:
             exit 0
           fi
           git diff
-          if [ ! -s "${RUNNER_TEMP}/changes.md" ]; then
-            echo "::error::update-pinned-libs.sh changed files but listed no update."
+          # there must be listed updates, and every rewritten pin must be
+          # listed, or the title and description would leave it out
+          changed=$(git diff -U0 | grep -c '^+[A-Z0-9]*_VERSION="') || true
+          listed=$(grep -c '^- ' "${RUNNER_TEMP}/changes.md") || true
+          if [ "${listed:-0}" -eq 0 ] || [ "${changed:-0}" -ne "${listed:-0}" ]; then
+            echo "::error::update-pinned-libs.sh rewrote ${changed:-0} pins but listed ${listed:-0}: not committing."
             exit 1
           fi
 

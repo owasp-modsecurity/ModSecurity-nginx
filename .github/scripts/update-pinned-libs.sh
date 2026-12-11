@@ -58,13 +58,22 @@ release_tags() {
   cat "$list"
 }
 
+# Sets ${1}_VERSION to $2 and ${1}_SHA256 to $3 in resolve-nginx-ref.sh. One
+# sed for both lines: it replaces the file only when it succeeds.
+set_pin() {
+  local var="$1" version="$2" sha256="$3"
+  sed -i -e "s/^${var}_VERSION=\"[0-9.]*\"$/${var}_VERSION=\"${version}\"/" \
+         -e "s/^${var}_SHA256=\"[0-9a-f]*\"$/${var}_SHA256=\"${sha256}\"/" "$pins"
+}
+
 failed=0
 for entry in "${pin_list[@]}"; do
   read -r var repo tag_prefix archive_prefix name track <<< "$entry"
 
+  # (two lines of one name give two lines here, which the checks reject)
   current=$(sed -n "s/^${var}_VERSION=\"\([0-9.]*\)\"$/\1/p" "$pins")
-  if [[ ! "$current" =~ ^[0-9]+(\.[0-9]+)+$ ]] \
-     || [[ "$(grep -c "^${var}_SHA256=\"[0-9a-f]\{64\}\"$" "$pins")" -ne 1 ]]; then
+  current_sha256=$(sed -n "s/^${var}_SHA256=\"\([0-9a-f]*\)\"$/\1/p" "$pins")
+  if [[ ! "$current" =~ ^[0-9]+(\.[0-9]+)+$ || ! "$current_sha256" =~ ^[0-9a-f]{64}$ ]]; then
     echo "::error::$pins has no single ${var}_VERSION and ${var}_SHA256 line"
     failed=1
     continue
@@ -143,18 +152,23 @@ for entry in "${pin_list[@]}"; do
     continue
   fi
 
-  # one sed for both lines: it replaces the file only when it succeeds
-  if ! sed -i -e "s/^${var}_VERSION=\"[0-9.]*\"$/${var}_VERSION=\"${latest}\"/" \
-              -e "s/^${var}_SHA256=\"[0-9a-f]*\"$/${var}_SHA256=\"${sha256}\"/" "$pins"; then
+  if ! set_pin "$var" "$latest" "$sha256"; then
     echo "::error::could not write ${var} ${latest} to $pins"
     failed=1
     continue
   fi
-  echo "${var}: ${current} -> ${latest} (SHA-256 ${sha256})"
+  # a pin update that is not in the list would be committed without a word
+  # in the pull request: restore the pin when the list cannot be written
   if ! echo "- ${name} ${current} → ${latest} (https://github.com/${repo}/releases/tag/${tag})" >> "$changes"; then
-    echo "::error::could not write to $changes"
-    exit 1
+    echo "::error::could not write to $changes: ${var} stays ${current}"
+    failed=1
+    if ! set_pin "$var" "$current" "$current_sha256"; then
+      echo "::error::could not restore ${var} ${current} in $pins"
+      exit 1
+    fi
+    continue
   fi
+  echo "${var}: ${current} -> ${latest} (SHA-256 ${sha256})"
 done
 
 exit "$failed"

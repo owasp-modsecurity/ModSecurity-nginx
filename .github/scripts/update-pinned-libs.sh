@@ -40,13 +40,17 @@ pin_list=(
 )
 
 # Prints the release tags of repository $1, without drafts and pre-releases.
-# Each repository is asked once.
+# Each repository is asked once; returns 1 when the GitHub API fails.
 release_tags() {
   local repository="$1"
   local list="$work/${repository//\//_}.tags"
   if [[ ! -f "$list" ]]; then
-    gh api --paginate "repos/${repository}/releases?per_page=100" \
-      --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' > "$list"
+    if ! gh api --paginate "repos/${repository}/releases?per_page=100" \
+         --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' > "$list.part"; then
+      rm -f "$list.part"
+      return 1
+    fi
+    mv "$list.part" "$list"
   fi
   cat "$list"
 }
@@ -74,8 +78,15 @@ for entry in "${pin_list[@]}"; do
       ;;
   esac
 
+  # The checks below report a failure (GitHub API, download, archive) and
+  # go on with the next library, instead of stopping the script (set -e).
+  if ! tags=$(release_tags "$repo"); then
+    echo "::error::could not list the releases of ${repo}"
+    failed=1
+    continue
+  fi
   # versions from tags like pcre2-10.49, v1.4 or openssl-4.1.1 in the series
-  latest=$(release_tags "$repo" \
+  latest=$(printf '%s\n' "$tags" \
     | sed -n "s/^${tag_prefix}\([0-9]\{1,\}\(\.[0-9]\{1,\}\)\{1,\}\)$/\1/p" \
     | awk -v s="$series" 's == "" || index($0, s) == 1' \
     | sort -V | tail -n 1)
@@ -92,8 +103,12 @@ for entry in "${pin_list[@]}"; do
 
   tag="${tag_prefix}${latest}"
   archive="${archive_prefix}${latest}.tar.gz"
-  digest=$(gh api "repos/${repo}/releases/tags/${tag}" \
-    --jq ".assets[] | select(.name == \"${archive}\") | .digest // empty")
+  if ! digest=$(gh api "repos/${repo}/releases/tags/${tag}" \
+                 --jq ".assets[] | select(.name == \"${archive}\") | .digest // empty"); then
+    echo "::error::could not read release ${tag} of ${repo}"
+    failed=1
+    continue
+  fi
   sha256="${digest#sha256:}"
   if [[ "$digest" != "sha256:${sha256}" || ! "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
     echo "::error::release ${tag} of ${repo} has no ${archive} with a SHA-256 digest"
@@ -115,7 +130,9 @@ for entry in "${pin_list[@]}"; do
     failed=1
     continue
   fi
-  top=$(tar -tzf "$work/$archive" | cut -d/ -f1 | sort -u)
+  if ! top=$(tar -tzf "$work/$archive" | cut -d/ -f1 | sort -u); then
+    top="no readable tar.gz"
+  fi
   rm -f "$work/$archive"
   if [[ "$top" != "${archive_prefix}${latest}" ]]; then
     echo "::error::$archive does not hold only ${archive_prefix}${latest}/ (found: ${top//$'\n'/ })"

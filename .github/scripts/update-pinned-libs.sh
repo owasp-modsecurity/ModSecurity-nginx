@@ -42,9 +42,10 @@ pin_list=(
 # Prints the release tags of repository $1, without drafts and pre-releases.
 # Each repository is asked once.
 release_tags() {
-  local list="$work/${1//\//_}.tags"
+  local repository="$1"
+  local list="$work/${repository//\//_}.tags"
   if [[ ! -f "$list" ]]; then
-    gh api --paginate "repos/$1/releases?per_page=100" \
+    gh api --paginate "repos/${repository}/releases?per_page=100" \
       --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' > "$list"
   fi
   cat "$list"
@@ -66,6 +67,11 @@ for entry in "${pin_list[@]}"; do
     any)   series="" ;;
     major) series="${current%%.*}." ;;
     minor) series="${current%.*}." ;;
+    *)
+      echo "::error::unknown update track \"${track}\" for ${var}"
+      failed=1
+      continue
+      ;;
   esac
 
   # versions from tags like pcre2-10.49, v1.4 or openssl-4.1.1 in the series
@@ -95,9 +101,11 @@ for entry in "${pin_list[@]}"; do
     continue
   fi
 
-  # the URL fetch-nginx-libs.sh downloads from
+  # the URL fetch-nginx-libs.sh downloads from; GitHub redirects release
+  # downloads to its asset host, over HTTPS only
   url="https://github.com/${repo}/releases/download/${tag}/${archive}"
-  if ! curl -fsSL --retry 3 --retry-all-errors -o "$work/$archive" "$url"; then
+  if ! curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
+       -o "$work/$archive" "$url"; then
     echo "::error::failed to download $url"
     failed=1
     continue

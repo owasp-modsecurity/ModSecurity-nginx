@@ -26,10 +26,6 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 
-#ifdef _MSC_VER
-#define strdup _strdup
-#endif
-
 static ngx_int_t ngx_http_modsecurity_init(ngx_conf_t *cf);
 static void *ngx_http_modsecurity_create_main_conf(ngx_conf_t *cf);
 static char *ngx_http_modsecurity_init_main_conf(ngx_conf_t *cf, void *conf);
@@ -116,6 +112,55 @@ ngx_http_modsecurity_pcre_malloc_done(ngx_pool_t *old_pool)
 #endif
 
 /*
+ * Release the error message handed out by msc_rules_add(), msc_rules_add_file(),
+ * msc_rules_add_remote() and msc_rules_merge(). libmodsecurity allocates it with
+ * strdup() and transfers the ownership to the caller; msc_rules_error_cleanup()
+ * is the documented release call, available since libmodsecurity v3.0.13.
+ */
+static ngx_inline void
+ngx_http_modsecurity_rules_error_free(const char *error)
+{
+    if (error == NULL) {
+        return;
+    }
+#if defined(MODSECURITY_CHECK_VERSION)
+#if MODSECURITY_VERSION_NUM >= 30130100
+    msc_rules_error_cleanup(error);
+#else
+    free((void *) error);
+#endif
+#else
+    free((void *) error);
+#endif
+}
+
+/*
+ * Copy a libmodsecurity error message into cf->pool, NUL-terminated as
+ * ngx_conf_handler() prints it with "%s", and release the original.
+ */
+static char *
+ngx_http_modsecurity_rules_error(ngx_conf_t *cf, const char *error)
+{
+    size_t   len;
+    u_char  *rv;
+
+    if (error == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    len = ngx_strlen(error);
+    rv = ngx_pnalloc(cf->pool, len + 1);
+
+    if (rv != NULL) {
+        ngx_cpystrn(rv, (u_char *) error, len + 1);
+    }
+
+    ngx_http_modsecurity_rules_error_free(error);
+
+    return rv != NULL ? (char *) rv : NGX_CONF_ERROR;
+}
+
+/*
  * ngx_string's are not null-terminated in common case, so we need to convert
  * them into null-terminated ones before passing to ModSecurity
  */
@@ -140,64 +185,78 @@ ngx_inline char *ngx_str_to_char(ngx_str_t a, ngx_pool_t *p)
 }
 
 
+/*
+ * Applies the intervention libModSecurity holds for the transaction.
+ *
+ * Returns 0 when there is nothing to do, or the HTTP status to finalize the
+ * request with: the status of the rule, or 500 when the intervention cannot
+ * be processed.  Once the response header is sent neither can be applied,
+ * and NGX_ERROR is returned instead.  A negative value therefore means
+ * r->header_sent is set.
+ */
 int
 ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_request_t *r, ngx_int_t early_log)
 {
-    char *log = NULL;
-    ModSecurityIntervention intervention;
-    intervention.status = 200;
-    intervention.url = NULL;
-    intervention.log = NULL;
-    intervention.disruptive = 0;
-    ngx_http_modsecurity_ctx_t *ctx = NULL;
+    int                           rc;
+    int                           status;
+    size_t                        len;
+    u_char                       *url;
+    ngx_table_elt_t              *location;
+    ngx_http_modsecurity_ctx_t   *ctx;
     ngx_http_modsecurity_conf_t  *mcf;
+    ModSecurityIntervention       intervention;
 
     dd("processing intervention");
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
-    if (ctx == NULL)
-    {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
-
-    /* reflects only the intervention applied by this call */
-    ctx->intervention_redirect = 0;
-
-    if (msc_intervention(transaction, &intervention) == 0) {
-        dd("nothing to do");
-        return 0;
-    }
-
     mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
-    if (mcf == NULL) {
-        if (intervention.log != NULL) {
-            free(intervention.log);
-        }
-        if (intervention.url != NULL) {
-            free(intervention.url);
-        }
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+
+    if (ctx != NULL) {
+        /* Set only when this call installs a redirect. */
+        ctx->intervention_redirect = 0;
+    }
+
+    if (ctx == NULL || mcf == NULL || transaction == NULL) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ModSecurity: no context, configuration or "
+                      "transaction to process the intervention");
+        return r->header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    /*
+     * msc_intervention() writes to the structure only when it returns 1.
+     * Up to libModSecurity 3.0.12 it returns the "disruptive" field it was
+     * given and sets "url" and "log" only when the rule has them, so every
+     * field starts with the value libModSecurity resets it to.
+     */
+    ngx_memzero(&intervention, sizeof(ModSecurityIntervention));
+    intervention.status = 200;
+
+    rc = msc_intervention(transaction, &intervention);
+
+    if (rc != 0 && rc != 1) {
+        /* libModSecurity returns a C++ bool here, 0 or 1 */
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ModSecurity: invalid intervention result %d", rc);
+        status = r->header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
+        goto done;
+    }
+
+    if (rc == 0 || !intervention.disruptive) {
+        dd("nothing to do");
+        status = 0;
+        goto done;
     }
 
     // logging to nginx error log can be disable by setting `modsecurity_use_error_log` to off
     if (mcf->use_error_log) {
-        log = intervention.log;
-        if (intervention.log == NULL) {
-          log = "(no log message was specified)";
-        }
-        ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0, "%s", log);
-    }
-
-    if (intervention.log != NULL) {
-        free(intervention.log);
+        ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0, "%s",
+                      intervention.log != NULL
+                      ? intervention.log : "(no log message was specified)");
     }
 
     if (intervention.url != NULL)
     {
-        u_char           *url;
-        size_t            len;
-        ngx_table_elt_t  *location;
-
         dd("intervention -- redirecting to: %s with status code: %d", intervention.url, intervention.status);
 
         /*
@@ -212,32 +271,34 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
          */
         if (strpbrk(intervention.url, "\r\n") != NULL)
         {
-            ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
-                "ModSecurity: the redirect URL contains CR or LF, not redirecting");
-            free(intervention.url);
-            return r->header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
+            if (mcf->use_error_log) {
+                ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
+                    "ModSecurity: the redirect URL contains CR or LF, not redirecting");
+            }
+            status = r->header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
+            goto done;
         }
 
         if (r->header_sent)
         {
             dd("Headers are already sent. Cannot perform the redirection at this point.");
-            free(intervention.url);
-            return -1;
+            status = NGX_ERROR;
+            goto done;
         }
 
         /*
-         * libmodsecurity hands over a malloc()'d URL. The Location header
-         * lives as long as the request, so copy the URL into the request
-         * pool and free the original, as intervention.log above.
+         * intervention.url is freed below, but the header is sent later:
+         * give the header a copy from the request pool.
          */
         len = ngx_strlen(intervention.url);
+
         url = ngx_pnalloc(r->pool, len);
         if (url == NULL) {
-            free(intervention.url);
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            status = NGX_HTTP_INTERNAL_SERVER_ERROR;
+            goto done;
         }
+
         ngx_memcpy(url, intervention.url, len);
-        free(intervention.url);
 
         /**
          * Not sure if it sane to do this indepent of the phase
@@ -250,19 +311,22 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
          * that location->hash should be set to 1.
          *
          */
-        ngx_http_clear_location(r);
-
         location = ngx_list_push(&r->headers_out.headers);
         if (location == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            status = NGX_HTTP_INTERNAL_SERVER_ERROR;
+            goto done;
         }
+
         location->hash = 1;
-        ngx_str_set(&location->key, "Location");
-        location->value.data = url;
-        location->value.len = len;
 #if defined(nginx_version) && nginx_version >= 1023000
         location->next = NULL;
 #endif
+        ngx_str_set(&location->key, "Location");
+        location->value.len = len;
+        location->value.data = url;
+
+        ngx_http_clear_location(r);
+
         r->headers_out.location = location;
 
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
@@ -271,7 +335,8 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
 
         ctx->intervention_redirect = 1;
 
-        return intervention.status;
+        status = intervention.status;
+        goto done;
     }
 
     if (intervention.status != 200)
@@ -282,23 +347,48 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
          * required pieces like response headers etc.
          *
          */
-        msc_update_status_code(ctx->modsec_transaction, intervention.status);
+        msc_update_status_code(transaction, intervention.status);
 
         if (early_log) {
             dd("intervention -- calling log handler manually with code: %d", intervention.status);
-            ngx_http_modsecurity_log_handler(r);
-            ctx->logged = 1;
-	}
+            /*
+             * The handler marks the transaction as logged before the native
+             * call, so the LOG phase does not run it again, and it logs a
+             * failure itself. A failed logging phase does not change the
+             * intervention: the status below is returned either way.
+             */
+            (void) ngx_http_modsecurity_log_handler(r);
+        }
 
         if (r->header_sent)
         {
             dd("Headers are already sent. Cannot perform the redirection at this point.");
-            return -1;
+            status = NGX_ERROR;
+            goto done;
         }
         dd("intervention -- returning code: %d", intervention.status);
-        return intervention.status;
+        status = intervention.status;
+        goto done;
     }
-    return 0;
+
+    status = 0;
+
+done:
+
+    /*
+     * libModSecurity hands out strdup() copies of "url" and "log": the
+     * caller frees them, whatever the result.  Nothing above keeps a
+     * pointer to them.
+     */
+    if (intervention.log != NULL) {
+        free(intervention.log);
+    }
+
+    if (intervention.url != NULL) {
+        free(intervention.url);
+    }
+
+    return status;
 }
 
 
@@ -437,8 +527,12 @@ ngx_conf_set_rules(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_http_modsecurity_pcre_malloc_done(old_pool);
 
     if (res < 0) {
+        if (error == NULL) {
+            return NGX_CONF_ERROR;
+        }
+
         dd("Failed to load the rules: '%s' - reason: '%s'", rules, error);
-        return strdup(error);
+        return ngx_http_modsecurity_rules_error(cf, error);
     }
 
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_modsecurity_module);
@@ -471,8 +565,12 @@ ngx_conf_set_rules_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_http_modsecurity_pcre_malloc_done(old_pool);
 
     if (res < 0) {
+        if (error == NULL) {
+            return NGX_CONF_ERROR;
+        }
+
         dd("Failed to load the rules from: '%s' - reason: '%s'", rules_set, error);
-        return strdup(error);
+        return ngx_http_modsecurity_rules_error(cf, error);
     }
 
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_modsecurity_module);
@@ -510,8 +608,12 @@ ngx_conf_set_rules_remote(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_http_modsecurity_pcre_malloc_done(old_pool);
 
     if (res < 0) {
+        if (error == NULL) {
+            return NGX_CONF_ERROR;
+        }
+
         dd("Failed to load the rules from: '%s'  - reason: '%s'", rules_remote_server, error);
-        return strdup(error);
+        return ngx_http_modsecurity_rules_error(cf, error);
     }
 
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_modsecurity_module);
@@ -654,6 +756,9 @@ static ngx_int_t
 ngx_http_modsecurity_init(ngx_conf_t *cf)
 {
     ngx_http_handler_pt *h_access;
+#if defined(nginx_version) && nginx_version >= 1013004
+    ngx_http_handler_pt *h_precontent;
+#endif
     ngx_http_handler_pt *h_log;
     ngx_http_core_main_conf_t *cmcf;
     int rc = 0;
@@ -678,6 +783,22 @@ ngx_http_modsecurity_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
     *h_access = ngx_http_modsecurity_access_handler;
+
+#if defined(nginx_version) && nginx_version >= 1013004
+    /*
+     * Under "satisfy any" another access module can end the access phase
+     * before the handler above runs; the precontent phase handler then
+     * runs the request phases.  See ngx_http_modsecurity_precontent_handler().
+     */
+    h_precontent = ngx_array_push(
+        &cmcf->phases[NGX_HTTP_PRECONTENT_PHASE].handlers);
+    if (h_precontent == NULL)
+    {
+        dd("Not able to create a new NGX_HTTP_PRECONTENT_PHASE handle");
+        return NGX_ERROR;
+    }
+    *h_precontent = ngx_http_modsecurity_precontent_handler;
+#endif
 
 
     /**
@@ -980,7 +1101,7 @@ ngx_http_modsecurity_merge_conf(ngx_conf_t *cf, void *parent, void *child)
     rules = msc_rules_merge(c->rules_set, p->rules_set, &error);
 
     if (rules < 0) {
-        return strdup(error);
+        return ngx_http_modsecurity_rules_error(cf, error);
     }
 
 #if defined(MODSECURITY_DDEBUG) && (MODSECURITY_DDEBUG)

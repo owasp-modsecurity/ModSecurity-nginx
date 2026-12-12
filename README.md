@@ -73,6 +73,11 @@ Turns on or off ModSecurity functionality.
 Note that this configuration directive is no longer related to the SecRule state.
 Instead, it now serves solely as an nginx flag to enable or disable the module.
 
+ModSecurity inspects the request (phases 1 and 2) in the access phase of nginx, after `limit_req` and `limit_conn`.
+With `satisfy any`, an access module whose handler runs before the connector's can admit the client and end the access phase first; an access module loaded with `load_module` usually does, whatever the order of the `load_module` lines.
+ModSecurity then inspects the request in the precontent phase, before `try_files` and `mirror`, unless another module loaded with `load_module` ends that phase or the request in its own precontent handler first.
+nginx versions older than 1.13.4 have no precontent phase: there, under `satisfy any`, such a module can admit a request ModSecurity has not inspected.
+
 modsecurity_rules_file
 ----------------------
 **syntax:** *modsecurity_rules_file &lt;path to rules file&gt;*
@@ -311,10 +316,12 @@ To use those tests, make sure you have the Perl utility prove (part of Perl 5)
 and proceed with the following commands:
 
 ```
-$ cp /path/to/ModSecurity-nginx/tests/* /path/to/nginx/test/repository
+$ cp -r /path/to/ModSecurity-nginx/tests/* /path/to/nginx/test/repository
 $ cd /path/to/nginx/test/repository
 $ TEST_NGINX_BINARY=/path/to/your/nginx prove .
 ```
+
+`modsecurity-satisfy-access-module.t` needs the test access module in `tests/modules/access`, built next to nginx with `--add-dynamic-module=/path/to/ModSecurity-nginx/tests/modules/access` and `make modules`; it is skipped otherwise. The module is for the tests only: do not load it in production.
 
 If you are facing problems getting your added functionality to pass all the nginx tests, feel free to open a GitHub issue.
 

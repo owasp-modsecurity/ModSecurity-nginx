@@ -1,26 +1,27 @@
 #!/usr/bin/env bash
 # Resolves NGINX_VERSION (from the workflow's nginx_version matrix) to the
 # nginx git ref to build, and picks the PCRE2, zlib and OpenSSL versions that
-# nginx is built with (--with-pcre, --with-zlib, --with-openssl) for that ref.
+# nginx is built with on Windows and in the pinned Linux job (--with-pcre,
+# --with-zlib, --with-openssl). Other Linux jobs use distribution packages.
 # Writes the ref to $GITHUB_OUTPUT (as "ref"), and the library versions and
 # their SHA-256 sums to $GITHUB_ENV, for fetch-nginx-libs.sh and the build.
 set -euo pipefail
 
-# The library versions nginx is built with, on Linux and on Windows, and the
-# SHA-256 of each release tarball (fetch-nginx-libs.sh checks them). When
-# bumping a version, update its sum: it is the "digest" GitHub shows for the
-# release asset, and OpenSSL also publishes it as <tarball>.sha256.
+# The library versions nginx is built with on Windows and in the pinned Linux
+# job, and the SHA-256 of each release tarball (fetch-nginx-libs.sh checks them).
+# When bumping a version, update its sum: it is the "digest" GitHub shows for
+# the release asset, and OpenSSL also publishes it as <tarball>.sha256.
 PCRE2_VERSION="10.49"
 PCRE2_SHA256="929f0b20e62879252a15886b06c89f1edef61a363cbd5826fb041080a5e557ae"
 ZLIB_VERSION="1.4"
 ZLIB_SHA256="02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
 # nginx supports OpenSSL 4 since 1.29.8 ("OpenSSL 4.0 compatibility" in
-# CHANGES); older releases are built with the newest OpenSSL 3.
-OPENSSL_VERSION="4.1.0"
-OPENSSL_SHA256="50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd"
+# CHANGES); older releases use OpenSSL 3.5 LTS in these pinned builds.
+OPENSSL_VERSION="4.1.1"
+OPENSSL_SHA256="cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
 OPENSSL4_MIN_NGINX="1.29.8"
-OPENSSL3_VERSION="3.6.5"
-OPENSSL3_SHA256="a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98"
+OPENSSL3_VERSION="3.5.10"
+OPENSSL3_SHA256="809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
 
 VERSION="${NGINX_VERSION:-}"
 

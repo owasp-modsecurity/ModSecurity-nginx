@@ -2,9 +2,13 @@ name: Quality Assurance
 
 on:
   pull_request:
-  push: 
+  push:
+    branches: [master]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 # Default: none
 permissions: {}
@@ -26,9 +30,11 @@ jobs:
         compiler: [gcc, clang]
         # The nginx versions to build against, one per line. build-windows uses
         # the same list (*nginx_versions). Add a line to build against another
-        # version, comment one out to skip it. resolve-nginx-ref.sh resolves
-        # "X.Y.x" to the newest release-X.Y.N tag; "release-X.Y.Z" and "master"
-        # are used as they are.
+        # version, comment one out to skip it. Only "X.Y.x", "release-X.Y.Z",
+        # "master" and "main" are accepted by resolve-nginx-ref.sh. "X.Y.x"
+        # resolves to the newest release-X.Y.N tag; the other forms are used
+        # as they are. On Windows and in the pinned Linux job, the resolved
+        # ref also selects OpenSSL 3 for older releases or OpenSSL 4 otherwise.
         nginx_version: &nginx_versions
           - "master"  # development tip: catches upstream API changes before a release
           - "1.31.x"  # mainline
@@ -40,12 +46,17 @@ jobs:
         # (apt), as most users run the connector.
         libs: [apt]
         include:
-          # One build of nginx against PCRE1 (--without-pcre2), the only build
-          # that compiles the module's "#if !(NGX_PCRE2)" pcre_malloc workaround.
-          # It runs on 24.04: Ubuntu 26.04 no longer ships PCRE1 (libpcre3-dev).
+          # Build the module's "#if !(NGX_PCRE2)" pcre_malloc workaround with
+          # both compilers, against a stable nginx release and master.
+          # Use 24.04: Ubuntu 26.04 no longer ships PCRE1 (libpcre3-dev).
           - os: ubuntu-24.04
             compiler: gcc
             nginx_version: "1.30.x"
+            pcre: pcre1
+            libs: apt
+          - os: ubuntu-24.04
+            compiler: clang
+            nginx_version: "master"
             pcre: pcre1
             libs: apt
           # nginx master once more, built from the pinned PCRE2, zlib and
@@ -69,7 +80,8 @@ jobs:
           sudo apt-get update -y -qq
           sudo apt-get install -y make autoconf automake pcre2-utils libpcre2-dev zlib1g-dev libssl-dev openssl libyajl-dev libxml2-dev libmaxminddb-dev libcurl4-gnutls-dev $COMPDEPS $PCREDEPS
           # HTTP/3 tests: CryptX for the Test::Nginx::HTTP3 client.
-          sudo apt-get install -y libcryptx-perl
+          # SSL tests: IO::Socket::SSL for Test::Nginx's socket_ssl check.
+          sudo apt-get install -y libcryptx-perl libio-socket-ssl-perl
       - name: Get libModSecurity source
         uses: actions/checkout@v7
         with:
@@ -90,6 +102,11 @@ jobs:
           persist-credentials: false
           path: ModSecurity-nginx
           fetch-depth: 1
+      - name: Run runtime regressions
+        working-directory: ModSecurity-nginx
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests -p 'test_*_runtime.py' -v
       - name: Resolve latest Nginx version
         id: nginx_ref
         shell: bash
@@ -104,7 +121,7 @@ jobs:
           repository: nginx/nginx
           ref: ${{ steps.nginx_ref.outputs.ref }}
           path: nginx
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Show Nginx source version
         working-directory: nginx
@@ -126,7 +143,7 @@ jobs:
           persist-credentials: false
           repository: nginx/nginx-tests
           path: nginx/test
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Show Nginx tests version
         working-directory: nginx/test
@@ -137,7 +154,7 @@ jobs:
           git log -1 --oneline
       - name: Copy ModSecurity-nginx tests to nginx/test
         run: |
-          cp ModSecurity-nginx/tests/* nginx/test
+          cp -r ModSecurity-nginx/tests/* nginx/test
       - name: Build nginx with ModSecurity-nginx module
         working-directory: nginx
         run: |
@@ -157,7 +174,8 @@ jobs:
           fi
           ./auto/configure --with-ld-opt="-Wl,-rpath,/usr/local/lib" "${lib_opts[@]}" \
             --with-http_ssl_module --with-http_v2_module --with-http_v3_module \
-            --with-http_auth_request_module --add-module=../ModSecurity-nginx
+            --with-http_auth_request_module --add-module=../ModSecurity-nginx \
+            --add-dynamic-module=../ModSecurity-nginx/tests/modules/access
           make -j"$(nproc)"
           make modules
           sudo make install
@@ -380,6 +398,14 @@ jobs:
           persist-credentials: false
           path: ModSecurity-nginx
           fetch-depth: 1
+      - name: Run runtime regressions
+        working-directory: ModSecurity-nginx
+        shell: cmd
+        env:
+          CC: cl
+          PYTHONDONTWRITEBYTECODE: "1"
+        # cmd does not expand wildcards, so the pattern needs no quotes
+        run: python -m unittest discover -s tests -p test_*_runtime.py -v
       - name: Resolve latest Nginx version
         id: nginx_ref
         shell: bash
@@ -394,7 +420,7 @@ jobs:
           repository: nginx/nginx
           ref: ${{ steps.nginx_ref.outputs.ref }}
           path: nginx
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Show Nginx source version
         working-directory: nginx
@@ -412,7 +438,7 @@ jobs:
           persist-credentials: false
           repository: nginx/nginx-tests
           path: nginx/test
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Show Nginx tests version
         working-directory: nginx/test
@@ -458,7 +484,7 @@ jobs:
       - name: Copy ModSecurity-nginx tests to nginx/test
         working-directory: nginx/test
         run: |
-          cp ../objs/lib/ModSecurity-nginx/tests/* .
+          cp -r ../objs/lib/ModSecurity-nginx/tests/* .
       - name: Remove /usr/bin/link conflicting with MSVC link.exe
         run: |
           set -ex
@@ -505,10 +531,11 @@ jobs:
           objs/nginx.exe -V
           objs/nginx.exe -V 2>&1 | grep -F "built with OpenSSL ${OPENSSL_VERSION} "
       - name: Run ModSecurity-nginx tests
+        timeout-minutes: 10
         working-directory: nginx/test
         shell: cmd  # tests need to run on a "windows" shell
         run: |
           md temp
           set TEMP=temp
           set TEST_NGINX_BINARY=..\objs\nginx.exe
-          prove modsecurity*.t
+          prove -v modsecurity*.t

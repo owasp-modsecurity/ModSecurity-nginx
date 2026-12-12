@@ -8,7 +8,9 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded pull request runs only: every push to master and every
+  # manual run keeps its run, so each merge commit gets a finished result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Default: none
 permissions: {}
@@ -30,11 +32,12 @@ jobs:
         compiler: [gcc, clang]
         # The nginx versions to build against, one per line. build-windows uses
         # the same list (*nginx_versions). Add a line to build against another
-        # version, comment one out to skip it. Only "X.Y.x", "release-X.Y.Z",
-        # "master" and "main" are accepted by resolve-nginx-ref.sh. "X.Y.x"
+        # version, comment one out to skip it. Only "X.Y.x", "release-X.Y.Z"
+        # and "master" are accepted by resolve-nginx-ref.sh. "X.Y.x"
         # resolves to the newest release-X.Y.N tag; the other forms are used
-        # as they are. On Windows and in the pinned Linux job, the resolved
-        # ref also selects OpenSSL 3 for older releases or OpenSSL 4 otherwise.
+        # as they are. The resolved ref also selects the OpenSSL version for
+        # the pinned builds: OpenSSL 4 for the pinned Linux job (master) and
+        # for newer releases on Windows, OpenSSL 3 for older releases on Windows.
         nginx_version: &nginx_versions
           - "master"  # development tip: catches upstream API changes before a release
           - "1.31.x"  # mainline
@@ -54,6 +57,9 @@ jobs:
             nginx_version: "1.30.x"
             pcre: pcre1
             libs: apt
+          # nginx master can drop or break its PCRE1 support at any time. This
+          # job then fails in every pull request without a change of its own:
+          # switch it to the mainline "X.Y.x" (today "1.31.x") and open an issue.
           - os: ubuntu-24.04
             compiler: clang
             nginx_version: "master"

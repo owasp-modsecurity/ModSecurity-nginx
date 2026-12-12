@@ -1,8 +1,9 @@
 # Build environment for Anthropic's OSS Scanner (https://github.com/anthropics/oss-scanner).
 # The scanner builds this image with the repository checkout as the build context, then
 # analyses it with no network access, so everything the build and the tests need is fetched
-# here. The build-linux job in .github/workflows/test.yml also enables SSL and
-# HTTP/3; adding those modules and their dependencies here is a follow-up.
+# here. Keep the configure flags and test dependencies aligned with the build-linux job in
+# .github/workflows/test.yml, except SSL and HTTP/3: adding those modules and their
+# dependencies here is a follow-up.
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \

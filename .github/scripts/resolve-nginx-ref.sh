@@ -3,6 +3,7 @@
 # nginx git ref to build, and picks the PCRE2, zlib and OpenSSL versions that
 # nginx is built with on Windows and in the pinned Linux job (--with-pcre,
 # --with-zlib, --with-openssl). Other Linux jobs use distribution packages.
+# win32/docker/build-nginx.sh runs this script and fetch-nginx-libs.sh too.
 # Writes the ref to $GITHUB_OUTPUT (as "ref"), and the library versions and
 # their SHA-256 sums to $GITHUB_ENV, for fetch-nginx-libs.sh and the build.
 set -euo pipefail
@@ -39,7 +40,7 @@ if [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.x$ ]]; then
     | grep -E "^${PREFIX}[0-9]+$" \
     | sort -V \
     | tail -n 1)
-elif [[ "${VERSION}" =~ ^release-[0-9]+\.[0-9]+\.[0-9]+$ || "${VERSION}" == "master" || "${VERSION}" == "main" ]]; then
+elif [[ "${VERSION}" =~ ^release-[0-9]+\.[0-9]+\.[0-9]+$ || "${VERSION}" == "master" ]]; then
   REF="${VERSION}"
 else
   echo "Unsupported NGINX_VERSION=${VERSION}" >&2
@@ -54,7 +55,7 @@ fi
 
 echo "Resolved Nginx ref: ${REF}"
 
-# master and main are newer than any release
+# master is newer than any release
 if [[ "${REF}" =~ ^release-([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
   NGINX_RELEASE="${BASH_REMATCH[1]}"
   OLDEST=$(printf '%s\n' "${NGINX_RELEASE}" "${OPENSSL4_MIN_NGINX}" | sort -V | head -n 1)

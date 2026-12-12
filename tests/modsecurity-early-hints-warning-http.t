@@ -23,8 +23,9 @@ select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http proxy/);
 
-# without "modsecurity_early_hints drop" at the http{} level, every location
-# below would warn; the proxied port is never connected to
+# without "modsecurity_early_hints drop" at the http{} level, each location
+# below that proxies would match the warning (logged once per configuration,
+# for the first match); the proxied port is never connected to
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 

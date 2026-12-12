@@ -154,8 +154,9 @@ unlike(get('/engine-off/in-early-hints'), qr/^HTTP\/1\.1 103/m,
 like(get('/modsecurity-off/in-early-hints'),
 	qr/^HTTP\/1\.1 103.*s3cr3t-token/ms, 'modsecurity off: early hints');
 
-# internal redirect: the transaction is kept, and the setting of the
-# location that proxies the request applies, even with "modsecurity off"
+# internal redirect into a "modsecurity off" location: the transaction
+# created before the redirect is kept, and the setting of the location
+# that proxies the request applies
 
 $r = get('/redirect-drop/in-early-hints');
 unlike($r, qr/^HTTP\/1\.1 103/m,

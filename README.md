@@ -218,6 +218,62 @@ modsecurity_use_error_log
 
 Turns on or off ModSecurity error log functionality.
 
+modsecurity_early_hints
+-----------------------
+**syntax:** *modsecurity_early_hints drop | pass*
+
+**context:** *http, server, location*
+
+**default:** *drop*
+
+Sets what happens to a `103 Early Hints` response that a proxied server
+sends before its final response (nginx 1.29.0 or later, with nginx's
+`early_hints` directive enabled). nginx sends the headers of a 103 to the
+client before the final response arrives, and ModSecurity never sees
+them: phase 3 (`RESPONSE_HEADERS`) inspects the final response only, and
+the 103 headers are not in the audit log.
+
+- `drop`: the 103 is not forwarded. The final response is not affected.
+  With `modsecurity on`, this turns Early Hints off for the location.
+- `pass`: the 103 is forwarded to the client uninspected, as nginx does
+  without ModSecurity. Any header the proxied server puts into a 103 then
+  reaches the client past the rules and the audit log. Set it only if the
+  proxied server is trusted to send nothing in a 103 that the rules would
+  block.
+
+When a location with a content handler (such as `proxy_pass` or
+`grpc_pass`) has both `early_hints` and `modsecurity on`, and
+`modsecurity_early_hints` is set at no level, nginx logs a warning once
+when it loads the configuration, naming the first such location and its
+server. `nginx -t` always shows it; on a reload it reaches the error log
+only if `error_log` is at level `warn` or more verbose. Set
+`modsecurity_early_hints drop` explicitly to silence it. The check sees
+only the configuration. A location whose `early_hints` values are all a
+constant `0` or empty string has Early Hints off and is not warned
+about; a value with variables is not evaluated. A location whose
+handler never sends a 103 (one set by `fastcgi_pass`, for example) is
+warned about too. The check does not cover a request redirected into a
+`modsecurity off` location (see below), or a third-party module that
+sends Early Hints from a location without a content handler.
+
+The setting applies whenever the request has a ModSecurity transaction,
+so `drop` also drops the 103 under `SecRuleEngine DetectionOnly` and
+`SecRuleEngine Off`: the connector cannot read the rule engine state,
+which `ctl:ruleEngine` can change per request. Set `pass` explicitly
+where you want Early Hints with these modes. The transaction is created
+in the access phase. A request without a transaction (`modsecurity off`
+wherever it went through the access phase) forwards the 103 as usual.
+After an internal redirect (`try_files`, `error_page`,
+`X-Accel-Redirect`) the `modsecurity_early_hints` setting of the location
+that proxies the request applies, even if that location has
+`modsecurity off`: a transaction created before the redirect is kept
+there. A request that reaches such a location without going through the
+access phase of a `modsecurity on` location first (after a `rewrite`, for
+example) has no transaction.
+
+On nginx versions before 1.29.0, and on freenginx, which has no Early
+Hints, the directive is accepted and has no effect.
+
 # Contributing
 
 As an open source project we invite (and encourage) anyone from the community to contribute to our project. This may take the form of: new

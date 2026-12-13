@@ -297,7 +297,7 @@ NOTE: On Windows the test run sometimes hangs, in the suites that use `run_daemo
 
 NOTE: `build-nginx.sh` fetches PCRE2, zlib and OpenSSL with the `.github/scripts` of the ModSecurity-nginx checkout, so `MOD_SECURITY_NGINX_TAG` must name a version that has `.github/scripts/fetch-nginx-libs.sh` (v1.0.4 and older do not).
 
-The `win32` workflow in `.github/workflows/win32.yml` builds this image and tests it, and it also follows the [first build](#first-build) and [tests](#tests) steps of this README on a Windows Server 2022 runner.
+The `win32-docker` workflow (`.github/workflows/win32-docker.yml`) builds this image and tests it, and the `win32-readme` workflow (`.github/workflows/win32-readme.yml`) follows the [first build](#first-build) and [tests](#tests) steps of this README on a Windows Server 2022 runner. Each runs for changes to its own files and once a week.
 
 Once the image is generated, the built binaries are located in the `C:\src\nginx\objs` directory.
 

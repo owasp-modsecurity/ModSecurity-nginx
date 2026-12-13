@@ -1,86 +1,47 @@
-name: win32
+name: win32-readme
 
-# Checks the Windows build that win32/README.md describes: the Docker image of
-# win32/docker, and the README's build and test steps directly on the runner.
+# Follows the "First build" and "Tests" steps of win32/README.md directly on
+# the runner. win32-docker.yml builds and tests the Docker image of
+# win32/docker.
 #
-# It runs only for changes to the files of that build: the Docker job alone
-# takes more than an hour. Changes to config, src/ and tests/ are checked on
+# It runs only for changes to the README and to the scripts that its steps
+# run, and once a week for the changes in nginx master and libModSecurity
+# v3/master that it builds. Changes to config, src/ and tests/ are checked on
 # Windows by the Windows jobs of test.yml, which build with the same toolchain
-# and run the same tests, but not by this workflow.
+# and run the same tests.
 
 on:
   pull_request:
-    paths:
-      - "win32/**"
-      - ".github/scripts/**"
-      - ".github/workflows/win32.yml"
+    paths: &paths
+      - "win32/README.md"
+      - ".github/scripts/resolve-nginx-ref.sh"
+      - ".github/scripts/fetch-nginx-libs.sh"
+      - ".github/workflows/win32-readme.yml"
   push:
     branches: [master]
-    paths:
-      - "win32/**"
-      - ".github/scripts/**"
-      - ".github/workflows/win32.yml"
+    paths: *paths
+  schedule:
+    - cron: "7 3 * * 0"  # Sundays, 03:07 UTC
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Cancel superseded pull request runs only: every push to master and every
-  # manual run keeps its run, so each merge commit gets a finished result.
+  # Cancel superseded pull request runs only: every push to master, every
+  # scheduled and every manual run keeps its run, so each gets a finished
+  # result.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Default: none
 permissions: {}
 
 jobs:
-  docker:
-    name: win32-docker
-    # The image is based on servercore:ltsc2022, which runs with process
-    # isolation only on a Windows Server 2022 host.
-    runs-on: windows-2022
-    timeout-minutes: 180
-    permissions:
-      contents: read
-    env:
-      IMAGE: modsecurity_nginx:ci
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Build the image
-        timeout-minutes: 150
-        working-directory: win32/docker
-        shell: cmd
-        env:
-          # The ModSecurity-nginx code under test: the commit this workflow runs
-          # for (the merge commit of a pull request), fetched by its SHA.
-          MOD_SECURITY_NGINX_REPO: ${{ github.server_url }}/${{ github.repository }}.git
-          MOD_SECURITY_NGINX_TAG: ${{ github.sha }}
-        # The tests run in the next steps, where a step timeout can stop them:
-        # the Windows test run sometimes hangs.
-        run: >-
-          docker build -t %IMAGE% -m 4GB
-          --build-arg MOD_SECURITY_NGINX_REPO=%MOD_SECURITY_NGINX_REPO%
-          --build-arg MOD_SECURITY_NGINX_TAG=%MOD_SECURITY_NGINX_TAG%
-          --build-arg RUN_TESTS=0 .
-      - name: Check nginx and libModSecurity.dll in the image
-        shell: cmd
-        # cmd reports only the errorlevel of the last line: "|| exit /b" stops
-        # at the first failed command (also in the other cmd steps)
-        run: |
-          docker run --rm --entrypoint C:\src\nginx\objs\nginx.exe %IMAGE% -V || exit /b
-          docker run --rm --entrypoint C:\src\nginx\objs\nginx.exe %IMAGE% -V 2>&1 | findstr /C:"--add-module=objs/lib/ModSecurity-nginx"
-      - name: Run ModSecurity-nginx tests in the image
-        timeout-minutes: 10
-        shell: cmd
-        run: >-
-          docker run --rm -w C:\src\nginx\test -e TEST_NGINX_BINARY=..\objs\nginx.exe
-          --entrypoint cmd %IMAGE% /S /C prove -v modsecurity*.t
-
   readme:
     name: win32-readme
-    # Follows the "First build" and "Tests" steps of win32/README.md. The
-    # runner brings Git, Strawberry Perl and Python; Visual Studio 2022 comes
-    # from the runner too (not from C:\BuildTools), and MSYS2 from setup-msys2.
+    # forks run the weekly check only when started by hand
+    if: github.event_name != 'schedule' || github.repository == 'owasp-modsecurity/ModSecurity-nginx'
+    # The runner brings Git, Strawberry Perl and Python; Visual Studio 2022
+    # comes from the runner too (not from C:\BuildTools), and MSYS2 from
+    # setup-msys2.
     runs-on: windows-2022
     timeout-minutes: 60
     permissions:
@@ -124,11 +85,10 @@ jobs:
         with:
           persist-credentials: false
           path: nginx/objs/lib/ModSecurity-nginx
-      - name: "4.-6. MSYS2 shell: download the libraries, build libModSecurity and nginx"
+      - name: "4. MSYS2 shell: download PCRE2, zlib and OpenSSL"
         working-directory: nginx
         run: |
           set -e
-          # 4. Download PCRE2, zlib and OpenSSL
           export NGINX_VERSION=release-$(sed -n 's/^#define NGINX_VERSION *"\([0-9.]*\)".*/\1/p' src/core/nginx.h)
           export GITHUB_OUTPUT=/dev/null
           export GITHUB_ENV=objs/lib/versions.env
@@ -137,22 +97,63 @@ jobs:
           set -a; . $GITHUB_ENV; set +a
 
           bash objs/lib/ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh objs/lib
-
-          # 5. Build libModSecurity
-          cd objs/lib
-
+      - name: "5. MSYS2 shell: get libModSecurity"
+        working-directory: nginx/objs/lib
+        run: |
+          set -e
           git clone -c advice.detachedHead=false --depth 1 https://github.com/owasp-modsecurity/ModSecurity.git
-
           cd ModSecurity
-
           git submodule update --init --recursive
-
+      # Not in the README: Conan builds libModSecurity's dependencies from
+      # source, which takes most of the job. Keep the packages it built for the
+      # next runs. They depend on the Conan version, the compiler and the
+      # conanfile of libModSecurity; a cache for an older conanfile is restored
+      # too, and Conan builds only the packages it lacks.
+      - name: "Conan package cache: key"
+        id: conan-cache-key
+        run: |
+          set -e
+          version=$(conan --version | tr -d '\r' | sed -n 's/^Conan version //p')
+          home=$(conan config home | tr -d '\r')
+          conanfile=nginx/objs/lib/ModSecurity/build/win32/conanfile.txt
+          test -n "$version" && test -n "$home" && test -n "$VCToolsVersion" && test -f "$conanfile"
+          prefix="win32-readme-conan-${version}-msvc-${VCToolsVersion}-"
+          {
+            echo "path=${home}\\p"
+            echo "prefix=${prefix}"
+            echo "key=${prefix}$(sha256sum "$conanfile" | cut -c1-16)"
+          } >> "$GITHUB_OUTPUT"
+      - name: "Conan package cache: restore"
+        id: conan-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.conan-cache-key.outputs.path }}
+          key: ${{ steps.conan-cache-key.outputs.key }}
+          restore-keys: ${{ steps.conan-cache-key.outputs.prefix }}
+      - name: "5. MSYS2 shell: build libModSecurity"
+        working-directory: nginx/objs/lib/ModSecurity
+        run: |
+          set -e
           cmd //c vcbuild.bat
-
-          cd ../../..
-          ls objs/lib/ModSecurity/build/win32/build/Release/libModSecurity.dll
-
-          # 6. Build nginx
+          ls build/win32/build/Release/libModSecurity.dll
+      # saved right after the build, so that a failure in a later step keeps
+      # the packages; without the sources and build folders, which Conan needs
+      # only to build a package again
+      - name: "Conan package cache: drop the sources and build folders"
+        if: steps.conan-cache.outputs.cache-hit != 'true'
+        run: conan cache clean "*" --source --build --download --temp
+      - name: "Conan package cache: save"
+        if: steps.conan-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.conan-cache-key.outputs.path }}
+          key: ${{ steps.conan-cache-key.outputs.key }}
+      - name: "6. MSYS2 shell: build nginx"
+        working-directory: nginx
+        run: |
+          set -e
+          # the library versions of step 4
+          set -a; . objs/lib/versions.env; set +a
           rm -f /usr/bin/link
           export PATH=/c/Strawberry/perl/bin:$PATH
           export LC_ALL=C

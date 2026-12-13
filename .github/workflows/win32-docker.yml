@@ -1,0 +1,103 @@
+name: win32-docker
+
+# Builds the Docker image of win32/docker (see win32/README.md) and runs the
+# ModSecurity-nginx tests in it. win32-readme.yml checks the README's build
+# steps directly on the runner.
+#
+# The job takes about an hour, so it runs only for changes to the files of the
+# image build, and once a week for the changes in nginx master and
+# libModSecurity v3/master that the image is built from. Changes to config,
+# src/ and tests/ are checked on Windows by the Windows jobs of test.yml, which
+# build with the same toolchain and run the same tests.
+
+on:
+  pull_request:
+    paths: &paths
+      - "win32/docker/**"
+      - ".github/scripts/resolve-nginx-ref.sh"
+      - ".github/scripts/fetch-nginx-libs.sh"
+      - ".github/workflows/win32-docker.yml"
+  push:
+    branches: [master]
+    paths: *paths
+  schedule:
+    - cron: "37 2 * * 0"  # Sundays, 02:37 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded pull request runs only: every push to master, every
+  # scheduled and every manual run keeps its run, so each gets a finished
+  # result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Default: none
+permissions: {}
+
+jobs:
+  docker:
+    name: win32-docker
+    # forks run the weekly check only when started by hand
+    if: github.event_name != 'schedule' || github.repository == 'owasp-modsecurity/ModSecurity-nginx'
+    # The image is based on servercore:ltsc2022, which runs with process
+    # isolation only on a Windows Server 2022 host.
+    runs-on: windows-2022
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      IMAGE: modsecurity_nginx:ci
+    steps:
+      # The Docker service of a Windows runner sometimes stops at boot, when it
+      # fails to create its Hyper-V switch, and docker build then fails at once
+      # ("failed to connect to the docker API at npipe:////./pipe/docker_engine").
+      # Starting it again is the workaround that GitHub suggests in
+      # https://github.com/actions/runner-images/issues/13729
+      - name: Start the Docker service
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $docker = Get-Service -Name docker
+          if ($docker.Status -ne "Running") {
+            Write-Output "The Docker service is $($docker.Status): starting it"
+            Start-Service -Name docker
+          }
+          # the engine can answer a little later than the service runs
+          for ($i = 1; $i -le 12; $i++) {
+            docker version
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep -Seconds 5
+          }
+          throw "The Docker engine does not answer"
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the image
+        timeout-minutes: 150
+        working-directory: win32/docker
+        shell: cmd
+        env:
+          # The ModSecurity-nginx code under test: the commit this workflow runs
+          # for (the merge commit of a pull request), fetched by its SHA.
+          MOD_SECURITY_NGINX_REPO: ${{ github.server_url }}/${{ github.repository }}.git
+          MOD_SECURITY_NGINX_TAG: ${{ github.sha }}
+        # The tests run in the next steps, where a step timeout can stop them:
+        # the Windows test run sometimes hangs.
+        run: >-
+          docker build -t %IMAGE% -m 4GB
+          --build-arg MOD_SECURITY_NGINX_REPO=%MOD_SECURITY_NGINX_REPO%
+          --build-arg MOD_SECURITY_NGINX_TAG=%MOD_SECURITY_NGINX_TAG%
+          --build-arg RUN_TESTS=0 .
+      - name: Check nginx and libModSecurity.dll in the image
+        shell: cmd
+        # cmd reports only the errorlevel of the last line: "|| exit /b" stops
+        # at the first failed command (also in the other cmd steps)
+        run: |
+          docker run --rm --entrypoint C:\src\nginx\objs\nginx.exe %IMAGE% -V || exit /b
+          docker run --rm --entrypoint C:\src\nginx\objs\nginx.exe %IMAGE% -V 2>&1 | findstr /C:"--add-module=objs/lib/ModSecurity-nginx"
+      - name: Run ModSecurity-nginx tests in the image
+        timeout-minutes: 10
+        shell: cmd
+        run: >-
+          docker run --rm -w C:\src\nginx\test -e TEST_NGINX_BINARY=..\objs\nginx.exe
+          --entrypoint cmd %IMAGE% /S /C prove -v modsecurity*.t

@@ -189,20 +189,25 @@ static ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_create_ctx(ngx_http_requ
     r->ctx = &created;
     return &created;
 }
-/* Like the module's: NULL for an empty string.  The values handed in are
- * NUL-terminated already. */
+/* Like the module's: NULL for an empty string, (char *) -1 when the pool
+ * has no memory; str_to_char_fails_at makes the call with that number (from
+ * 1) fail so.  The values handed in are NUL-terminated already. */
+static int str_to_char_calls, str_to_char_fails_at;
 static char *ngx_str_to_char(ngx_str_t value, ngx_pool_t *pool)
 {
     (void)pool;
+    if (++str_to_char_calls == str_to_char_fails_at) return (char *)-1;
     return value.len == 0 ? NULL : (char *)value.data;
 }
 static int ngx_inet_get_port(ngx_sockaddr_t *address)
 {
     return address == &client_sockaddr ? CLIENT_PORT : SERVER_PORT;
 }
+static int local_sockaddr_fails;
 static ngx_int_t ngx_connection_local_sockaddr(ngx_connection_t *c, ngx_str_t *out, int port)
 {
     (void)c; (void)port;
+    if (local_sockaddr_fails) return NGX_ERROR;
     out->data = (u_char *)SERVER_ADDRESS; out->len = sizeof(SERVER_ADDRESS) - 1;
     return NGX_OK;
 }
@@ -472,6 +477,7 @@ int main(int argc, char **argv)
     ngx_buf_t buffer = {0};
     ngx_chain_t chain = {0};
     ngx_http_request_body_t body = {0};
+    ngx_temp_file_t temp_file = {{{0, NULL}}};
     ngx_http_request_t request = {0};
     const char *scenario, *state;
     int phase, value, failed, intervened, earlier, later, before, header_count = 2;
@@ -524,6 +530,18 @@ int main(int argc, char **argv)
     else if (strcmp(state, "http2") == 0) {
         request.http_version = NGX_HTTP_VERSION_20; expected_version = "2.0";
     }
+    else if (strcmp(state, "http3") == 0) {
+        /* A version without its own case: taken from the protocol string. */
+        request.http_version = 3000;
+        request.http_protocol.data = (u_char *)"HTTP/3.0";
+        request.http_protocol.len = sizeof("HTTP/3.0") - 1;
+        expected_version = "3.0";
+    }
+    else if (strcmp(state, "body-file") == 0) {
+        temp_file.file.name.data = (u_char *)"/tmp/body";
+        temp_file.file.name.len = sizeof("/tmp/body") - 1;
+        body.temp_file = &temp_file;
+    }
     else if (strcmp(state, "none") != 0) return 2;
 
     /* "native": the phase returns value; "intervention": a rule of the
@@ -536,10 +554,42 @@ int main(int argc, char **argv)
     else if (failed) { native_results[phase] = 0; intervention_results[phase] = value; }
     else if (intervened) intervention_results[phase] = value;
     else if (strcmp(scenario, "empty-uri") == 0) request.unparsed_uri.len = 0;
+    /* "setup-failure": the value-th ngx_str_to_char() call runs out of
+     * memory, for 0 ngx_connection_local_sockaddr() fails. */
+    else if (strcmp(scenario, "setup-failure") == 0) {
+        if (value == 0) local_sockaddr_fails = 1;
+        else str_to_char_fails_at = value;
+    }
     else if (strcmp(scenario, "allow") != 0) return 2;
 
     result = ngx_http_modsecurity_access_handler(&request);
     outcome = access_phase(&request, result);
+
+    if (strcmp(scenario, "setup-failure") == 0 || strcmp(scenario, "empty-uri") == 0) {
+        /* #440: the transaction cannot go on.  It ends with a 500 under both
+         * "satisfy" modes, recorded for the audit log, or after the header
+         * with NGX_ERROR, and is marked, so that a later run of the handler
+         * for this request (an error page after an internal redirect) neither
+         * goes on with it nor reads the body. */
+        CHECK(pcre_inits == pcre_dones && !pcre_misuse && !bad_arguments);
+        CHECK(request.ctx == &created && created.intervention_triggered);
+        CHECK(result == (request.header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR));
+        CHECK(outcome == result && finalize_calls == 0 && error_log_calls == 0);
+        if (request.header_sent) CHECK(status_updates == 0);
+        else CHECK(status_updates == 1 && updated_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
+        if (strcmp(scenario, "empty-uri") == 0) {
+            /* An empty URI is refused before the URI phase. */
+            CHECK(native_calls[CONNECTION] == 1 && native_calls[URI] == 0);
+        }
+        /* Only the body file name comes after the request body is read. */
+        CHECK(native_calls[REQUEST_BODY_PHASE] == 0 && body_appends == 0 && body_files == 0);
+        CHECK(body_reads == (body.temp_file != NULL && str_to_char_fails_at == 6));
+        before = processing_count();
+        CHECK(ngx_http_modsecurity_access_handler(&request) == NGX_DECLINED);
+        CHECK(processing_count() == before && status_updates == !request.header_sent);
+        CHECK(pcre_pool == &previous_pcre_pool);
+        return 0;
+    }
 
     CHECK(pcre_inits == pcre_dones && !pcre_misuse && pcre_pool == &previous_pcre_pool);
     CHECK(!bad_arguments && request.ctx == &created && hostnames_set == 1);
@@ -552,15 +602,6 @@ int main(int argc, char **argv)
             CHECK(native_calls[later] == 1 && intervention_calls[later] == 1);
         }
         CHECK(headers_added == header_count && body_reads == 1 && body_appends == 1);
-        return 0;
-    }
-
-    if (strcmp(scenario, "empty-uri") == 0) {
-        /* Unchanged: an empty URI is refused before the URI phase. */
-        CHECK(result == NGX_HTTP_INTERNAL_SERVER_ERROR && outcome == result);
-        CHECK(native_calls[CONNECTION] == 1 && native_calls[URI] == 0);
-        CHECK(native_calls[REQUEST_HEADERS] == 0 && headers_added == 0 && body_reads == 0);
-        CHECK(finalize_calls == 0 && error_log_calls == 0);
         return 0;
     }
 
@@ -640,6 +681,7 @@ def program(access: str) -> str:
     for name, result in (
         ("ngx_http_modsecurity_request_read", "void"),
         ("ngx_http_modsecurity_access_intervention", "static ngx_int_t"),
+        ("ngx_http_modsecurity_request_failed", "static ngx_int_t"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
         ("ngx_http_modsecurity_request_phases", "static ngx_int_t"),
         ("ngx_http_modsecurity_access_handler", "ngx_int_t"),
@@ -717,7 +759,34 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
                 self.case("native", phase, 0, "all", "error-page")
 
     def test_empty_uri_is_refused_before_the_uri_phase(self):
-        self.case("empty-uri", 0, 0, "all")
+        for satisfy in SATISFY:
+            with self.subTest(satisfy=satisfy):
+                self.case("empty-uri", 0, 0, satisfy)
+
+    def test_setup_failure_ends_and_marks_the_transaction(self):
+        # The ngx_str_to_char() calls, in order: client address, host name,
+        # server address, then URI and method; with "http3" the protocol
+        # string comes before the URI, with "body-file" the body file name
+        # last.  0: ngx_connection_local_sockaddr() fails.
+        steps = {
+            "client address": (1, "none"),
+            "host name": (2, "none"),
+            "local address": (0, "none"),
+            "server address": (3, "none"),
+            "protocol version": (4, "http3"),
+            "URI": (4, "none"),
+            "method": (5, "none"),
+            "body file name": (6, "body-file"),
+        }
+        for name, (call, state) in steps.items():
+            for satisfy in SATISFY:
+                with self.subTest(step=name, satisfy=satisfy):
+                    self.case("setup-failure", 0, call, satisfy, state)
+
+    def test_setup_failure_after_the_header_closes_the_request(self):
+        for call in (0, 1, 4):
+            with self.subTest(call=call):
+                self.case("setup-failure", 0, call, "all", "header-sent")
 
     def test_interventions_are_enforced_as_before(self):
         for name, phase in PHASES.items():

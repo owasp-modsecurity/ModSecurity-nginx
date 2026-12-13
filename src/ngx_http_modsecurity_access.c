@@ -80,6 +80,38 @@ ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
 
 
 /*
+ * Ends the request with a 500 for a transaction that cannot go on, and marks
+ * the transaction the way an intervention does, so that neither a later run
+ * of the access handler (an error page after an internal redirect recovers
+ * the context) nor the header and body filters process it; the log phase
+ * still runs.  The access phase checker finalizes a 500 or NGX_ERROR under
+ * "satisfy any" as well: it takes only a 401, 403 or 407 as a vote.  Once
+ * the response header is sent no 500 can follow, NGX_ERROR closes the
+ * request instead.
+ */
+static ngx_int_t
+ngx_http_modsecurity_request_failed(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx)
+{
+    ctx->intervention_triggered = 1;
+
+    if (r->header_sent) {
+        return NGX_ERROR;
+    }
+
+    /*
+     * The header filter skips the transaction now, so record the status
+     * for the audit log here, as ngx_http_modsecurity_process_intervention()
+     * does for an intervention.
+     */
+    msc_update_status_code(ctx->modsec_transaction,
+                           NGX_HTTP_INTERNAL_SERVER_ERROR);
+
+    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+}
+
+
+/*
  * msc_process_connection(), msc_process_uri() and
  * msc_process_request_headers() return 1 when they processed the phase and
  * 0 when they failed; no other value is defined.  Anything but 1 means the
@@ -87,12 +119,7 @@ ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
  * may have matched before the failure: enforce its intervention, with its
  * message, status and Location, on an error page too, as that is not served
  * either.  Otherwise end the request with a 500.  Either way mark the
- * transaction the way an intervention does, so that neither a later run of
- * this handler nor the header and body filters process it; the log phase
- * still runs.  The access phase checker finalizes a 500 or NGX_ERROR under
- * "satisfy any" as well: it takes only a 401, 403 or 407 as a vote.  Once
- * the response header is sent no 500 can follow, NGX_ERROR closes the
- * request instead.
+ * transaction, see ngx_http_modsecurity_request_failed().
  */
 static ngx_int_t
 ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
@@ -118,19 +145,7 @@ ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
         return ngx_http_modsecurity_access_intervention(r, status);
     }
 
-    if (r->header_sent) {
-        return NGX_ERROR;
-    }
-
-    /*
-     * The header filter skips the transaction now, so record the status
-     * for the audit log here, as ngx_http_modsecurity_process_intervention()
-     * does for an intervention.
-     */
-    msc_update_status_code(ctx->modsec_transaction,
-                           NGX_HTTP_INTERNAL_SERVER_ERROR);
-
-    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    return ngx_http_modsecurity_request_failed(r, ctx);
 }
 
 
@@ -211,7 +226,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
         const char *client_addr = ngx_str_to_char(addr_text, r->pool);
         if (client_addr == (char*)-1 || client_addr == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return ngx_http_modsecurity_request_failed(r, ctx);
         }
 
 #if defined(MODSECURITY_CHECK_VERSION)
@@ -242,7 +257,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         if (hostname.len > 0) {
             const char *host_name = ngx_str_to_char(hostname, r->pool);
             if (host_name == (char*)-1 || host_name == NULL) {
-                return NGX_HTTP_INTERNAL_SERVER_ERROR;
+                return ngx_http_modsecurity_request_failed(r, ctx);
             }
             else {
                 // set the hostname in the transaction
@@ -258,12 +273,12 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         s.len = NGX_SOCKADDR_STRLEN;
         s.data = addr;
         if (ngx_connection_local_sockaddr(r->connection, &s, 0) != NGX_OK) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return ngx_http_modsecurity_request_failed(r, ctx);
         }
 
         const char *server_addr = ngx_str_to_char(s, r->pool);
         if (server_addr == (char*)-1 || server_addr == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return ngx_http_modsecurity_request_failed(r, ctx);
         }
 
         old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
@@ -308,7 +323,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
             default :
                 http_version = ngx_str_to_char(r->http_protocol, r->pool);
                 if (http_version == (char*)-1) {
-                    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+                    return ngx_http_modsecurity_request_failed(r, ctx);
                 }
                 if ((http_version != NULL) && (strlen(http_version) > 5) && (!strncmp("HTTP/", http_version, 5))) {
                     http_version += 5;
@@ -321,11 +336,11 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         const char *n_uri = ngx_str_to_char(r->unparsed_uri, r->pool);
         const char *n_method = ngx_str_to_char(r->method_name, r->pool);
         if (n_uri == (char*)-1 || n_method == (char*)-1) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return ngx_http_modsecurity_request_failed(r, ctx);
         }
         if (n_uri == NULL) {
             dd("uri is of length zero");
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return ngx_http_modsecurity_request_failed(r, ctx);
         }
         old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
         ret = msc_process_uri(ctx->modsec_transaction, n_uri, n_method,
@@ -512,7 +527,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
             ngx_str_t file_path = r->request_body->temp_file->file.name;
             const char *file_name = ngx_str_to_char(file_path, r->pool);
             if (file_name == (char*)-1) {
-                return NGX_HTTP_INTERNAL_SERVER_ERROR;
+                return ngx_http_modsecurity_request_failed(r, ctx);
             }
             /*
              * Request body was saved to a file, probably we don't have a

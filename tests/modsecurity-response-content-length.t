@@ -24,10 +24,13 @@
 # the header list must not submit that entry as well, as it does not for
 # Server, Date and Last-Modified.
 #
-# * The rules see one Content-Length, with the value nginx sends.
-# * With trailers nginx sends the response chunked and drops the length
-#   after the connector ran: the rules must not see the length (the
-#   resolver decides alone, as it does without the module).
+# * The rules see one Content-Length, with the value nginx sends: when there
+#   is an entry in the list, nginx sends that one as it was written ("008"),
+#   not the number.
+# * With trailers nginx sends the response chunked and drops the length and
+#   the entry after the connector ran: the rules must not see them.
+# * On a 204 nginx drops the number but not the entry, which is sent: the
+#   rules see it (HTTP/1.1 and HTTP/2).
 # * A second Content-Length header, one headers_out.content_length does not
 #   point to, is sent by nginx too and is still seen.
 #
@@ -47,6 +50,7 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
+use Test::Nginx::HTTP2;
 
 ###############################################################################
 
@@ -68,7 +72,10 @@ $module =~ s!\\!/!g;
 
 plan(skip_all => "no test headers module ($module)") unless -f $module;
 
-my $t = Test::Nginx->new()->has(qw/http/);
+my $t = Test::Nginx->new()->has(qw/http http_v2/);
+
+plan(skip_all => 'no "http2" directive before nginx 1.25.1')
+	unless $t->has_version('1.25.1');
 
 $t->write_file_expand('nginx.conf', <<"EOF");
 
@@ -86,6 +93,11 @@ http {
 
     server {
         listen       127.0.0.1:8080;
+        listen       127.0.0.1:8081;
+
+        # "http2 on" applies to both listeners: the HTTP/2 tests use the
+        # second one.
+        http2 on;
         server_name  localhost;
 
         modsecurity on;
@@ -111,6 +123,40 @@ http {
                 SecRule RESPONSE_HEADERS:Content-Length "!\@streq 8" \\
                     "id:4,phase:3,deny,status:403"
             ';
+        }
+
+        # The entry is sent as it was written, not as the number.
+        location /zeros/ {
+            modsecurity_test_content_length 008;
+            modsecurity_rules '
+                SecRuleEngine On
+                SecRule &RESPONSE_HEADERS:Content-Length "!\@eq 1" \\
+                    "id:8,phase:3,deny,status:403"
+                SecRule RESPONSE_HEADERS:Content-Length "!\@streq 008" \\
+                    "id:9,phase:3,deny,status:403"
+            ';
+        }
+
+        # nginx drops the number of a 204, the entry is sent.
+        location /nocontent/ {
+            modsecurity_test_content_length 8;
+            modsecurity_rules '
+                SecRuleEngine On
+                SecRule &RESPONSE_HEADERS:Content-Length "!\@eq 1" \\
+                    "id:10,phase:3,deny,status:403"
+                SecRule RESPONSE_HEADERS:Content-Length "!\@streq 8" \\
+                    "id:11,phase:3,deny,status:403"
+            ';
+            try_files /nothing =204;
+        }
+
+        location /wire-zeros/ {
+            modsecurity_test_content_length 008;
+        }
+
+        location /wire-nocontent/ {
+            modsecurity_test_content_length 8;
+            try_files /nothing =204;
         }
 
         # With trailers nginx sends chunked and no length.
@@ -151,12 +197,12 @@ http {
 
 EOF
 
-for my $dir (qw/plain module trailer second wire wire-trailer/) {
+for my $dir (qw/plain module trailer second zeros wire wire-trailer wire-zeros/) {
 	mkdir($t->testdir() . "/$dir");
 	$t->write_file("$dir/index.html", 'SEE-THIS');
 }
 
-$t->run()->plan(9);
+$t->run()->plan(15);
 
 ###############################################################################
 
@@ -165,6 +211,12 @@ $t->run()->plan(9);
 like(get11('/wire/'), qr/Content-Length: 8\x0d\x0a/, 'wire: length');
 unlike(get11('/wire/'), qr/Content-Length.*Content-Length/si,
 	'wire: sent once');
+like(get11('/wire-zeros/'), qr/Content-Length: 008\x0d\x0a/,
+	'wire: entry as written');
+like(get11('/wire-nocontent/'), qr/^HTTP.* 204.*Content-Length: 8\x0d\x0a/s,
+	'wire: 204 entry sent');
+is(h2_headers('/wire-nocontent/')->{'content-length'}, 8,
+	'wire: HTTP/2 204 entry sent');
 unlike(get11('/wire-trailer/'), qr/Content-Length/i,
 	'wire: trailer has no length');
 like(get11('/wire-trailer/'), qr/Transfer-Encoding: chunked/,
@@ -177,6 +229,9 @@ like(get11('/module/'), qr/^HTTP.* 200/, 'length set by a module seen once');
 like(get11('/trailer/'), qr/^HTTP.* 200/,
 	'length dropped by trailers not seen');
 like(get11('/second/'), qr/^HTTP.* 200/, 'second Content-Length seen');
+like(get11('/zeros/'), qr/^HTTP.* 200/, 'entry seen as written');
+like(get11('/nocontent/'), qr/^HTTP.* 204/, '204 entry seen');
+is(h2_headers('/nocontent/')->{':status'}, 204, 'HTTP/2 204 entry seen');
 
 # The rules above deny when what they check differs, so the status 200 is
 # the answer, not a missing rule
@@ -184,6 +239,17 @@ like(get11('/second/'), qr/^HTTP.* 200/, 'second Content-Length seen');
 like(get11('/module/'), qr/SEE-THIS/, 'response served');
 
 ###############################################################################
+
+sub h2_headers {
+	my ($path) = @_;
+
+	my $s = Test::Nginx::HTTP2->new(port(8081));
+	my $sid = $s->new_stream({ path => $path });
+	my $frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
+	my ($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
+
+	return $frame ? $frame->{headers} : {};
+}
 
 sub get11 {
 	my ($uri) = @_;

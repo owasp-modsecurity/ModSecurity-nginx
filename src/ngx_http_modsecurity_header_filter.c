@@ -330,6 +330,22 @@ ngx_http_modsecurity_chunked_outcome(ngx_http_request_t *r)
 }
 
 
+/*
+ * nginx's chunked filter runs after this one and drops the length when it
+ * sends trailers: the number, and the Content-Length entry of the header list
+ * that headers_out.content_length points to.
+ */
+static ngx_int_t
+ngx_http_modsecurity_trailers_drop_length(ngx_http_request_t *r)
+{
+#if defined(nginx_version) && nginx_version >= 1013002
+    return r->expect_trailers && ngx_http_modsecurity_chunked_outcome(r) == 1;
+#else
+    return 0;
+#endif
+}
+
+
 static ngx_int_t
 ngx_http_modsecurity_resolv_header_content_length(ngx_http_request_t *r, ngx_str_t name, off_t offset)
 {
@@ -344,14 +360,17 @@ ngx_http_modsecurity_resolv_header_content_length(ngx_http_request_t *r, ngx_str
         return 1;
     }
 
-#if defined(nginx_version) && nginx_version >= 1013002
-    /* The chunked filter drops the length when it sends trailers. */
-    if (r->expect_trailers && ngx_http_modsecurity_chunked_outcome(r) == 1) {
+    if (ngx_http_modsecurity_trailers_drop_length(r)) {
         return 1;
     }
-#endif
 
-    if (r->headers_out.content_length_n >= 0)
+    /*
+     * When a module added a Content-Length entry to the header list
+     * (headers_out.content_length), nginx sends that entry, with its value as
+     * it is ("008"), and not the number: the walk over the list submits it.
+     */
+    if (r->headers_out.content_length == NULL
+        && r->headers_out.content_length_n >= 0)
     {
         ngx_sprintf((u_char *)buf, "%O%Z", r->headers_out.content_length_n);
         value.data = (unsigned char *)buf;
@@ -833,21 +852,27 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         }
 
         /*
-         * Server, Date, Last-Modified and Content-Length were submitted by
-         * the resolvers above.  When they come from an upstream or another
-         * module (headers-more sets the length in both places), the
+         * Server, Date and Last-Modified were submitted by the resolvers
+         * above.  When they come from an upstream or another module, the
          * dedicated fields point at entries of this very list, so skip those
          * entries (by identity, not by name: a second header of the same name
-         * is still sent and must still be inspected).  The Content-Length
-         * resolver decides alone, for the cases where nginx drops the length
-         * after this filter (trailers).
+         * is still sent and must still be inspected).
          */
         if (&data[i] == r->headers_out.server
             || &data[i] == r->headers_out.date
             || (&data[i] == r->headers_out.last_modified
-                && r->headers_out.last_modified_time != -1)
-            || (&data[i] == r->headers_out.content_length
-                && r->headers_out.content_length_n >= 0))
+                && r->headers_out.last_modified_time != -1))
+        {
+            continue;
+        }
+
+        /*
+         * The Content-Length resolver submits the number only when there is
+         * no entry (headers-more sets both), so this entry is submitted here
+         * like any other, unless nginx drops it after this filter.
+         */
+        if (&data[i] == r->headers_out.content_length
+            && ngx_http_modsecurity_trailers_drop_length(r))
         {
             continue;
         }

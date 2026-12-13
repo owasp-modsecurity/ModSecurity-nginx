@@ -15,8 +15,9 @@
 /*
  * Test only: a header filter that sets the response length the way the
  * "headers-more" module does for "more_set_headers 'Content-Length: N'":
- * it sets headers_out.content_length_n and adds a Content-Length entry to
- * headers_out.headers that headers_out.content_length points to.  Loaded
+ * it sets headers_out.content_length_n to the number and adds a Content-Length
+ * entry with the value as it was written ("008") to headers_out.headers,
+ * which headers_out.content_length points to.  Loaded
  * with "load_module", it is initialised after the connector, so its filter
  * runs before the connector's.
  */
@@ -27,7 +28,7 @@
 
 
 typedef struct {
-    ngx_int_t  length;
+    ngx_str_t  length;
 } ngx_http_modsecurity_test_headers_conf_t;
 
 
@@ -46,7 +47,7 @@ static ngx_command_t  ngx_http_modsecurity_test_headers_commands[] = {
 
     { ngx_string("modsecurity_test_content_length"),
       NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
-      ngx_conf_set_num_slot,
+      ngx_conf_set_str_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_modsecurity_test_headers_conf_t, length),
       NULL },
@@ -89,20 +90,14 @@ ngx_module_t  ngx_http_modsecurity_test_headers_module = {
 static ngx_int_t
 ngx_http_modsecurity_test_headers_filter(ngx_http_request_t *r)
 {
-    u_char                                    *p;
     ngx_table_elt_t                           *h;
     ngx_http_modsecurity_test_headers_conf_t  *conf;
 
     conf = ngx_http_get_module_loc_conf(r,
                                         ngx_http_modsecurity_test_headers_module);
 
-    if (r != r->main || conf->length == NGX_CONF_UNSET) {
+    if (r != r->main || conf->length.len == 0) {
         return ngx_http_next_header_filter(r);
-    }
-
-    p = ngx_pnalloc(r->pool, NGX_OFF_T_LEN);
-    if (p == NULL) {
-        return NGX_ERROR;
     }
 
     h = ngx_list_push(&r->headers_out.headers);
@@ -112,10 +107,10 @@ ngx_http_modsecurity_test_headers_filter(ngx_http_request_t *r)
 
     h->hash = 1;
     ngx_str_set(&h->key, "Content-Length");
-    h->value.data = p;
-    h->value.len = ngx_sprintf(p, "%i", conf->length) - p;
+    h->value = conf->length;
 
-    r->headers_out.content_length_n = conf->length;
+    r->headers_out.content_length_n = ngx_atoof(conf->length.data,
+                                                conf->length.len);
     r->headers_out.content_length = h;
 
     return ngx_http_next_header_filter(r);
@@ -133,7 +128,6 @@ ngx_http_modsecurity_test_headers_create_conf(ngx_conf_t *cf)
         return NULL;
     }
 
-    conf->length = NGX_CONF_UNSET;
 
     return conf;
 }
@@ -146,7 +140,7 @@ ngx_http_modsecurity_test_headers_merge_conf(ngx_conf_t *cf, void *parent,
     ngx_http_modsecurity_test_headers_conf_t  *prev = parent;
     ngx_http_modsecurity_test_headers_conf_t  *conf = child;
 
-    ngx_conf_merge_value(conf->length, prev->length, NGX_CONF_UNSET);
+    ngx_conf_merge_str_value(conf->length, prev->length, "");
 
     return NGX_CONF_OK;
 }

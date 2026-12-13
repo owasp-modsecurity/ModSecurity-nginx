@@ -67,6 +67,7 @@ typedef struct {
     void *delayed_intervention;
     unsigned waiting_more_body:1;
     unsigned body_requested:1;
+    unsigned request_body_failed:1;
     unsigned processed:1;
     unsigned logged:1;
     unsigned intervention_triggered:1;
@@ -272,17 +273,25 @@ static int msc_process_request_headers(Transaction *t)
     if (t != &transaction) bad_arguments = 1;
     return native(REQUEST_HEADERS);
 }
-static int msc_request_body_from_file(Transaction *t, const char *path)
+/* The connector's request body helpers, which test_request_body_runtime.py
+ * runs: the cases here keep the body in one buffer in memory. */
+static ngx_int_t ngx_http_modsecurity_append_request_body(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx)
 {
-    (void)t; (void)path; ++body_files;
-    return 1;
-}
-static int msc_append_request_body(Transaction *t, const u_char *data, size_t size)
-{
-    (void)data;
-    if (t != &transaction || size != expected_body_size) bad_arguments = 1;
+    ngx_buf_t *b = r->request_body->bufs->buf;
+    if (ctx->modsec_transaction != &transaction
+        || (size_t)(b->last - b->pos) != expected_body_size)
+    {
+        bad_arguments = 1;
+    }
     ++body_appends;
-    return 1;
+    return NGX_OK;
+}
+static ngx_int_t ngx_http_modsecurity_inspect_request_body_file(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx)
+{
+    (void)r; (void)ctx; ++body_files;
+    return NGX_OK;
 }
 static int msc_process_request_body(Transaction *t)
 {

@@ -1,0 +1,57 @@
+name: Update pinned versions
+
+# Weekly checks for newer pinned library and Windows tool releases:
+# PCRE2, zlib, OpenSSL, Git for Windows, Conan, Strawberry Perl and MSYS2.
+# The workflow verifies asset digests and archives before proposing updates.
+# Dependabot separately updates the GitHub Actions themselves.
+#
+# An open automation-owned PR is withdrawn after a successful check with no
+# changes. Explicitly rejected proposals stay rejected, while automatically
+# withdrawn proposals may be recreated. The updater never edits workflow files.
+# Creating PRs requires "Allow GitHub Actions to create and approve pull
+# requests" in Settings > Actions > General. PR checks may need maintainer
+# approval via "Approve workflows to run".
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"  # Mondays, 04:23 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  update:
+    name: Update the pinned library and tool versions
+    if: >-
+      github.ref_type == 'branch' &&
+      (github.repository == 'owasp-modsecurity/ModSecurity-nginx' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      UPDATE: pinned-versions
+      BASE: ${{ github.ref_name }}
+      BRANCH: bot/update-pinned-versions/${{ github.ref_name }}
+    steps:
+      - name: Get ModSecurity-nginx source code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+          fetch-depth: 1
+      - name: Look for updates
+        id: update
+        run: bash .github/scripts/update-pinned-versions.sh "${RUNNER_TEMP}/changes.md"
+      - name: Open, update or withdraw the pull request
+        # A failed check may publish validated partial changes but cannot
+        # automatically withdraw an existing proposal.
+        if: ${{ !cancelled() && steps.update.outcome != 'skipped' }}
+        env:
+          UPDATE_OUTCOME: ${{ steps.update.outcome }}
+        run: bash .github/scripts/update-pinned-versions-pr.sh "${RUNNER_TEMP}/changes.md" "$UPDATE_OUTCOME"

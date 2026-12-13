@@ -833,16 +833,21 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         }
 
         /*
-         * Server, Date and Last-Modified were submitted by the resolvers
-         * above.  When they come from an upstream or another module, the
+         * Server, Date, Last-Modified and Content-Length were submitted by
+         * the resolvers above.  When they come from an upstream or another
+         * module (headers-more sets the length in both places), the
          * dedicated fields point at entries of this very list, so skip those
          * entries (by identity, not by name: a second header of the same name
-         * is still sent and must still be inspected).
+         * is still sent and must still be inspected).  The Content-Length
+         * resolver decides alone, for the cases where nginx drops the length
+         * after this filter (trailers).
          */
         if (&data[i] == r->headers_out.server
             || &data[i] == r->headers_out.date
             || (&data[i] == r->headers_out.last_modified
-                && r->headers_out.last_modified_time != -1))
+                && r->headers_out.last_modified_time != -1)
+            || (&data[i] == r->headers_out.content_length
+                && r->headers_out.content_length_n >= 0))
         {
             continue;
         }

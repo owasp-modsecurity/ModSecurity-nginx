@@ -61,6 +61,7 @@ http {
                 SecRuleEngine On
                 SecResponseBodyAccess On
                 SecResponseBodyMimeType text/plain
+                SecResponseBodyLimit 4194304
                 SecRule RESPONSE_BODY "@contains SECRET-LEAK" "id:911,phase:4,pass,log"
             ';
 

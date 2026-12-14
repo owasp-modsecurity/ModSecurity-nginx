@@ -215,6 +215,12 @@ for (1 .. 100) {
 	push @holders, http(post('/', 20008), start => 1);
 }
 
+SKIP: {
+# nginx sets worker_rlimit_nofile with setrlimit() on Unix only, and Winsock
+# would report the error as 10024, not 24: on Windows the descriptors are not
+# exhausted here
+skip 'worker_rlimit_nofile has no effect on Windows', 1 if $^O eq 'MSWin32';
+
 my $exhausted;
 
 for (1 .. 50) {
@@ -224,6 +230,10 @@ for (1 .. 50) {
 }
 
 ok($exhausted, 'no free descriptors');
+
+}
+
+# on Windows only the late end of the body is checked
 
 $s->print('BAD BODY');
 

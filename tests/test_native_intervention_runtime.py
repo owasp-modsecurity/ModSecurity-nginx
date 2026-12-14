@@ -413,8 +413,9 @@ int main(int argc, char **argv)
         CHECK(location->value.data >= pool.storage && location->value.data < pool.storage + pool.used);
         CHECK(location->value.len == strlen(target));
         CHECK(memcmp(location->value.data, target, location->value.len) == 0);
-        /* the redirect path keeps its status and does not run the log phase */
-        CHECK(status_calls == 0 && early_log_calls == 0);
+        /* the redirect status goes to the audit log; the log phase does not
+         * run here */
+        CHECK(status_calls == 1 && updated_status == 302 && early_log_calls == 0);
         CHECK(log_calls == 1 && strcmp(last_log, message) == 0 && error_calls == 0);
         CHECK(free_calls == 2);
 #if MODSECURITY_SANITY_CHECKS
@@ -424,6 +425,7 @@ int main(int argc, char **argv)
         arm(301, target, NULL);
         result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
         CHECK(result == 301 && free_calls == 1);
+        CHECK(status_calls == 1 && updated_status == 301);
         CHECK(strcmp(last_log, "(no log message was specified)") == 0);
         CHECK(memcmp(request.headers_out.location->value.data, target, strlen(target)) == 0);
     } else if (strcmp(name, "redirect-encoded-crlf") == 0) {

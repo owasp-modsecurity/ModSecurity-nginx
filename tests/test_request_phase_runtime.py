@@ -50,9 +50,9 @@ typedef struct ngx_list_part_s {
 } ngx_list_part_t;
 typedef struct { ngx_list_part_t part; } ngx_list_t;
 typedef struct { ngx_str_t key, value; } ngx_table_elt_t;
-typedef struct { u_char *pos, *last; int last_buf; } ngx_buf_t;
-typedef struct ngx_chain_s { ngx_buf_t *buf; struct ngx_chain_s *next; } ngx_chain_t;
 typedef struct { ngx_str_t name; } ngx_file_t;
+typedef struct { u_char *pos, *last; int last_buf, in_file; ngx_file_t *file; } ngx_buf_t;
+typedef struct ngx_chain_s { ngx_buf_t *buf; struct ngx_chain_s *next; } ngx_chain_t;
 typedef struct { ngx_file_t file; } ngx_temp_file_t;
 typedef struct { ngx_temp_file_t *temp_file; ngx_chain_t *bufs; } ngx_http_request_body_t;
 typedef struct {
@@ -71,6 +71,7 @@ typedef struct {
     unsigned logged:1;
     unsigned intervention_triggered:1;
     unsigned request_body_processed:1;
+    unsigned request_body_error:1;
     unsigned intervention_redirect:1;
     unsigned response_body_processed:1;
     unsigned access_fallback:1;
@@ -272,17 +273,26 @@ static int msc_process_request_headers(Transaction *t)
     if (t != &transaction) bad_arguments = 1;
     return native(REQUEST_HEADERS);
 }
-static int msc_request_body_from_file(Transaction *t, const char *path)
-{
-    (void)t; (void)path; ++body_files;
-    return 1;
-}
+/* 0: the library takes no more of the body (ProcessPartial over the limit) */
+static int append_result = 1;
 static int msc_append_request_body(Transaction *t, const u_char *data, size_t size)
 {
     (void)data;
     if (t != &transaction || size != expected_body_size) bad_arguments = 1;
-    ++body_appends;
-    return 1;
+    active_phase = REQUEST_BODY_PHASE; ++body_appends;
+    return append_result;
+}
+/* Stands in for the helper that passes a body buffer saved to a file; its
+ * own reads are not modelled here. */
+static ngx_int_t body_file_result = NGX_OK;
+static ngx_int_t ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_buf_t *b)
+{
+    if (r->ctx != ctx || ctx->modsec_transaction != &transaction || !b->in_file) {
+        bad_arguments = 1;
+    }
+    active_phase = REQUEST_BODY_PHASE; ++body_files;
+    return body_file_result;
 }
 static int msc_process_request_body(Transaction *t)
 {
@@ -469,7 +479,9 @@ int main(int argc, char **argv)
     ngx_http_core_loc_conf_t core_conf = {NGX_HTTP_SATISFY_ALL};
     ngx_http_core_srv_conf_t core_srv_conf = {{sizeof(SERVER_NAME) - 1, (u_char *)SERVER_NAME}};
     u_char bytes[] = REQUEST_BODY;
-    ngx_buf_t buffer = {0};
+    ngx_buf_t buffer = {0}, second = {0};
+    ngx_file_t body_file = {{0, NULL}};
+    ngx_chain_t next = {0};
     ngx_chain_t chain = {0};
     ngx_http_request_body_t body = {0};
     ngx_http_request_t request = {0};
@@ -536,6 +548,22 @@ int main(int argc, char **argv)
     else if (failed) { native_results[phase] = 0; intervention_results[phase] = value; }
     else if (intervened) intervention_results[phase] = value;
     else if (strcmp(scenario, "empty-uri") == 0) request.unparsed_uri.len = 0;
+    else if (strcmp(scenario, "body-file") == 0) {
+        /* the body is in a file; its helper returns value */
+        buffer.in_file = 1; buffer.file = &body_file; body_file_result = value;
+    }
+    else if (strcmp(scenario, "body-stop") == 0) {
+        /* Over the limit with ProcessPartial, the library takes no more of
+         * the body after the first buffer, in memory (value 0) or in a file
+         * (value 1).  A second buffer follows in memory. */
+        second = buffer; buffer.last_buf = 0;
+        next.buf = &second; chain.next = &next;
+        if (value) {
+            buffer.in_file = 1; buffer.file = &body_file; body_file_result = NGX_DONE;
+        } else {
+            append_result = 0;
+        }
+    }
     else if (strcmp(scenario, "allow") != 0) return 2;
 
     result = ngx_http_modsecurity_access_handler(&request);
@@ -548,10 +576,53 @@ int main(int argc, char **argv)
         CHECK(result == NGX_DECLINED && outcome == SERVED);
         CHECK(finalize_calls == 0 && error_log_calls == 0 && status_updates == 0);
         CHECK(!created.intervention_triggered && created.request_body_processed);
-        for (later = CONNECTION; later < PHASES; ++later) {
+        for (later = CONNECTION; later < REQUEST_BODY_PHASE; ++later) {
             CHECK(native_calls[later] == 1 && intervention_calls[later] == 1);
         }
+        /* The body is asked for its intervention after its one buffer as
+         * well as after the phase. */
+        CHECK(native_calls[REQUEST_BODY_PHASE] == 1);
+        CHECK(intervention_calls[REQUEST_BODY_PHASE] == 2);
         CHECK(headers_added == header_count && body_reads == 1 && body_appends == 1);
+        CHECK(body_files == 0);
+        return 0;
+    }
+
+    if (strcmp(scenario, "body-file") == 0) {
+        for (later = CONNECTION; later < REQUEST_BODY_PHASE; ++later) {
+            CHECK(native_calls[later] == 1 && intervention_calls[later] == 1);
+        }
+        CHECK(body_reads == 1 && body_files == 1 && body_appends == 0);
+        if (value == NGX_OK) {
+            CHECK(result == NGX_DECLINED && outcome == SERVED);
+            CHECK(native_calls[REQUEST_BODY_PHASE] == 1 && created.request_body_processed);
+            CHECK(status_updates == 0 && !created.intervention_triggered);
+            return 0;
+        }
+        /* NGX_ERROR: the file could not be read.  The body phase does not
+         * run, and the request ends with a 500 that the audit log records;
+         * after the header NGX_ERROR closes it and the sent status stands. */
+        CHECK(native_calls[REQUEST_BODY_PHASE] == 0 && !created.request_body_processed);
+        CHECK(created.request_body_error && created.intervention_triggered);
+        CHECK(result == (request.header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR));
+        CHECK(outcome == result && finalize_calls == 0);
+        if (request.header_sent) CHECK(status_updates == 0);
+        else CHECK(status_updates == 1 && updated_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
+        /* A later run, for nginx's 500 page, ends it the same way without
+         * reading the body again. */
+        before = processing_count();
+        CHECK(ngx_http_modsecurity_access_handler(&request) == NGX_HTTP_INTERNAL_SERVER_ERROR);
+        CHECK(processing_count() == before && status_updates == (request.header_sent ? 0 : 1));
+        return 0;
+    }
+
+    if (strcmp(scenario, "body-stop") == 0) {
+        /* The second buffer is not passed, and the body phase runs on what
+         * the library kept. */
+        CHECK(result == NGX_DECLINED && outcome == SERVED);
+        CHECK(body_reads == 1 && body_files == value && body_appends == !value);
+        CHECK(native_calls[REQUEST_BODY_PHASE] == 1 && created.request_body_processed);
+        CHECK(status_updates == 0 && !created.intervention_triggered);
         return 0;
     }
 
@@ -640,6 +711,7 @@ def program(access: str) -> str:
     for name, result in (
         ("ngx_http_modsecurity_request_read", "void"),
         ("ngx_http_modsecurity_access_intervention", "static ngx_int_t"),
+        ("ngx_http_modsecurity_internal_error", "static ngx_int_t"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
         ("ngx_http_modsecurity_request_phases", "static ngx_int_t"),
         ("ngx_http_modsecurity_access_handler", "ngx_int_t"),
@@ -718,6 +790,22 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
 
     def test_empty_uri_is_refused_before_the_uri_phase(self):
         self.case("empty-uri", 0, 0, "all")
+
+    def test_body_file_is_passed(self):
+        for satisfy in SATISFY:
+            with self.subTest(satisfy=satisfy):
+                self.case("body-file", 0, 0, satisfy)
+
+    def test_body_file_read_error_ends_the_request_with_500(self):
+        for state in ("none", "header-sent"):
+            for satisfy in SATISFY:
+                with self.subTest(state=state, satisfy=satisfy):
+                    self.case("body-file", 0, -1, satisfy, state)
+
+    def test_body_stops_when_the_library_takes_no_more(self):
+        for value, where in ((0, "memory"), (1, "file")):
+            with self.subTest(first=where):
+                self.case("body-stop", 0, value, "all")
 
     def test_interventions_are_enforced_as_before(self):
         for name, phase in PHASES.items():

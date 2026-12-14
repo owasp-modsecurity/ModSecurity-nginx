@@ -23,6 +23,8 @@
 
 #include "ngx_http_modsecurity_common.h"
 
+#define NGX_HTTP_MODSECURITY_FILE_READ_SIZE  65536
+
 void
 ngx_http_modsecurity_request_read(ngx_http_request_t *r)
 {
@@ -76,19 +78,144 @@ ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
 
 
 /*
+ * Pass the part of the request body that nginx saved to a temporary file to
+ * the library.  The file is read through the descriptor nginx holds: opening
+ * it again by name can fail (no free descriptors, or the file was already
+ * unlinked), and the body would then pass uninspected.
+ *
+ * Returns NGX_OK, NGX_DONE when the library takes no more of the body or
+ * the file was closed after the response header was sent, NGX_ERROR or the
+ * status of an intervention.
+ */
+static ngx_int_t
+ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_buf_t *b)
+{
+    off_t       offset;
+    size_t      size;
+    u_char     *data;
+    ssize_t     n;
+    ngx_int_t   rc;
+
+    if (b->file->fd == NGX_INVALID_FILE) {
+        /*
+         * Closed by ngx_http_upstream_send_response() once the response
+         * header is sent, e.g. this is a post_action after a location
+         * without ModSecurity: nothing could be enforced any more.  Closed
+         * before that, the body must not pass uninspected.
+         */
+        if (r->header_sent) {
+            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                          "ModSecurity: request body file \"%V\" already "
+                          "closed, not inspected", &b->file->name);
+            return NGX_DONE;
+        }
+
+        ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
+                      "ModSecurity: request body file \"%V\" closed before "
+                      "the response", &b->file->name);
+        return NGX_ERROR;
+    }
+
+    data = ngx_palloc(r->pool, NGX_HTTP_MODSECURITY_FILE_READ_SIZE);
+    if (data == NULL) {
+        return NGX_ERROR;
+    }
+
+    rc = NGX_OK;
+
+    for (offset = b->file_pos; offset < b->file_last; offset += n) {
+        size = (size_t) ngx_min(b->file_last - offset,
+                                NGX_HTTP_MODSECURITY_FILE_READ_SIZE);
+
+        n = ngx_read_file(b->file, data, size, offset);
+
+        if (n == NGX_ERROR) {
+            rc = NGX_ERROR;
+            break;
+        }
+
+        if ((size_t) n != size) {
+            ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
+                          ngx_read_file_n " read only %z of %uz from \"%V\"",
+                          n, size, &b->file->name);
+            rc = NGX_ERROR;
+            break;
+        }
+
+        /*
+         * Over SecRequestBodyLimit, the library keeps the part within the
+         * limit and returns 0 under SecRequestBodyLimitAction ProcessPartial:
+         * stop reading, here and in the caller.  Under Reject it raises the
+         * 403 intervention checked below, but only when the rule engine is
+         * On.  Otherwise (Reject in DetectionOnly, or no action set) it
+         * discards the chunk and returns 1, and the file is read to its end
+         * (as the in-memory buffers are all passed); a later, smaller chunk
+         * that still fits is kept, so the library can see the body with a
+         * gap.  The limit is the library's: it has to handle that.
+         */
+        if (msc_append_request_body(ctx->modsec_transaction, data, n) != 1) {
+            rc = NGX_DONE;
+            break;
+        }
+
+        /*
+         * ModSecurity may perform stream inspection on this buffer,
+         * it may ask for a intervention in consequence of that.
+         */
+        rc = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
+        if (rc > 0) {
+            break;
+        }
+
+        rc = NGX_OK;
+    }
+
+    ngx_pfree(r->pool, data);
+
+    return rc;
+}
+
+
+/*
+ * End the request with a 500 that no rule asked for.  Mark the transaction
+ * the way an intervention does, so that neither a later run of this handler
+ * nor the header and body filters process it; the log phase still runs.  The
+ * header filter is where the library learns the status of the response, so
+ * record the 500 for the audit log here, as
+ * ngx_http_modsecurity_process_intervention() does for an intervention.
+ * Once the response header is sent no 500 can follow: NGX_ERROR closes the
+ * request instead, and the sent status stands.
+ */
+static ngx_int_t
+ngx_http_modsecurity_internal_error(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx)
+{
+    ctx->intervention_triggered = 1;
+
+    if (r->header_sent) {
+        return NGX_ERROR;
+    }
+
+    msc_update_status_code(ctx->modsec_transaction,
+                           NGX_HTTP_INTERNAL_SERVER_ERROR);
+
+    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+}
+
+
+/*
  * msc_process_connection(), msc_process_uri() and
  * msc_process_request_headers() return 1 when they processed the phase and
  * 0 when they failed; no other value is defined.  Anything but 1 means the
  * request was not inspected, so it must not be served.  A rule of the phase
  * may have matched before the failure: enforce its intervention, with its
  * message, status and Location, on an error page too, as that is not served
- * either.  Otherwise end the request with a 500.  Either way mark the
- * transaction the way an intervention does, so that neither a later run of
- * this handler nor the header and body filters process it; the log phase
- * still runs.  The access phase checker finalizes a 500 or NGX_ERROR under
- * "satisfy any" as well: it takes only a 401, 403 or 407 as a vote.  Once
- * the response header is sent no 500 can follow, NGX_ERROR closes the
- * request instead.
+ * either.  Otherwise end the request with a 500, see
+ * ngx_http_modsecurity_internal_error().  Either way mark the transaction
+ * the way an intervention does.  The access phase checker finalizes a 500
+ * or NGX_ERROR under "satisfy any" as well: it takes only a 401, 403 or 407
+ * as a vote.
  */
 static ngx_int_t
 ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
@@ -114,19 +241,7 @@ ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
         return ngx_http_modsecurity_access_intervention(r, status);
     }
 
-    if (r->header_sent) {
-        return NGX_ERROR;
-    }
-
-    /*
-     * The header filter skips the transaction now, so record the status
-     * for the audit log here, as ngx_http_modsecurity_process_intervention()
-     * does for an intervention.
-     */
-    msc_update_status_code(ctx->modsec_transaction,
-                           NGX_HTTP_INTERNAL_SERVER_ERROR);
-
-    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    return ngx_http_modsecurity_internal_error(r, ctx);
 }
 
 
@@ -422,6 +537,18 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
+    if (ctx->request_body_error) {
+        /*
+         * The saved request body could not be read on an earlier pass, and
+         * nginx serves the request again (error_page 500): do not pass it on
+         * with its body partly inspected.  This also applies to a custom
+         * 500 page in a location with ModSecurity on, which is then
+         * replaced by nginx's built-in one.  Checked before the flags below:
+         * intervention_triggered is set too.
+         */
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
     if (ctx->request_body_processed) {
         // should we use r->internal or r->filter_finalize?
         return NGX_DECLINED;
@@ -524,8 +651,6 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
     if (ctx->waiting_more_body == 0)
     {
         int ret = 0;
-        int already_inspected = 0;
-        ngx_chain_t *cl;
 
         dd("request body is ready to be processed");
 
@@ -542,68 +667,104 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
          * function.
          */
 
-        if (r->request_body->temp_file != NULL) {
-            ngx_str_t file_path = r->request_body->temp_file->file.name;
-            const char *file_name = ngx_str_to_char(file_path, r->pool);
-            if (file_name == (char*)-1) {
-                return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        /*
+         * The body read failed after a part of it was written to the
+         * temporary file (h468: the request goes on to an error_page or
+         * post_action target): nginx adds the buffer in the file only once
+         * the body is complete, so the part written is in no buffer.  Read
+         * it first; the part after the last write is still in memory, in
+         * bufs, and follows in the loop below.
+         */
+        if (r->request_body->temp_file != NULL
+            && r->request_body->temp_file->file.fd != NGX_INVALID_FILE
+            && r->request_body->temp_file->file.offset > 0
+            && (chain == NULL || !chain->buf->in_file))
+        {
+            ngx_buf_t  b;
+            off_t      written;
+
+            ngx_memzero(&b, sizeof(ngx_buf_t));
+            b.in_file = 1;
+            b.file = &r->request_body->temp_file->file;
+            written = r->request_body->temp_file->file.offset;
+            b.file_last = written;
+
+            ret = ngx_http_modsecurity_append_request_body_file(r, ctx, &b);
+
+            /* ngx_read_file() advances it; a 3456 restart reads it again */
+            r->request_body->temp_file->file.offset = written;
+
+            if (ret == NGX_ERROR) {
+                /* the 500 page is not inspected as a response */
+                ctx->request_body_error = 1;
+                return ngx_http_modsecurity_internal_error(r, ctx);
             }
-            /*
-             * Request body was saved to a file, probably we don't have a
-             * copy of it in memory.
-             */
-            dd("request body inspection: file -- %s", file_name);
-
-            msc_request_body_from_file(ctx->modsec_transaction, file_name);
-
-            /*
-             * nginx writes the buffered body to the file only when its
-             * buffer is full, and writes the rest and replaces bufs with a
-             * single buffer in the file only once the whole body has been
-             * read.  After a failed read the part after the last write is
-             * still in memory, and an error_page target that forwards the
-             * body would send it: inspect it after the file.  For a
-             * complete body there is nothing in memory to add.  If writing
-             * the file itself fails part way (500), the bytes written are
-             * also still in bufs, and the rules may see them twice.
-             */
-            for (cl = r->request_body->bufs; cl; cl = cl->next) {
-                if (!ngx_buf_in_memory(cl->buf)) {
-                    continue;
-                }
-
-                msc_append_request_body(ctx->modsec_transaction,
-                    cl->buf->pos, cl->buf->last - cl->buf->pos);
+            if (ret > 0) {
+                ctx->intervention_triggered = 1;
+                return ngx_http_modsecurity_access_intervention(r, ret);
             }
-
-            already_inspected = 1;
-        } else {
-            dd("inspection request body in memory.");
+            if (ret == NGX_DONE) {
+                /* ProcessPartial: the library takes no more of the body */
+                chain = NULL;
+            }
         }
 
-        while (chain && !already_inspected)
+        while (chain)
         {
-            u_char *data = chain->buf->pos;
+            if (chain->buf->in_file) {
+                /*
+                 * This part of the request body was saved to a file: read
+                 * it through the descriptor nginx holds.
+                 */
+                dd("request body inspection: file -- %s",
+                    chain->buf->file->name.data);
 
-            msc_append_request_body(ctx->modsec_transaction, data,
-                chain->buf->last - data);
+                ret = ngx_http_modsecurity_append_request_body_file(r, ctx,
+                    chain->buf);
+                if (ret == NGX_ERROR) {
+                    /* the 500 page is not inspected as a response */
+                    ctx->request_body_error = 1;
+                    return ngx_http_modsecurity_internal_error(r, ctx);
+                }
+                if (ret > 0) {
+                    ctx->intervention_triggered = 1;
+                    return ngx_http_modsecurity_access_intervention(r, ret);
+                }
+                if (ret == NGX_DONE) {
+                    break;
+                }
+
+            } else {
+                u_char *data = chain->buf->pos;
+
+                dd("inspection request body in memory.");
+
+                /* as for a file: ProcessPartial takes no more of the body */
+                if (msc_append_request_body(ctx->modsec_transaction, data,
+                        chain->buf->last - data) != 1)
+                {
+                    break;
+                }
+            }
+
+            /*
+             * Over SecRequestBodyLimit, SecRequestBodyLimitAction Reject
+             * leaves a 403 pending in the transaction (rule engine On).
+             * Take it here, also for the last buffer (usually the only one
+             * when the body is in memory): phase 2 evaluates a rule before
+             * it looks at a pending intervention, and that rule could
+             * replace or clear it.
+             */
+            ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
+            if (ret > 0) {
+                ctx->intervention_triggered = 1;
+                return ngx_http_modsecurity_access_intervention(r, ret);
+            }
 
             if (chain->buf->last_buf) {
                 break;
             }
             chain = chain->next;
-
-/* XXX: chains are processed one-by-one, maybe worth to pass all chains and then call intervention() ? */
-
-            /**
-             * ModSecurity may perform stream inspection on this buffer,
-             * it may ask for a intervention in consequence of that.
-             *
-             */
-            ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
-            if (ret > 0) {
-                return ngx_http_modsecurity_access_intervention(r, ret);
-            }
         }
 
         /**
@@ -625,6 +786,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
             return NGX_DECLINED;
             }
         if (ret > 0) {
+            ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
     }

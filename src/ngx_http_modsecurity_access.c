@@ -472,6 +472,44 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
     dd("recovering ctx: %p", ctx);
 
+    if (ctx != NULL
+        && ctx->rules_origin != mcf->rules_origin
+        && !ctx->intervention_triggered
+        && !r->header_sent)
+    {
+        ngx_pool_cleanup_t  *cln;
+
+        /*
+         * An internal redirect (try_files, index, X-Accel-Redirect,
+         * error_page) brought the request into a location whose rules
+         * differ from the ones the transaction was created with: start a
+         * new transaction with the rules of this location.  The request
+         * body was already read and is inspected again.  The rules both
+         * locations inherit are evaluated once in each transaction.
+         *
+         * The old transaction is finished first: its audit log record is
+         * written (what it matched without an intervention would be lost
+         * otherwise), and it is freed, so that the filters and the log
+         * handler only find the new one.
+         */
+        dd("rules changed after an internal redirect, new transaction");
+
+        if (!ctx->logged) {
+            ngx_http_modsecurity_log_handler(r);
+            ctx->logged = 1;
+        }
+
+        for (cln = r->pool->cleanup; cln; cln = cln->next) {
+            if (cln->data == ctx && cln->handler != NULL) {
+                cln->handler(cln->data);
+                cln->handler = NULL;
+                break;
+            }
+        }
+
+        ctx = NULL;
+    }
+
     if (ctx == NULL)
     {
         int ret = 0;

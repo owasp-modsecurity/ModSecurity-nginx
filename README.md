@@ -213,6 +213,35 @@ any file. The debug log contains request data, so also keep the directory and
 file unreadable by unprivileged users (see the
 [Hardening Notes](SECURITY.md#hardening-notes)).
 
+Rules after an internal redirect: when an internal redirect (`try_files`,
+`index`, `X-Accel-Redirect`, `error_page`) takes a request into a location
+whose rules differ from those of the location the current transaction was
+started in (its own `modsecurity_rules*`, or inherited from a different block),
+the request is inspected again in a new transaction with the rules of the
+location it is redirected to. The rules of that location apply in all phases:
+to the request (phases 1 and 2), to the response (phases 3 and 4) and to
+logging. Rules that only the location the transaction was started in defines do
+not apply there (its request rules have already run before the redirect), and
+neither do rule exclusions and other tuning that only it has
+(`SecRuleRemoveById`, `SecRuleUpdateTargetById`, ...): a request that passes
+the location the transaction was started in can be blocked in the location it
+is redirected to. Exclusions that only that location has do apply there. Put
+rules, exclusions and tuning for redirected requests in the location that
+serves the request, or at `server` or `http` level. No new transaction is
+started after an intervention or once the response headers were sent. Nor is
+one started when the location the request is redirected to has
+`modsecurity off`: the current transaction goes on, and unless it raised an
+intervention, its rules apply to the response there (phases 3 and 4) and to
+logging.
+
+Rules that both locations inherit run once in each transaction. Counters in
+persistent collections (`ip`, `global`, `session`, `user`), such as those of
+rate limiting or brute force detection, are therefore updated twice for such a
+request. The audit log gets a record for each transaction: the first one is
+written before the request has a final status (it shows 200) and has no
+response data, and with `modsecurity_transaction_id` both records have the
+same id.
+
 modsecurity_transaction_id
 --------------------------
 **syntax:** *modsecurity_transaction_id string*

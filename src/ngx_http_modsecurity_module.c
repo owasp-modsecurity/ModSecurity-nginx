@@ -537,6 +537,8 @@ ngx_http_modsecurity_create_ctx(ngx_http_request_t *r)
 
     dd("transaction created");
 
+    ctx->rules_origin = mcf->rules_origin;
+
     cln->handler = ngx_http_modsecurity_cleanup;
     cln->data = ctx;
 
@@ -606,6 +608,7 @@ ngx_conf_set_rules(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_modsecurity_module);
     mmcf->rules_inline += res;
+    mcf->rules_origin = mcf->rules_set;
 
     return NGX_CONF_OK;
 }
@@ -644,6 +647,7 @@ ngx_conf_set_rules_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_modsecurity_module);
     mmcf->rules_file += res;
+    mcf->rules_origin = mcf->rules_set;
 
     return NGX_CONF_OK;
 }
@@ -687,6 +691,7 @@ ngx_conf_set_rules_remote(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_modsecurity_module);
     mmcf->rules_remote += res;
+    mcf->rules_origin = mcf->rules_set;
 
     return NGX_CONF_OK;
 }
@@ -1024,6 +1029,7 @@ ngx_http_modsecurity_create_conf(ngx_conf_t *cf)
      *     conf->enable = 0;
      *     conf->sanity_checks_enabled = 0;
      *     conf->rules_set = NULL;
+     *     conf->rules_origin = NULL;
      *     conf->pool = NULL;
      *     conf->transaction_id = NULL;
      *     conf->early_hints_default = 0;
@@ -1171,6 +1177,10 @@ ngx_http_modsecurity_merge_conf(ngx_conf_t *cf, void *parent, void *child)
 
     if (rules < 0) {
         return ngx_http_modsecurity_rules_error(cf, error);
+    }
+
+    if (c->rules_origin == NULL) {
+        c->rules_origin = p->rules_origin;
     }
 
 #if defined(MODSECURITY_DDEBUG) && (MODSECURITY_DDEBUG)

@@ -83,6 +83,9 @@ typedef struct {
     Transaction *modsec_transaction;
     ModSecurityIntervention *delayed_intervention;
 
+    /* rules_origin of the location the transaction was created in */
+    void *rules_origin;
+
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     /*
      * Should be filled with the headers that were sent to ModSecurity.
@@ -176,6 +179,12 @@ typedef struct {
     void                      *pool;
     /* RulesSet or Rules */
     void                      *rules_set;
+    /*
+     * rules_set of the nearest block (this one or an enclosing one) that
+     * has modsecurity_rules* directives of its own: blocks with the same
+     * rules_origin have the same rules.  NULL when no block has any.
+     */
+    void                      *rules_origin;
 
     ngx_flag_t                 enable;
     ngx_flag_t                 use_error_log;

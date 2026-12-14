@@ -802,6 +802,14 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
         ret = msc_process_request_headers(ctx->modsec_transaction);
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
+        /*
+         * The library has seen the request headers, Range included. Drop the
+         * client's range, so that the range filter, slice and the cache all
+         * answer with the complete response the library inspects.
+         */
+        r->headers_in.range = NULL;
+        r->headers_in.if_range = NULL;
+
         if (ret != 1) {
             return ngx_http_modsecurity_request_phase_failed(r, ctx,
                                                              "request headers",

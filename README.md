@@ -145,6 +145,38 @@ with a body: 400, 405, 501), the body is not read on the error page, and,
 when the module is on where the error page is served, it does not reach the
 error page's target either; the phase 2 rules run without it.
 
+With `modsecurity on`, nginx does not answer range requests. Once the request
+headers have been inspected, the connector removes the client's `Range` and
+`If-Range`, so static files, cached responses and the slice module send the
+complete response that the library inspects, and no `Accept-Ranges` header is
+sent. The connector cannot see `SecResponseBodyAccess` or
+`SecResponseBodyMimeType`, so this also applies to responses whose body the
+library does not inspect: clients that rely on ranges (video seeking, download
+resume) get the whole response.
+
+Upstream modules still forward the client's `Range` and `If-Range`, and the
+backend may answer `206` itself: an uncached `proxy_pass`, `fastcgi_pass`,
+`uwsgi_pass` and `scgi_pass` (as `HTTP_RANGE` and `HTTP_IF_RANGE`), and
+`grpc_pass`. So does a cached location that sets
+`proxy_set_header Range $http_range;` to cache ranges. In locations whose
+responses are inspected, do not forward `$http_range`, and stop the client's
+headers:
+
+```nginx
+proxy_set_header Range "";
+proxy_set_header If-Range "";
+
+fastcgi_param HTTP_RANGE "";
+fastcgi_param HTTP_IF_RANGE "";
+# the same with uwsgi_param and scgi_param
+
+grpc_set_header Range "";
+grpc_set_header If-Range "";
+```
+
+nginx inherits each of these directives only into levels that define none of
+their own, so add them next to the existing ones.
+
 modsecurity_rules_file
 ----------------------
 **syntax:** *modsecurity_rules_file &lt;path to rules file&gt;*

@@ -130,6 +130,13 @@ typedef struct {
     unsigned request_headers_processed:1;
     unsigned log_interventions_only:1;
     /*
+     * Set by the header filter when a phase 3 intervention has replaced
+     * the response with an error or redirect page that could not be sent
+     * at once, and the content handler goes on: the body filter drops the
+     * body of the original response.
+     */
+    unsigned response_replaced:1;
+    /*
      * msc_process_response_body() ran: the response-body phase is a one-shot
      * finalize, so later body filter invocations for the same transaction
      * (a subrequest sharing the pool, or nginx re-entering the filter chain

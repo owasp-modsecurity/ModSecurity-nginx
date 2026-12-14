@@ -30,10 +30,6 @@ ngx_http_modsecurity_request_read(ngx_http_request_t *r)
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
-#if defined(nginx_version) && nginx_version >= 8011
-    r->main->count--;
-#endif
-
     if (ctx == NULL) {
         ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
                       "ModSecurity: no context in the request body "
@@ -479,6 +475,24 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
             return rc;
         }
+
+        /**
+         * Give back the reference taken by ngx_http_read_client_request_body()
+         * right here rather than in the post handler: nginx does not call the
+         * post handler when it rejects the body while reading it (a malformed
+         * or too large chunk, a short, long or too large HTTP/2 body), and the
+         * access phase, unlike the content phase, does not finalize the
+         * request on NGX_DONE. The request would then be finalized with a
+         * reference nobody owns, and it, its connection and the transaction
+         * would never be freed nor logged. This is the decrement that
+         * ngx_http_finalize_request(r, NGX_DONE) makes for content handlers
+         * (and ngx_http_mirror_module); calling it here instead would also
+         * reset the handlers of a request whose body is being discarded.
+         */
+#if defined(nginx_version) && nginx_version >= 8011
+        r->main->count--;
+#endif
+
         if (rc == NGX_AGAIN)
         {
             dd("nginx is asking us to wait for more data.");

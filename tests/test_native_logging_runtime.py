@@ -70,6 +70,7 @@ struct ngx_http_request_s {
     ngx_pool_t *pool;
     ngx_connection_t *connection;
     unsigned header_sent:1;
+    unsigned error_page:1;
     struct { ngx_list_t headers; ngx_table_elt_t *location; } headers_out;
     /* the module context slot */
     ngx_http_modsecurity_ctx_t *ctx;
@@ -309,6 +310,8 @@ run_intervention(const char *scenario, int parameter)
     CHECK((ctx.native_logging_failed != 0) == (logged_early && parameter != 1));
     CHECK(failure_messages == (logged_early && parameter != 1));
     if (intervention_status == 403) CHECK(update_calls == 1 && updated_status == 403);
+    /* a redirect records its status for the audit log, without early logging */
+    else if (intervention_status == 302) CHECK(update_calls == 1 && updated_status == 302);
     else CHECK(update_calls == 0);
     if (intervention_url != NULL) {
         CHECK(request.headers_out.location == &pushed_header);
@@ -361,6 +364,8 @@ def program(pcre1: bool) -> str:
     source += NATIVE
     source += "\nstatic ngx_int_t\n" + function_definition(
         logging, "ngx_http_modsecurity_log_handler") + "\n"
+    source += "\nstatic ngx_int_t\n" + function_definition(
+        module, "ngx_http_modsecurity_redirect_failed") + "\n"
     source += "\nstatic int\n" + function_definition(
         module, "ngx_http_modsecurity_process_intervention") + "\n"
     return source + CASES

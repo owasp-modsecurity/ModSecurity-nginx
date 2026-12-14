@@ -105,6 +105,8 @@ typedef struct {
     unsigned intervention_triggered:1;
     unsigned request_body_processed:1;
     unsigned intervention_redirect:1;
+    unsigned request_headers_processed:1;
+    unsigned log_interventions_only:1;
     unsigned response_body_processed:1;
 } ngx_http_modsecurity_ctx_t;
 typedef struct { ngx_int_t use_error_log; } ngx_http_modsecurity_conf_t;
@@ -115,6 +117,7 @@ struct ngx_http_request_s {
     ngx_http_modsecurity_ctx_t *ctx;
     ngx_http_modsecurity_conf_t *conf;
     unsigned header_sent:1;
+    unsigned error_page:1;
     struct { ngx_list_t headers; ngx_table_elt_t *location; } headers_out;
 };
 
@@ -349,7 +352,20 @@ int main(int argc, char **argv)
         CHECK(early_log_calls == 1 && ctx.logged);
         CHECK(log_calls == 1 && strcmp(last_log, message) == 0 && error_calls == 0);
         CHECK(free_calls == 1);
+        /* an enforced status: nothing more to inspect on an error_page pass */
+        CHECK(ctx.intervention_triggered && !request.error_page);
         UNCHANGED_RESPONSE();
+    } else if (strcmp(name, "log-only") == 0) {
+        /* a request line nginx rejected: logged, not enforced */
+        ctx.log_interventions_only = 1;
+        arm(403, target, message);
+        result = ngx_http_modsecurity_process_intervention(&transaction, &request, 1);
+        CHECK(result == 0 && free_calls == 2);
+        CHECK(log_calls == 0 && error_calls == 1);
+        CHECK(strncmp(last_error, message, strlen(message)) == 0);
+        CHECK(strstr(last_error, "(not enforced: nginx did not accept the request line)") != NULL);
+        CHECK(!ctx.intervention_triggered && !ctx.intervention_redirect && !request.error_page);
+        NO_ACTION();
     } else if (strcmp(name, "deny-committed") == 0) {
         request.header_sent = 1;
         arm(403, NULL, message);
@@ -357,6 +373,7 @@ int main(int argc, char **argv)
         CHECK(result == NGX_ERROR);
         CHECK(status_calls == 1 && updated_status == 403 && early_log_calls == 0);
         CHECK(log_calls == 1 && error_calls == 0 && free_calls == 1);
+        CHECK(!ctx.intervention_triggered && !request.error_page);
         UNCHANGED_RESPONSE();
     } else if (strcmp(name, "status-200") == 0) {
         arm(200, NULL, message);
@@ -413,9 +430,12 @@ int main(int argc, char **argv)
         CHECK(location->value.data >= pool.storage && location->value.data < pool.storage + pool.used);
         CHECK(location->value.len == strlen(target));
         CHECK(memcmp(location->value.data, target, location->value.len) == 0);
-        /* the redirect status goes to the audit log; the log phase does not
-         * run here */
+        /*
+         * the redirect path records its status for the audit log (the header
+         * filter skips the transaction now) and does not run the log phase
+         */
         CHECK(status_calls == 1 && updated_status == 302 && early_log_calls == 0);
+        CHECK(ctx.intervention_triggered && !request.error_page);
         CHECK(log_calls == 1 && strcmp(last_log, message) == 0 && error_calls == 0);
         CHECK(free_calls == 2);
 #if MODSECURITY_SANITY_CHECKS
@@ -445,12 +465,21 @@ int main(int argc, char **argv)
         CHECK(result == (request.header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR));
         CHECK(ctx.intervention_redirect == 0 && free_calls == 2);
         CHECK(error_calls == 1 && strstr(last_error, "CR or LF") != NULL);
-        NO_ACTION();
+        UNCHANGED_RESPONSE();
+        CHECK(early_log_calls == 0 && !ctx.logged);
+        if (request.header_sent) {
+            CHECK(status_calls == 0 && !ctx.intervention_triggered && !request.error_page);
+        } else {
+            /* nginx's own 500, not an error_page: ngx_http_modsecurity_redirect_failed() */
+            CHECK(status_calls == 1 && updated_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
+            CHECK(ctx.intervention_triggered && request.error_page);
+        }
     } else if (strcmp(name, "redirect-committed") == 0) {
         request.header_sent = 1;
         arm(302, target, message);
         result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
         CHECK(result == NGX_ERROR && free_calls == 2 && log_calls == 1);
+        CHECK(!ctx.intervention_triggered && !request.error_page);
         NO_ACTION();
     } else if (strcmp(name, "redirect-allocation-failure") == 0) {
         fail_alloc = 1;
@@ -459,6 +488,8 @@ int main(int argc, char **argv)
         CHECK(result == NGX_HTTP_INTERNAL_SERVER_ERROR && alloc_calls == 1);
         CHECK(push_calls == 0 && clear_calls == 0 && free_calls == 2);
         CHECK(request.headers_out.location == &previous && previous.hash == 1);
+        CHECK(status_calls == 1 && updated_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
+        CHECK(ctx.intervention_triggered && request.error_page);
     } else if (strcmp(name, "redirect-list-failure") == 0) {
         fail_push = 1;
         arm(302, target, message);
@@ -466,6 +497,8 @@ int main(int argc, char **argv)
         CHECK(result == NGX_HTTP_INTERNAL_SERVER_ERROR);
         CHECK(alloc_calls == 1 && push_calls == 1 && clear_calls == 0 && free_calls == 2);
         CHECK(request.headers_out.location == &previous && previous.hash == 1);
+        CHECK(status_calls == 1 && updated_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
+        CHECK(ctx.intervention_triggered && request.error_page);
     } else if (strcmp(name, "missing-log") == 0) {
         arm(403, NULL, NULL);
         result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
@@ -542,6 +575,8 @@ def unit_program(module: str) -> str:
         PREAMBLE
         + "\nstatic ngx_http_modsecurity_ctx_t *\n"
         + function_definition(module, "ngx_http_modsecurity_get_module_ctx")
+        + "\nstatic ngx_int_t\n"
+        + function_definition(module, "ngx_http_modsecurity_redirect_failed")
         + "\nstatic int\n"
         + function_definition(module, "ngx_http_modsecurity_process_intervention")
         + CASES
@@ -646,7 +681,7 @@ def case_test(name: str):
 
 
 for case in (
-    "no-intervention", "deny-precommit", "deny-committed", "status-200",
+    "no-intervention", "deny-precommit", "log-only", "deny-committed", "status-200",
     "nondisruptive-result", "no-result-owned-outputs", "invalid-native-results",
     "redirect-owned", "redirect-status", "redirect-encoded-crlf",
     "redirect-actual-crlf", "redirect-actual-crlf-committed", "redirect-committed",

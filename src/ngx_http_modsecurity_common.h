@@ -124,6 +124,8 @@ typedef struct {
      * r->headers_out.location, which the response may carry anyway.
      */
     unsigned intervention_redirect:1;
+    unsigned request_headers_processed:1;
+    unsigned log_interventions_only:1;
     /*
      * msc_process_response_body() ran: the response-body phase is a one-shot
      * finalize, so later body filter invocations for the same transaction
@@ -137,7 +139,6 @@ typedef struct {
      * ("satisfy any"); the precontent handler goes on with it.
      */
     unsigned access_fallback:1;
-    unsigned body_read_failed:1;
 } ngx_http_modsecurity_ctx_t;
 
 

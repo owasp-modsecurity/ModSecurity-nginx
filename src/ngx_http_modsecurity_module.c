@@ -186,6 +186,31 @@ ngx_inline char *ngx_str_to_char(ngx_str_t a, ngx_pool_t *p)
 
 
 /*
+ * A redirect that ngx_http_modsecurity_process_intervention() cannot apply
+ * (CR or LF in the URL, which the rule may take from the request, or an
+ * allocation failure) is replaced with a 500, which nginx answers with its
+ * own error page: r->error_page keeps nginx from using an error_page for it
+ * (ngx_http_special_response_handler()).  Otherwise a client could turn the
+ * redirect into a 500 (with CR or LF) and, with an error_page for 500 to a
+ * proxied location, have the request the rule matched passed on (phase 1 or
+ * 2), or its response fetched again (phase 3), with no inspection: as after
+ * any enforced intervention, the access handler and the filters do not
+ * inspect the request again (intervention_triggered).
+ */
+static ngx_int_t
+ngx_http_modsecurity_redirect_failed(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx)
+{
+    msc_update_status_code(ctx->modsec_transaction,
+                           NGX_HTTP_INTERNAL_SERVER_ERROR);
+    ctx->intervention_triggered = 1;
+    r->error_page = 1;
+
+    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+}
+
+
+/*
  * Applies the intervention libModSecurity holds for the transaction.
  *
  * Returns 0 when there is nothing to do, or the HTTP status to finalize the
@@ -249,10 +274,26 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
     }
 
     // logging to nginx error log can be disable by setting `modsecurity_use_error_log` to off
-    if (mcf->use_error_log) {
+    if (mcf->use_error_log && ctx->log_interventions_only) {
+        ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
+                      "%s (not enforced: nginx did not accept the request line)",
+                      intervention.log != NULL
+                      ? intervention.log : "(no log message was specified)");
+
+    } else if (mcf->use_error_log) {
         ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0, "%s",
                       intervention.log != NULL
                       ? intervention.log : "(no log message was specified)");
+    }
+
+    if (ctx->log_interventions_only) {
+        /*
+         * See ngx_http_modsecurity_access_process_intervention(): logged
+         * above, not enforced.  The transaction keeps the status of the
+         * response nginx sends, for the audit log.
+         */
+        status = 0;
+        goto done;
     }
 
     if (intervention.url != NULL)
@@ -275,7 +316,8 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
                 ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
                     "ModSecurity: the redirect URL contains CR or LF, not redirecting");
             }
-            status = r->header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
+            status = r->header_sent
+                     ? NGX_ERROR : ngx_http_modsecurity_redirect_failed(r, ctx);
             goto done;
         }
 
@@ -294,7 +336,7 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
 
         url = ngx_pnalloc(r->pool, len);
         if (url == NULL) {
-            status = NGX_HTTP_INTERNAL_SERVER_ERROR;
+            status = ngx_http_modsecurity_redirect_failed(r, ctx);
             goto done;
         }
 
@@ -313,7 +355,7 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
          */
         location = ngx_list_push(&r->headers_out.headers);
         if (location == NULL) {
-            status = NGX_HTTP_INTERNAL_SERVER_ERROR;
+            status = ngx_http_modsecurity_redirect_failed(r, ctx);
             goto done;
         }
 
@@ -333,7 +375,16 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
         ngx_http_modsecurity_store_ctx_header(r, &location->key, &location->value);
 #endif
 
+        /*
+         * The header filter does not pass the response of an intervention
+         * to the library (intervention_triggered): give it the status here,
+         * as for a status without a URL below, for a redirect raised before
+         * the header filter, or in place of the status the filter passed.
+         */
+        msc_update_status_code(transaction, intervention.status);
+
         ctx->intervention_redirect = 1;
+        ctx->intervention_triggered = 1;
 
         /*
          * The header filter passes the status of the response to the
@@ -375,6 +426,16 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
             goto done;
         }
         dd("intervention -- returning code: %d", intervention.status);
+
+        /*
+         * Every caller enforces a status > 0: when nginx serves the request
+         * again (error_page), there is nothing more to inspect.  The same
+         * holds for the redirect above; for the 500 that replaces a redirect
+         * this function cannot apply, see
+         * ngx_http_modsecurity_redirect_failed().
+         */
+        ctx->intervention_triggered = 1;
+
         status = intervention.status;
         goto done;
     }

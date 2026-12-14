@@ -50,6 +50,54 @@ ngx_http_modsecurity_request_read(ngx_http_request_t *r)
 
 
 /*
+ * The HTTP/1.x parser sets r->method as soon as it has read a known method,
+ * and r->method_name only once the request line is complete: a request line
+ * rejected after the method keeps only the former (HTTP/2 and HTTP/3 store
+ * the name first).  Empty for NGX_HTTP_UNKNOWN, e.g. HTTP/2 without :method.
+ */
+static ngx_str_t
+ngx_http_modsecurity_method_name(ngx_http_request_t *r)
+{
+    ngx_uint_t  i;
+    static struct {
+        ngx_uint_t  method;
+        ngx_str_t   name;
+    } methods[] = {
+        { NGX_HTTP_GET, ngx_string("GET") },
+        { NGX_HTTP_HEAD, ngx_string("HEAD") },
+        { NGX_HTTP_POST, ngx_string("POST") },
+        { NGX_HTTP_PUT, ngx_string("PUT") },
+        { NGX_HTTP_DELETE, ngx_string("DELETE") },
+        { NGX_HTTP_MKCOL, ngx_string("MKCOL") },
+        { NGX_HTTP_COPY, ngx_string("COPY") },
+        { NGX_HTTP_MOVE, ngx_string("MOVE") },
+        { NGX_HTTP_OPTIONS, ngx_string("OPTIONS") },
+        { NGX_HTTP_PROPFIND, ngx_string("PROPFIND") },
+        { NGX_HTTP_PROPPATCH, ngx_string("PROPPATCH") },
+        { NGX_HTTP_LOCK, ngx_string("LOCK") },
+        { NGX_HTTP_UNLOCK, ngx_string("UNLOCK") },
+        { NGX_HTTP_PATCH, ngx_string("PATCH") },
+        { NGX_HTTP_TRACE, ngx_string("TRACE") },
+#ifdef NGX_HTTP_CONNECT
+        { NGX_HTTP_CONNECT, ngx_string("CONNECT") },
+#endif
+    };
+
+    if (r->method_name.len) {
+        return r->method_name;
+    }
+
+    for (i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        if (r->method == methods[i].method) {
+            return methods[i].name;
+        }
+    }
+
+    return r->method_name;
+}
+
+
+/*
  * With "satisfy any" the access phase checker takes a 401 or 403 (and,
  * since nginx 1.31.0, a 407) returned by a handler as one vote only and
  * serves the request if another access module (allow, auth_basic,
@@ -74,6 +122,137 @@ ngx_http_modsecurity_access_intervention(ngx_http_request_t *r,
     ngx_http_finalize_request(r, status);
 
     return NGX_DONE;
+}
+
+
+/*
+ * nginx did not accept the request line (an invalid or too long request
+ * line, an invalid URI, an unsupported version: 400, 414, 505) and serves
+ * its error_page for it.  The
+ * rules then run, on the error page pass, for a request of which they see
+ * neither the URI (REQUEST_URI is empty) nor the headers the client sent,
+ * and whose target nginx never serves: nginx has answered it already.
+ * Their phase 1 and 2 interventions are logged but not enforced, and the
+ * client gets nginx's response.  Otherwise rules that check the request
+ * line, such as the CRS rules on an empty URI or a missing Host header
+ * (920100, 920280), would replace nginx's 400 with a 403 and the custom
+ * error page with the built-in one.
+ *
+ * nginx stores r->unparsed_uri only once it has accepted the request line,
+ * and it is never empty then: an absolute URI with an empty path keeps the
+ * "/".  r->http_protocol is no sign of it: nginx sets it before it checks
+ * the URI.  For such a request the phases run only through an internal
+ * redirect: r->internal, not r->error_page, which nginx does not set with
+ * recursive_error_pages.  A request that nginx rejects after it has stored
+ * the URI (an invalid host in the request line, no Host header, an invalid
+ * or too large header: 400, 494) is inspected and blocked as any other.
+ *
+ * HTTP/2 and HTTP/3 have no r->request_start, and their interventions stay
+ * enforced: nginx may have read the headers of a request whose
+ * pseudo-headers it rejects, and an error_page to a proxied URI would pass
+ * them on.
+ */
+static ngx_uint_t
+ngx_http_modsecurity_request_line_rejected(ngx_http_request_t *r)
+{
+    return r->internal && r->request_start != NULL
+           && r->unparsed_uri.len == 0;
+}
+
+
+/*
+ * nginx refused the body of an HTTP/1.x request after it had parsed its
+ * Content-Length, in ngx_http_process_request_header(): its framing (a
+ * Content-Length together with Transfer-Encoding, Transfer-Encoding on
+ * HTTP/1.0: 400; an unknown Transfer-Encoding: 501), or the request itself
+ * (TRACE: 405; CONNECT with a body: 405 unless the tunnel module allows
+ * it, 400 then since nginx 1.31.3), whether its body comes by
+ * Content-Length or chunked.  It serves the error_page of such a request
+ * without discarding the body
+ * (ngx_http_special_response_handler() does so only when there is no
+ * error_page), and r->headers_in.content_length_n still holds the length
+ * it has refused: reading that body would wait, with no response, until
+ * client_body_timeout, for a body the client may never send in that form.
+ *
+ * An HTTP/1.x request with a Transfer-Encoding nginx accepts is chunked:
+ * r->headers_in.transfer_encoding without r->headers_in.chunked is left
+ * only by these requests, and by those that nginx rejected before it
+ * checked Transfer-Encoding (no Host header, an invalid Content-Length, a
+ * bad header line), which have no length to read.  Not so before nginx
+ * 1.17.9, which accepts "Transfer-Encoding: identity".  The method is
+ * taken from the request line, as an error_page to a URI changes r->method
+ * to GET; nginx refuses TRACE in every version, and CONNECT since 1.21.1
+ * (before, it serves it as any other method).  The body of a CONNECT that
+ * nginx 1.31.0 to 1.31.2 accepts through the tunnel module is dropped too
+ * on an internal redirect: it is not passed on uninspected.  HTTP/2 and
+ * HTTP/3 frame the body themselves: keep reading the body there.  Which
+ * Transfer-Encoding header nginx accepts over HTTP/2 depends on its version
+ * (see tests/modsecurity-request-body-h2.t).
+ */
+static ngx_uint_t
+ngx_http_modsecurity_body_refused(ngx_http_request_t *r)
+{
+    ngx_str_t         line;
+    ngx_table_elt_t  *te;
+
+    if (!r->internal || r->http_version > NGX_HTTP_VERSION_11) {
+        return 0;
+    }
+
+    te = r->headers_in.transfer_encoding;
+
+    if (te != NULL && !r->headers_in.chunked
+#if defined(nginx_version) && nginx_version < 1017009
+        && !(te->value.len == 8
+             && ngx_strncasecmp(te->value.data, (u_char *) "identity", 8)
+                == 0)
+#endif
+       )
+    {
+        return 1;
+    }
+
+    if ((r->headers_in.content_length_n <= 0 && !r->headers_in.chunked)
+        || r->request_start == NULL || r->http_protocol.len == 0)
+    {
+        return 0;
+    }
+
+    line = r->request_line;
+
+    if (line.len > 6 && ngx_strncmp(line.data, "TRACE ", 6) == 0) {
+        return 1;
+    }
+
+#if defined(nginx_version) && nginx_version >= 1021001
+    if (line.len > 8 && ngx_strncmp(line.data, "CONNECT ", 8) == 0) {
+        return 1;
+    }
+#endif
+
+    return 0;
+}
+
+
+/*
+ * ngx_http_modsecurity_process_intervention() for phases 1 and 2: logs, but
+ * does not enforce, an intervention for a request line nginx rejected.
+ */
+static int
+ngx_http_modsecurity_access_process_intervention(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_int_t early_log)
+{
+    int  ret;
+
+    ctx->log_interventions_only =
+        ngx_http_modsecurity_request_line_rejected(r);
+
+    ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction,
+                                                    r, early_log);
+
+    ctx->log_interventions_only = 0;
+
+    return ret;
 }
 
 
@@ -163,7 +342,7 @@ ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
          * ModSecurity may perform stream inspection on this buffer,
          * it may ask for a intervention in consequence of that.
          */
-        rc = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
+        rc = ngx_http_modsecurity_access_process_intervention(r, ctx, 0);
         if (rc > 0) {
             break;
         }
@@ -197,6 +376,15 @@ ngx_http_modsecurity_internal_error(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
+    /*
+     * As for a redirect that cannot be applied
+     * (ngx_http_modsecurity_redirect_failed()): nginx answers the 500 with
+     * its own error page, not an error_page, which would pass the request
+     * that was not inspected on (intervention_triggered keeps the access
+     * handler from running again there).
+     */
+    r->error_page = 1;
+
     msc_update_status_code(ctx->modsec_transaction,
                            NGX_HTTP_INTERNAL_SERVER_ERROR);
 
@@ -211,11 +399,12 @@ ngx_http_modsecurity_internal_error(ngx_http_request_t *r,
  * request was not inspected, so it must not be served.  A rule of the phase
  * may have matched before the failure: enforce its intervention, with its
  * message, status and Location, on an error page too, as that is not served
- * either.  Otherwise end the request with a 500, see
- * ngx_http_modsecurity_internal_error().  Either way mark the transaction
- * the way an intervention does.  The access phase checker finalizes a 500
- * or NGX_ERROR under "satisfy any" as well: it takes only a 401, 403 or 407
- * as a vote.
+ * either (only logged for a request line nginx rejected, see
+ * ngx_http_modsecurity_access_process_intervention()).  Otherwise end the
+ * request with a 500, see ngx_http_modsecurity_internal_error().  Either
+ * way mark the transaction the way an intervention does.  The access phase
+ * checker finalizes a 500 or NGX_ERROR under "satisfy any" as well: it
+ * takes only a 401, 403 or 407 as a vote.
  */
 static ngx_int_t
 ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
@@ -235,8 +424,7 @@ ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
 
     ctx->intervention_triggered = 1;
 
-    status = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction,
-                                                       r, 1);
+    status = ngx_http_modsecurity_access_process_intervention(r, ctx, 1);
     if (status > 0) {
         return ngx_http_modsecurity_access_intervention(r, status);
     }
@@ -394,9 +582,8 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
          * phase checker finalizes it with the returned status.
          */
         dd("Processing intervention with the connection information filled in");
-        ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
+        ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 1);
         if (ret > 0) {
-            ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
 
@@ -429,10 +616,71 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
                 break;
         }
 
+        ngx_str_t method = ngx_http_modsecurity_method_name(r);
+
+        if (r->internal && r->request_line.len
+            && (r->request_start == NULL || r->http_protocol.len))
+        {
+            /*
+             * An internal redirect may have changed the method to GET
+             * (error_page to a URI, X-Accel-Redirect): pass the method of
+             * the request line, as the URI is the one of the request line
+             * too.  Only a request line that nginx has parsed: for one it
+             * rejected, ngx_http_log_error_handler() fills r->request_line
+             * from r->request_start when it logs the error, so it would
+             * depend on the error_log level.  r->request_end is no sign of
+             * a parsed line (nginx sets it before it rejects a CR without
+             * LF, or an HTTP/0.9 method other than GET); r->http_protocol.len
+             * is set only once the line parsed.  HTTP/2 and HTTP/3 have no
+             * r->request_start, and build the request line only once the
+             * pseudo-headers parsed.
+             */
+            u_char *p = ngx_strlchr(r->request_line.data,
+                r->request_line.data + r->request_line.len, ' ');
+
+            if (p != NULL) {
+                method.data = r->request_line.data;
+                method.len = p - r->request_line.data;
+            }
+        }
+
+        if (ngx_http_modsecurity_request_line_rejected(r)
+            && r->method_end != NULL)
+        {
+            /*
+             * A request line nginx did not accept: for the error_page to a
+             * URI that serves it, ngx_http_send_error_page() changes any
+             * method but HEAD to GET (nginx refuses a named location while
+             * the URI is empty), and r->request_line is filled only if the
+             * error is logged.  When the parser reaches the space after the
+             * method, known or not, it points r->method_end at the method's
+             * last character, and ngx_http_alloc_large_header_buffer() moves
+             * it with the line: the client's method runs from
+             * r->request_start to there, however far the parser got.
+             */
+            method.data = r->request_start;
+            method.len = r->method_end - r->request_start + 1;
+        }
+
         const char *n_uri = ngx_str_to_char(r->unparsed_uri, r->pool);
-        const char *n_method = ngx_str_to_char(r->method_name, r->pool);
+        const char *n_method = ngx_str_to_char(method, r->pool);
         if (n_uri == (char*)-1 || n_method == (char*)-1) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        if (ngx_http_modsecurity_request_line_rejected(r)) {
+            /*
+             * The rules see what nginx kept of the request line it did not
+             * accept: no URI, and the client's method (see above).  A line
+             * nginx rejected before the space after the method (an invalid
+             * character, a method too long for the buffer) keeps the method
+             * nginx set for the error page (GET).
+             */
+            if (n_uri == NULL) {
+                n_uri = "";
+            }
+            if (n_method == NULL) {
+                n_method = "";
+            }
         }
         if (n_uri == NULL) {
             dd("uri is of length zero");
@@ -448,9 +696,8 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         }
 
         dd("Processing intervention with the transaction information filled in (uri, method and version)");
-        ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
+        ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 1);
         if (ret > 0) {
-            ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
 
@@ -507,14 +754,12 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
                                                              ret);
         }
         dd("Processing intervention with the request headers information filled in");
-        ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 1);
-        if (r->error_page) {
-            return NGX_DECLINED;
-            }
+        ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 1);
         if (ret > 0) {
-            ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
+
+        ctx->request_headers_processed = 1;
     }
 
 #if 1
@@ -537,6 +782,39 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
+    if (!ctx->body_requested
+        && r->request_body == NULL && !r->discard_body
+        && ngx_http_modsecurity_body_refused(r))
+    {
+        /*
+         * Drop the length of the body nginx refused, so that neither this
+         * module nor the error_page target reads a body by it: a proxied
+         * named location would send the refused Content-Length upstream,
+         * with a body that may never come.  The rules of phase 2 run
+         * without a body.  ngx_http_discard_request_body() is no help: it
+         * keeps r->headers_in.content_length_n until it has read the body.
+         * This is done before the checks below, so that it also covers a
+         * further error_page pass (recursive_error_pages) after an
+         * intervention.  Only while nobody has read the body or discards
+         * it: nginx discards it by content_length_n (the 413 of
+         * client_max_body_size on a recursive error_page pass), and a body
+         * already read keeps the length it was read with.
+         *
+         * As nginx does when it serves no error_page, no "100 Continue" is
+         * sent.  The connection is not kept alive, and the lingering close
+         * reads and drops what the client still sends, instead of a reset
+         * over the unread body: this overrides nginx, which does not linger
+         * after a 400 (ngx_http_special_response_handler()).
+         */
+        ctx->body_requested = 1;
+        r->expect_tested = 1;
+        r->keepalive = 0;
+        r->headers_in.content_length = NULL;
+        r->headers_in.content_length_n = -1;
+        r->headers_in.chunked = 0;
+        r->lingering_close = 1;
+    }
+
     if (ctx->request_body_error) {
         /*
          * The saved request body could not be read on an earlier pass, and
@@ -554,8 +832,20 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         return NGX_DECLINED;
     }
 
+    /*
+     * The request is served again (error_page) after an intervention this
+     * module has raised: nothing more to inspect.
+     */
     if (ctx->intervention_triggered) {
         return NGX_DECLINED;
+    }
+
+    /*
+     * An internal error stopped phase 1 on an earlier pass, and nginx serves
+     * the request again (error_page 500): do not pass it on uninspected.
+     */
+    if (!ctx->request_headers_processed) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
     if (ctx->waiting_more_body == 1)
@@ -574,7 +864,6 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
             r->main->count);
 
         ctx->waiting_more_body = 0;
-        ctx->body_read_failed = 1;
     }
 
     if (ctx->body_requested == 0)
@@ -610,14 +899,6 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
     (nginx_version >= 1003000 && nginx_version < 1003009)
             r->main->count--;
 #endif
-
-            /*
-             * The read can fail within this call as well (a part of the body
-             * came with the headers, the next read brings a bad chunk): the
-             * error_page pass must then enforce its verdict on what was read,
-             * as after a failure while waiting for the body.
-             */
-            ctx->body_read_failed = 1;
 
             return rc;
         }
@@ -668,20 +949,15 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
          * function.
          */
 
-        /*
-         * The body read failed after a part of it was written to the
-         * temporary file (h468: the request goes on to an error_page or
-         * post_action target): nginx adds the buffer in the file only once
-         * the body is complete, so the part written is in no buffer.  Read
-         * it first; the part after the last write is still in memory, in
-         * bufs, and follows in the loop below.
-         */
         if (r->request_body == NULL) {
             /*
              * ngx_http_read_client_request_body() returns NGX_OK without
              * allocating r->request_body while nginx is already discarding
              * the body (r->discard_body), e.g. when the error_page of a 413
-             * raised on Content-Length is processed. Nothing to inspect.
+             * raised on Content-Length is processed; nor is there a body
+             * once this module has dropped the length of a body nginx
+             * refused (ngx_http_modsecurity_body_refused()).  Nothing to
+             * inspect.
              */
             dd("request body is being discarded, nothing to inspect.");
 
@@ -692,6 +968,15 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         {
             ngx_buf_t  b;
             off_t      written;
+
+            /*
+             * The body read failed after a part of it was written to the
+             * temporary file (h468: the request goes on to an error_page or
+             * post_action target): nginx adds the buffer in the file only once
+             * the body is complete, so the part written is in no buffer.  Read
+             * it first; the part after the last write is still in memory, in
+             * bufs, and follows in the loop below.
+             */
 
             ngx_memzero(&b, sizeof(ngx_buf_t));
             b.in_file = 1;
@@ -765,7 +1050,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
              * it looks at a pending intervention, and that rule could
              * replace or clear it.
              */
-            ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
+            ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 0);
             if (ret > 0) {
                 ctx->intervention_triggered = 1;
                 return ngx_http_modsecurity_access_intervention(r, ret);
@@ -791,10 +1076,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         ctx->request_body_processed = 1;
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
 
-        ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
-        if (r->error_page && !ctx->body_read_failed) {
-            return NGX_DECLINED;
-            }
+        ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 0);
         if (ret > 0) {
             ctx->intervention_triggered = 1;
             return ngx_http_modsecurity_access_intervention(r, ret);

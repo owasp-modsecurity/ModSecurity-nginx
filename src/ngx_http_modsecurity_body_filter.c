@@ -166,6 +166,8 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         if (worth_to_fail)
         {
             dd("%d header(s) were not inspected by ModSecurity, so exiting", worth_to_fail);
+            /* the log handler must not run the response body phase */
+            ctx->response_body_processed = 1;
             return ngx_http_filter_finalize_request(r,
                 &ngx_http_modsecurity_module, NGX_HTTP_INTERNAL_SERVER_ERROR);
         }

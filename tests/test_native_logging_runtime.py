@@ -69,9 +69,14 @@ DOUBLES = r"""
 struct ngx_http_request_s {
     ngx_pool_t *pool;
     ngx_connection_t *connection;
+    ngx_http_request_t *main;
     unsigned header_sent:1;
     unsigned error_page:1;
-    struct { ngx_list_t headers; ngx_table_elt_t *location; } headers_out;
+    unsigned header_only:1;
+    unsigned post_action:1;
+    struct {
+        ngx_uint_t status; ngx_list_t headers; ngx_table_elt_t *location;
+    } headers_out;
     /* the module context slot */
     ngx_http_modsecurity_ctx_t *ctx;
     ngx_http_modsecurity_conf_t *conf;
@@ -79,6 +84,8 @@ struct ngx_http_request_s {
 #define NGX_OK 0
 #define NGX_ERROR (-1)
 #define NGX_LOG_ERR 4
+#define NGX_LOG_WARN 5
+#define NGX_HTTP_SWITCHING_PROTOCOLS 101
 #define NGX_HTTP_INTERNAL_SERVER_ERROR 500
 #define dd(...) ((void) 0)
 #define ngx_string(str) { sizeof(str) - 1, (u_char *) str }
@@ -98,6 +105,7 @@ static Transaction native_transaction;
 static ngx_table_elt_t pushed_header;
 static ngx_http_request_t *active_request;
 static int log_result = 1, log_calls, log_reenter, error_calls, failure_messages;
+static int body_calls, body_reenter, body_log_calls, rule_messages, not_applied_messages;
 static int intervention_status, update_calls, updated_status;
 static const char *intervention_url;
 static ngx_int_t nested_log_result = 12345;
@@ -115,11 +123,17 @@ ngx_log_error(ngx_uint_t level, ngx_log_t *log, int err, const char *fmt, ...)
 {
     char message[256];
     va_list args;
-    (void) level; (void) log; (void) err;
+    (void) log; (void) err;
     va_start(args, fmt);
     vsnprintf(message, sizeof(message), fmt, args);
     va_end(args);
     ++error_calls;
+    if (level == NGX_LOG_ERR && strcmp(message, "matched") == 0) ++rule_messages;
+    if (level == NGX_LOG_WARN
+        && strstr(message, "the intervention could not be applied") != NULL)
+    {
+        ++not_applied_messages;
+    }
     if (strncmp(message, "ModSecurity: the logging phase ", 31) == 0
         || strncmp(message, "ModSecurity: no transaction ", 28) == 0)
     {
@@ -185,6 +199,19 @@ PCRE2 = r"""
 """
 
 NATIVE = r"""
+/* the response body phase the log handler runs for a response cut short */
+static int
+msc_process_response_body(Transaction *t)
+{
+    (void) t; ++body_calls;
+    /* the logging phase must not have run yet */
+    body_log_calls = log_calls;
+    if (body_reenter && body_calls == 1) {
+        nested_log_result = ngx_http_modsecurity_log_handler(active_request);
+    }
+    return 1;
+}
+
 static int
 msc_process_logging(Transaction *t)
 {
@@ -220,6 +247,8 @@ setup(ngx_http_request_t *request, ngx_pool_t *pool, ngx_connection_t *connectio
     memset(ctx, 0, sizeof(*ctx));
     request->pool = pool; request->connection = connection;
     request->ctx = ctx; request->conf = conf;
+    request->main = request;
+    request->headers_out.status = 200;
     ctx->modsec_transaction = &native_transaction;
     active_request = request;
 }
@@ -256,6 +285,83 @@ run_logging(const char *scenario, int parameter)
     CHECK(failure_messages == (result != NGX_OK) && error_calls == failure_messages);
     CHECK(ctx.logged && (ctx.native_logging_failed != 0) == (result != NGX_OK));
     CHECK(!connection.error && !request.header_sent && request.headers_out.location == NULL);
+    return pcre_restored();
+}
+
+/*
+ * A response that was sent without its last buffer: the log handler runs the
+ * response body phase before the logging phase, at most once, and only for
+ * a main request that sent a response with a body.
+ */
+static int
+run_late_body(const char *scenario, int parameter)
+{
+    ngx_pool_t pool = {0};
+    ngx_connection_t connection = {0};
+    ngx_http_modsecurity_conf_t conf = {1};
+    ngx_http_modsecurity_ctx_t ctx;
+    ngx_http_request_t request = {0}, main_request = {0};
+    ngx_int_t result;
+    int runs = 1;
+    setup(&request, &pool, &connection, &ctx, &conf);
+    ctx.processed = 1;
+    ctx.use_error_log = 1;
+    request.header_sent = 1;
+    log_result = 1;
+    if (strcmp(scenario, "body-deny") == 0) intervention_status = 403;
+    else if (strcmp(scenario, "body-redirect") == 0) {
+        intervention_status = 302; intervention_url = "http://example.test/";
+    }
+    else if (strcmp(scenario, "body-deny-quiet") == 0) {
+        intervention_status = 403; ctx.use_error_log = 0;
+    }
+    else if (strcmp(scenario, "body-reenter") == 0) body_reenter = 1;
+    /*
+     * The log handler decides on what the header filter recorded, not on
+     * r->header_only or the status, which a post_action changes.
+     */
+    else if (strcmp(scenario, "body-post-action") == 0) {
+        request.header_only = 1; request.post_action = 1;
+    }
+    else if (strcmp(scenario, "body-header-only") == 0) { ctx.no_response_body = 1; runs = 0; }
+    else if (strcmp(scenario, "body-post-action-header-only") == 0) {
+        request.header_only = 1; request.post_action = 1;
+        ctx.no_response_body = 1; runs = 0;
+    }
+    else if (strcmp(scenario, "body-upgrade") == 0) {
+        request.headers_out.status = NGX_HTTP_SWITCHING_PROTOCOLS;
+        ctx.no_response_body = 1; runs = 0;
+    }
+    else if (strcmp(scenario, "body-post-action-upgrade") == 0) {
+        /* the post_action answered 200 after the 101 */
+        request.headers_out.status = 200; request.header_only = 1;
+        request.post_action = 1; ctx.no_response_body = 1; runs = 0;
+    }
+    else if (strcmp(scenario, "body-not-sent") == 0) { request.header_sent = 0; runs = 0; }
+    else if (strcmp(scenario, "body-not-processed") == 0) { ctx.processed = 0; runs = 0; }
+    else if (strcmp(scenario, "body-done") == 0) { ctx.response_body_processed = 1; runs = 0; }
+    else if (strcmp(scenario, "body-intervention") == 0) { ctx.intervention_triggered = 1; runs = 0; }
+    else if (strcmp(scenario, "body-subrequest") == 0) { request.main = &main_request; runs = 0; }
+    else if (strcmp(scenario, "body-missing") == 0) { ctx.modsec_transaction = NULL; runs = 0; }
+    else if (strcmp(scenario, "body") != 0) return 2;
+    (void) parameter;
+
+    result = ngx_http_modsecurity_log_handler(&request);
+    CHECK(body_calls == runs && (ctx.response_body_processed != 0) == (runs || strcmp(scenario, "body-done") == 0));
+    /* the response body phase runs before the logging phase */
+    CHECK(body_log_calls == 0);
+    CHECK(log_calls == (ctx.modsec_transaction != NULL ? 1 : 0));
+    CHECK(result == (ctx.modsec_transaction != NULL ? NGX_OK : NGX_ERROR));
+    /* a call re-entering from the response body phase runs nothing */
+    if (body_reenter) CHECK(nested_log_result == NGX_ERROR && log_calls == 1);
+    /* the intervention is logged, but it cannot change the status */
+    CHECK(update_calls == 0 && request.headers_out.location == NULL);
+    CHECK(rule_messages == (intervention_status != 0 && ctx.use_error_log));
+    CHECK(not_applied_messages == (intervention_status != 0));
+    CHECK(pcre_restored() == 0);
+    /* a repeated call runs neither phase again */
+    CHECK(ngx_http_modsecurity_log_handler(&request) == result);
+    CHECK(body_calls == runs && log_calls == (ctx.modsec_transaction != NULL ? 1 : 0));
     return pcre_restored();
 }
 
@@ -339,6 +445,7 @@ main(int argc, char **argv)
 {
     CHECK(argc == 3);
     if (strcmp(argv[1], "log-nested-pool") == 0) return run_nested_pool();
+    if (strncmp(argv[1], "body", 4) == 0) return run_late_body(argv[1], atoi(argv[2]));
     if (strncmp(argv[1], "log-", 4) == 0) return run_logging(argv[1], atoi(argv[2]));
     return run_intervention(argv[1], atoi(argv[2]));
 }
@@ -424,6 +531,29 @@ class NativeLoggingRuntimeTests(unittest.TestCase):
             for result in (0, 1):
                 with self.subTest(scenario=scenario, result=result):
                     self.case(scenario, result)
+
+    # The response body phase that the log handler runs for a response
+    # which was sent without its last buffer (GHSA-jqxg).
+
+    def test_late_response_body_phase_runs_once_before_logging(self):
+        for scenario in ("body", "body-reenter", "body-post-action"):
+            with self.subTest(scenario=scenario):
+                self.case(scenario)
+
+    def test_late_response_body_intervention_is_logged_not_applied(self):
+        for scenario in ("body-deny", "body-redirect", "body-deny-quiet"):
+            with self.subTest(scenario=scenario):
+                self.case(scenario)
+
+    def test_late_response_body_phase_is_skipped(self):
+        for scenario in ("body-header-only", "body-post-action-header-only",
+                         "body-upgrade", "body-post-action-upgrade",
+                         "body-not-sent",
+                         "body-not-processed", "body-done",
+                         "body-intervention", "body-subrequest",
+                         "body-missing"):
+            with self.subTest(scenario=scenario):
+                self.case(scenario)
 
 
 if __name__ == "__main__":

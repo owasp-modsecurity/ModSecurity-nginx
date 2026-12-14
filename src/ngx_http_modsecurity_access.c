@@ -656,7 +656,8 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
         r->write_event_handler = ngx_http_core_run_phases;
 
-        ngx_chain_t *chain = r->request_body->bufs;
+        ngx_chain_t *chain = r->request_body != NULL
+                             ? r->request_body->bufs : NULL;
 
         /**
          * TODO: Speed up the analysis by sending chunk while they arrive.
@@ -675,7 +676,16 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
          * it first; the part after the last write is still in memory, in
          * bufs, and follows in the loop below.
          */
-        if (r->request_body->temp_file != NULL
+        if (r->request_body == NULL) {
+            /*
+             * ngx_http_read_client_request_body() returns NGX_OK without
+             * allocating r->request_body while nginx is already discarding
+             * the body (r->discard_body), e.g. when the error_page of a 413
+             * raised on Content-Length is processed. Nothing to inspect.
+             */
+            dd("request body is being discarded, nothing to inspect.");
+
+        } else if (r->request_body->temp_file != NULL
             && r->request_body->temp_file->file.fd != NGX_INVALID_FILE
             && r->request_body->temp_file->file.offset > 0
             && (chain == NULL || !chain->buf->in_file))

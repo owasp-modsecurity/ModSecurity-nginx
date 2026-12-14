@@ -32,7 +32,7 @@ import subprocess
 import tempfile
 import unittest
 
-from runtime_harness import find_compiler, function_definition
+from runtime_harness import MSVC_NGINX_WARNINGS, find_compiler, function_definition
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "src" / "ngx_http_modsecurity_module.c"
@@ -623,7 +623,7 @@ class NativeInterventionRuntimeTests(unittest.TestCase):
         for sanity in (0, 1):
             binary = directory / f"native-intervention-{sanity}{suffix}"
             if msvc:
-                flags = ["/nologo", "/std:c17", "/W4", "/WX",
+                flags = ["/nologo", "/std:c17", "/W4", "/WX", *MSVC_NGINX_WARNINGS,
                          f"/DMODSECURITY_SANITY_CHECKS={sanity}", str(source),
                          f"/Fe{binary}", f"/Fo{directory / ('native-' + str(sanity) + '.obj')}"]
             else:

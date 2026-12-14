@@ -3,8 +3,9 @@
 Such a harness copies functions from src/ into a C program, next to small
 doubles for NGINX and libModSecurity, and builds it with the compiler CC
 names: GCC or Clang with -std=c17 -Wall -Wextra -Werror, or MSVC cl with
-/std:c17 /W4 /WX.  unittest discovery with -s tests puts this directory on
-sys.path, so the harnesses import it as runtime_harness.
+/std:c17 /W4 /WX (with C4244 and C4267 off, as nginx has them).  unittest
+discovery with -s tests puts this directory on sys.path, so the harnesses
+import it as runtime_harness.
 """
 
 from __future__ import annotations
@@ -68,6 +69,11 @@ def find_compiler() -> tuple[list[str], bool]:
     return compiler, msvc
 
 
+# The warnings nginx disables for MSVC in src/os/win32/ngx_win32_config.h
+# that the module's code can raise.
+MSVC_NGINX_WARNINGS = ("/wd4244", "/wd4267")
+
+
 def build_program(test_class: type[unittest.TestCase], program: str,
                   name: str, flags: Sequence[str] = ()) -> Path:
     """Build program as name in a directory removed after test_class.
@@ -83,7 +89,11 @@ def build_program(test_class: type[unittest.TestCase], program: str,
     source.write_text(program, encoding="utf-8")
     binary = directory / (f"{name}.exe" if os.name == "nt" else name)
     if msvc:
-        options = ["/nologo", "/std:c17", "/W4", "/WX", *flags, str(source),
+        # nginx compiles with -W4 -WX, but src/os/win32/ngx_win32_config.h
+        # disables C4244 and C4267 (possible loss of data in a conversion);
+        # the programs here use their own nginx doubles, so disable them here.
+        options = ["/nologo", "/std:c17", "/W4", "/WX", *MSVC_NGINX_WARNINGS,
+                   *flags, str(source),
                    f"/Fe{binary}", f"/Fo{directory / (name + '.obj')}"]
     else:
         options = ["-std=c17", "-Wall", "-Wextra", "-Werror", *flags,

@@ -8,7 +8,9 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded pull request runs only: every push to master and every
+  # manual run keeps its run, so each merge commit gets a finished result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Default: none
 permissions: {}
@@ -30,11 +32,12 @@ jobs:
         compiler: [gcc, clang]
         # The nginx versions to build against, one per line. build-windows uses
         # the same list (*nginx_versions). Add a line to build against another
-        # version, comment one out to skip it. Only "X.Y.x", "release-X.Y.Z",
-        # "master" and "main" are accepted by resolve-nginx-ref.sh. "X.Y.x"
+        # version, comment one out to skip it. Only "X.Y.x", "release-X.Y.Z"
+        # and "master" are accepted by resolve-nginx-ref.sh. "X.Y.x"
         # resolves to the newest release-X.Y.N tag; the other forms are used
-        # as they are. On Windows and in the pinned Linux job, the resolved
-        # ref also selects OpenSSL 3 for older releases or OpenSSL 4 otherwise.
+        # as they are. The resolved ref also selects the OpenSSL version for
+        # the pinned builds: OpenSSL 4 for the pinned Linux job (master) and
+        # for newer releases on Windows, OpenSSL 3 for older releases on Windows.
         nginx_version: &nginx_versions
           - "master"  # development tip: catches upstream API changes before a release
           - "1.31.x"  # mainline
@@ -54,6 +57,9 @@ jobs:
             nginx_version: "1.30.x"
             pcre: pcre1
             libs: apt
+          # nginx master can drop or break its PCRE1 support at any time. This
+          # job then fails in every pull request without a change of its own:
+          # switch it to the mainline "X.Y.x" (today "1.31.x") and open an issue.
           - os: ubuntu-24.04
             compiler: clang
             nginx_version: "master"
@@ -154,7 +160,7 @@ jobs:
           git log -1 --oneline
       - name: Copy ModSecurity-nginx tests to nginx/test
         run: |
-          cp ModSecurity-nginx/tests/* nginx/test
+          cp -r ModSecurity-nginx/tests/* nginx/test
       - name: Build nginx with ModSecurity-nginx module
         working-directory: nginx
         run: |
@@ -175,7 +181,8 @@ jobs:
           ./auto/configure --with-ld-opt="-Wl,-rpath,/usr/local/lib" "${lib_opts[@]}" \
             --with-threads \
             --with-http_ssl_module --with-http_v2_module --with-http_v3_module \
-            --with-http_auth_request_module --add-module=../ModSecurity-nginx
+            --with-http_auth_request_module --add-module=../ModSecurity-nginx \
+            --add-dynamic-module=../ModSecurity-nginx/tests/modules/access
           make -j"$(nproc)"
           make modules
           sudo make install
@@ -370,9 +377,8 @@ jobs:
 
   build-windows:
     name: windows-nginx-${{ matrix.nginx_version }}
-    # windows-2025 now ships Visual Studio 2026 and CMake 4, with which Conan builds yajl
-    # from source and its configure step fails on CMP0026 (owasp-modsecurity/ModSecurity#3604).
-    # Stay on windows-2022, like libModSecurity's own CI, until that is fixed.
+    # Kept on the runner image that builds the prebuilt libModSecurity packages
+    # (release-windows.yml in owasp-modsecurity/ModSecurity); not a requirement.
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -381,6 +387,11 @@ jobs:
         nginx_version: *nginx_versions
     env:
       NGINX_VERSION: ${{ matrix.nginx_version }}
+      # The libModSecurity release whose prebuilt Windows package (x64, Release)
+      # the module is built and tested against, instead of building
+      # libModSecurity from source in every job. Raise it after each
+      # libModSecurity v3 release; the Linux jobs build v3/master.
+      LIBMODSECURITY_VERSION: v3.0.18
     defaults:
       run:
         shell: msys2 {0}
@@ -449,33 +460,23 @@ jobs:
           git log -1 --oneline
       - name: Get PCRE2, zlib and OpenSSL sources
         run: bash ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh nginx/objs/lib
-      - name: Get libModSecurity source
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          repository: owasp-modsecurity/ModSecurity
-          submodules: recursive
-          path: nginx/objs/lib/ModSecurity
-          fetch-depth: 1
-      - name: Setup Conan
-        shell: cmd
-        run: |
-          pip3 install conan --upgrade
-          conan profile detect
-      - name: Retry rate-limited Conan downloads
+      - name: Get prebuilt libModSecurity
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # Conan builds the dependencies without a prebuilt binary from source, and the lmdb
-          # sources come from git.openldap.org, which rate limits CI runners with HTTP 429.
-          # By default Conan gives up after 2 retries, 5 seconds apart.
-          $conf = Join-Path (conan config home) "global.conf"
-          Add-Content $conf "tools.files.download:retry=10"
-          Add-Content $conf "tools.files.download:retry_wait=30"
-      - name: Build libModSecurity
-        working-directory: nginx/objs/lib/ModSecurity
-        shell: cmd
-        run: |
-          vcbuild.bat
+          $name = "libmodsecurity-$env:LIBMODSECURITY_VERSION-windows-x64"
+          gh release download $env:LIBMODSECURITY_VERSION -R owasp-modsecurity/ModSecurity -p "$name.zip" -D download
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # the package must come from the release workflow of that tag
+          gh attestation verify "download\$name.zip" -R owasp-modsecurity/ModSecurity `
+            --signer-workflow owasp-modsecurity/ModSecurity/.github/workflows/release-windows.yml `
+            --source-ref "refs/tags/$env:LIBMODSECURITY_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive "download\$name.zip" -DestinationPath download
+          Move-Item "download\$name" nginx\objs\lib\ModSecurity
+          Get-ChildItem -Recurse nginx\objs\lib\ModSecurity\bin, nginx\objs\lib\ModSecurity\lib |
+            Select-Object -ExpandProperty FullName
       - name: Get ModSecurity-nginx source code
         uses: actions/checkout@v7
         with:
@@ -484,7 +485,7 @@ jobs:
       - name: Copy ModSecurity-nginx tests to nginx/test
         working-directory: nginx/test
         run: |
-          cp ../objs/lib/ModSecurity-nginx/tests/* .
+          cp -r ../objs/lib/ModSecurity-nginx/tests/* .
       - name: Remove /usr/bin/link conflicting with MSVC link.exe
         run: |
           set -ex
@@ -496,10 +497,10 @@ jobs:
           : # Windows native version of Perl is required by nginx build
           export PATH=/c/Strawberry/perl/bin:$PATH
           : # Set env variables to point to libModSecurity v3 include & lib directories
-          export MODSECURITY_INC=objs/lib/ModSecurity/headers
-          export MODSECURITY_LIB=objs/lib/ModSecurity/build/win32/build/Release
+          export MODSECURITY_INC=objs/lib/ModSecurity/include
+          export MODSECURITY_LIB=objs/lib/ModSecurity/lib
           : # Copy libModSecurity.dll to objs dir (to be able to run nginx later)
-          cp $MODSECURITY_LIB/libModSecurity.dll objs
+          cp objs/lib/ModSecurity/bin/libModSecurity.dll objs
           : # Configure nginx build w/ModSecurity-nginx module
           auto/configure \
               --with-cc=cl \

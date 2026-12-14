@@ -1,6 +1,7 @@
 /*
  * ModSecurity connector for nginx, http://www.modsecurity.org/
  * Copyright (c) 2015 Trustwave Holdings, Inc. (http://www.trustwave.com/)
+ * Copyright (c) 2026 OWASP Foundation (http://www.owasp.org/)
  *
  * You may not use this file except in compliance with
  * the License.  You may obtain a copy of the License at
@@ -98,6 +99,94 @@ ngx_http_modsecurity_log_unlock(ngx_flag_t locked, ngx_log_t *log)
 #endif
 
 
+/*
+ * The body filter runs the response body phase when it sees the last
+ * buffer. A response which ends without one (the upstream closed the
+ * connection prematurely, the client went away) never gets there,
+ * although what was received so far has already been passed on to the
+ * client. It is too late to block, but the data still has to be
+ * inspected and logged.
+ *
+ * As before, there is no response body phase for a response which
+ * nginx marks header only (HEAD, and a 204 or 304: over HTTP/1 only
+ * one without a status line, e.g. one that nginx itself makes), for a
+ * response replaced after a phase 1
+ * intervention, for an upgraded connection (101: a clean close passes
+ * the last buffer through the body filter, a timeout or an error does
+ * not), nor when the request has sent no response at all
+ * (r->header_sent: no_response_body is only recorded once a header
+ * went out, e.g. not for "return 444").
+ *
+ * Header only and the 101 come from ctx->no_response_body, which the
+ * header filter records after nginx's own header filters: a post_action
+ * sets r->header_only and may change the status and r->upstream before
+ * the log phase, so neither can be read here.
+ *
+ * A subrequest gets no ctx (ngx_http_modsecurity_get_module_ctx()),
+ * also when logged with "log_subrequest on": r == r->main is only a
+ * safeguard.
+ *
+ * After a post_action, r has the loc conf of the post_action location:
+ * modsecurity_use_error_log is the one saved by the header filter.
+ *
+ * It reads the request, so it runs on the event loop, before the logging
+ * phase is run inline or handed to the log thread pool. It runs at most
+ * once: response_body_processed is set before anything else can call it.
+ */
+static void
+ngx_http_modsecurity_log_response_body(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx)
+{
+    ngx_pool_t               *old_pool;
+    ModSecurityIntervention   intervention;
+
+    if (r != r->main || !ctx->processed || ctx->response_body_processed
+        || !r->header_sent || ctx->no_response_body
+        || ctx->intervention_triggered)
+    {
+        return;
+    }
+
+    dd("response body was not processed, calling "
+       "msc_process_response_body for %p", ctx);
+
+    old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
+    msc_process_response_body(ctx->modsec_transaction);
+    ngx_http_modsecurity_pcre_malloc_done(old_pool);
+    ctx->response_body_processed = 1;
+
+    /*
+     * A pending intervention would stop the rules of the logging phase:
+     * take it, and log it.  It cannot be applied, so it must not change
+     * the status the transaction logs either, as
+     * ngx_http_modsecurity_process_intervention() would.
+     */
+    ngx_memzero(&intervention, sizeof(ModSecurityIntervention));
+    intervention.status = 200;
+
+    if (msc_intervention(ctx->modsec_transaction, &intervention) > 0) {
+        if (ctx->use_error_log) {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "%s",
+                          intervention.log ? intervention.log
+                          : "(no log message was specified)");
+        }
+
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "ModSecurity: the response body phase ran after "
+                      "the response was sent, the intervention could "
+                      "not be applied");
+    }
+
+    if (intervention.log != NULL) {
+        free(intervention.log);
+    }
+
+    if (intervention.url != NULL) {
+        free(intervention.url);
+    }
+}
+
+
 static ngx_int_t
 ngx_http_modsecurity_log_transaction(ngx_http_request_t *r,
     ngx_http_modsecurity_ctx_t *ctx)
@@ -128,6 +217,8 @@ ngx_http_modsecurity_log_transaction(ngx_http_request_t *r,
                       "phase for");
         return NGX_ERROR;
     }
+
+    ngx_http_modsecurity_log_response_body(r, ctx);
 
 #if (NGX_THREADS) && (NGX_PCRE2)
     locked = ngx_http_modsecurity_log_lock(r->connection->log);
@@ -244,8 +335,13 @@ ngx_http_modsecurity_log_offload(ngx_http_request_t *r,
     ctx->logged = 1;
     ctx->native_logging_failed = 1;
 
+    ngx_http_modsecurity_log_response_body(r, ctx);
+
     if (ngx_thread_task_post(mcf->log_thread_pool, &lt->task) != NGX_OK) {
-        /* nothing was attempted: release the claim for the inline fallback */
+        /*
+         * the logging phase was not attempted: release the claim for the
+         * inline fallback, which does not run the response body phase again
+         */
         ctx->logged = 0;
         ctx->native_logging_failed = 0;
         return NGX_ERROR;

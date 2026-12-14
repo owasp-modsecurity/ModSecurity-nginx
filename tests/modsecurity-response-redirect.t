@@ -101,7 +101,7 @@ $t->write_file('static.html', 'ORIGINAL-BODY');
 $t->write_file('ep.html', 'ORIGINAL-BODY');
 mkdir($t->testdir() . '/backend');
 $t->write_file('backend/big.html', 'BACKEND-BODY' x 100000);
-$t->run()->plan(29);
+$t->run()->plan(30);
 
 ###############################################################################
 
@@ -176,10 +176,11 @@ like($r, qr!http-equiv="Refresh"!i, 'msie_refresh - refresh page');
 like($r, qr!http://www\.example\.com/blocked!, 'msie_refresh - target');
 unlike($r, qr!ORIGINAL-BODY!, 'msie_refresh - original body not sent');
 
-# a redirect from the access phase of an error_page location keeps its
-# Location (the status stays 404: error_page without "=" keeps it)
+# a redirect from the access phase of an error_page location is enforced:
+# the client gets the redirect, nginx does not use error_page again
 
 $r = http_get('/off/missing');
+like($r, qr!^HTTP/1\.1 302 !, 'access phase error_page - status');
 like($r, qr!^Location: http://www\.example\.com/from-err\x0d?$!m,
 	'access phase error_page - location');
 

@@ -26,8 +26,8 @@
 #   it in lowercase), and an unparsable upstream Last-Modified is still seen
 #   once.
 # * A Last-Modified that nginx builds itself is only sent with 200, 206 and
-#   304, and must not be seen otherwise.  On an error_page response the
-#   header filter ignores interventions, so these cases log instead of deny.
+#   304, and must not be seen otherwise.  These cases log instead of deny,
+#   so that the response checked is the error_page response nginx sends.
 # * With "server_tokens build", the rules see the Server value nginx sends.
 #
 # Server or Date deleted by another module (hash 0) cannot be produced with

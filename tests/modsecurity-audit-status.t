@@ -69,6 +69,8 @@ http {
             SecRule ARGS:p1 "@streq deny" "id:12,phase:1,deny,status:403"
             SecRule ARGS:p2 "@streq redirect" "id:21,phase:2,status:302,redirect:http://example.com/two"
             SecRule ARGS:p2 "@streq deny" "id:22,phase:2,deny,status:403"
+            SecRule ARGS:p1 "@streq crlf" "id:13,phase:1,status:302,redirect:http://example.com/%{ARGS.next}"
+            SecRule ARGS:p2 "@streq crlf" "id:23,phase:2,status:302,redirect:http://example.com/%{ARGS.next}"
         ';
 
         location /p1r {
@@ -87,6 +89,15 @@ http {
             modsecurity_rules 'SecAuditLog %%TESTDIR%%/audit-p2d.log';
         }
 
+        # the redirect URL gets a CR LF from ARGS: the connector answers 500
+        location /p1c {
+            modsecurity_rules 'SecAuditLog %%TESTDIR%%/audit-p1c.log';
+        }
+
+        location /p2c {
+            modsecurity_rules 'SecAuditLog %%TESTDIR%%/audit-p2c.log';
+        }
+
         location /pass {
             modsecurity_rules 'SecAuditLog %%TESTDIR%%/audit-pass.log';
         }
@@ -98,7 +109,7 @@ $t->write_file('pass', 'PASSED');
 
 $t->run();
 
-$t->plan(10);
+$t->plan(14);
 
 ###############################################################################
 
@@ -107,12 +118,18 @@ like(http_get('/p1d?p1=deny'), qr/^HTTP.*403/, 'phase 1 deny');
 like(http_post('/p2r', 'p2=redirect'), qr/^HTTP.*302/, 'phase 2 redirect');
 like(http_post('/p2d', 'p2=deny'), qr/^HTTP.*403/, 'phase 2 deny');
 like(http_get('/pass'), qr/^HTTP.*200.*PASSED/s, 'pass');
+like(http_get('/p1c?p1=crlf&next=a%0d%0aX-Injected:%20yes'), qr/^HTTP.*500/,
+	'phase 1 redirect with CR LF');
+like(http_post('/p2c', 'p2=crlf&next=a%0d%0aX-Injected:%20yes'), qr/^HTTP.*500/,
+	'phase 2 redirect with CR LF');
 
 is(audit_status($t, 'p1r'), 302, 'phase 1 redirect, audit log status');
 is(audit_status($t, 'p1d'), 403, 'phase 1 deny, audit log status');
 is(audit_status($t, 'p2r'), 302, 'phase 2 redirect, audit log status');
 is(audit_status($t, 'p2d'), 403, 'phase 2 deny, audit log status');
 is(audit_status($t, 'pass'), 200, 'pass, audit log status');
+is(audit_status($t, 'p1c'), 500, 'phase 1 redirect with CR LF, audit log status');
+is(audit_status($t, 'p2c'), 500, 'phase 2 redirect with CR LF, audit log status');
 
 ###############################################################################
 

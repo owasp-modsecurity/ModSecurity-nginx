@@ -236,13 +236,8 @@ like(http_post_split('/limit/403.html', 'body=' . 'x' x 32, 'x' x 32),
 # waiting for the rest of it: the custom 413 page must be served, not left
 # waiting for a body nginx no longer reads
 
-TODO: {
-local $TODO = 'error_page re-entry while waiting for the body returns NGX_DONE';
-
 like(http_post_chunked_over('/big'), qr/^HTTP.*413.*$toolarge_txt/s,
 	'too large, chunked: custom error page');
-
-}
 
 ###############################################################################
 

@@ -288,13 +288,8 @@ like(http_get('/auth/missing?q=attack'), qr/^HTTP.* 403 /,
 like(http_get('/ep404/missing?q=ok'), qr/BACKEND \/ep404\/missing\?q=ok/,
 	'error_page reaches named location');
 
-TODO: {
-local $TODO = 'deny dropped on an error_page pass';
-
 like(http_get('/ep404/missing?q=attack'), qr/^HTTP.* 403 /,
 	'phase 1, error_page to named location');
-
-}
 
 # index
 

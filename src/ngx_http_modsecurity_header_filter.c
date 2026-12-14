@@ -769,6 +769,81 @@ ngx_http_modsecurity_header_filter_init(void)
 }
 
 
+static ngx_table_elt_t *
+ngx_http_modsecurity_response_encoding(ngx_http_request_t *r)
+{
+    u_char           *p, *last, *start;
+    ngx_str_t        *c;
+    ngx_uint_t        i;
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+
+    static ngx_str_t  codings[] = {
+        ngx_string("gzip"),
+        ngx_string("x-gzip"),
+        ngx_string("deflate"),
+        ngx_string("br"),
+        ngx_string("zstd"),
+        ngx_string("dcb"),
+        ngx_string("dcz"),
+        ngx_string("pack200-gzip"),
+        ngx_string("compress"),
+        ngx_string("x-compress"),
+        ngx_null_string
+    };
+
+    part = &r->headers_out.headers.part;
+    h = part->elts;
+
+    for (i = 0; /* void */; i++) {
+
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+
+        if (h[i].hash == 0
+            || h[i].key.len != sizeof("Content-Encoding") - 1
+            || ngx_strncasecmp(h[i].key.data, (u_char *) "Content-Encoding",
+                               sizeof("Content-Encoding") - 1) != 0)
+        {
+            continue;
+        }
+
+        p = h[i].value.data;
+        last = p + h[i].value.len;
+
+        while (p < last) {
+
+            while (p < last && (*p == ' ' || *p == '\t' || *p == ',')) {
+                p++;
+            }
+
+            start = p;
+
+            while (p < last && *p != ' ' && *p != '\t' && *p != ',') {
+                p++;
+            }
+
+            for (c = codings; c->len; c++) {
+                if ((size_t) (p - start) == c->len
+                    && ngx_strncasecmp(start, c->data, c->len) == 0)
+                {
+                    return &h[i];
+                }
+            }
+        }
+    }
+
+    return NULL;
+}
+
+
 /*
  * Pass a main request's response header on, and record whether nginx sends
  * a body after it. The core, HTTP/2 and HTTP/3 header filters run inside
@@ -856,6 +931,7 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     ngx_uint_t status;
     char *http_response_ver;
     ngx_pool_t *old_pool;
+    ngx_table_elt_t *encoding;
 
 
 /* XXX: if NOT_MODIFIED, do we need to process it at all?  see xslt_header_filter() */
@@ -903,7 +979,15 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
      *
      * FIXME: I don't see a reason to keep it `1' when SecResponseBody is disabled.
      */
-    r->filter_need_in_memory = 1;
+    encoding = ngx_http_modsecurity_response_encoding(r);
+
+    if (encoding != NULL) {
+        /* the library would only see compressed bytes; leave the body out */
+        ctx->response_body_encoded = 1;
+
+    } else {
+        r->filter_need_in_memory = 1;
+    }
 
     /*
      * Do not advertise Accept-Ranges for a response the library inspects.
@@ -1085,6 +1169,21 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         }
 
         return rc;
+    }
+
+    /*
+     * header_only for HEAD, 204 and 304 is set by the header filters that
+     * run after this one
+     */
+    if (encoding != NULL
+        && !r->header_only
+        && r->method != NGX_HTTP_HEAD
+        && r->headers_out.status != NGX_HTTP_NO_CONTENT
+        && r->headers_out.status != NGX_HTTP_NOT_MODIFIED)
+    {
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                      "ModSecurity: response body not inspected, "
+                      "Content-Encoding is \"%V\"", &encoding->value);
     }
 
     /*

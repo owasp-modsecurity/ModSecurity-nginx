@@ -158,6 +158,7 @@ typedef struct {
      * header filters ran, so a later post_action cannot change it.
      */
     unsigned no_response_body:1;
+    unsigned response_body_encoded:1;
 } ngx_http_modsecurity_ctx_t;
 
 

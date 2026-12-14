@@ -73,6 +73,23 @@ Turns on or off ModSecurity functionality.
 Note that this configuration directive is no longer related to the SecRule state.
 Instead, it now serves solely as an nginx flag to enable or disable the module.
 
+The setting of the location that handles a request applies to its whole
+response, including the content its subrequests add to it, such as SSI
+includes. A location with `modsecurity off` that is reached only through such a
+subrequest is still inspected as part of the including response. The included
+content cannot be left out of the inspection on its own: a setting or exclusion
+in the including location (for example `SecResponseBodyAccess Off` in its
+`modsecurity_rules`, or a rule with `ctl:ruleRemoveById`) applies to its whole
+response.
+
+While ModSecurity is on for a request, the output of its subrequests (SSI
+includes, `slice`) is read into memory instead of being sent with `sendfile`,
+even when its type is not inspected. When the response's type is inspected
+(its Content-Type is listed in `SecResponseBodyMimeType`), that output counts
+toward `SecResponseBodyLimit`: with `SecResponseBodyLimitAction Reject`, a
+response with large included or sliced content is cut off once it reaches the
+limit, so check the limit for such setups.
+
 ModSecurity inspects the request (phases 1 and 2) in the access phase of nginx, after `limit_req` and `limit_conn`.
 With `satisfy any`, an access module whose handler runs before the connector's can admit the client and end the access phase first; an access module loaded with `load_module` usually does, whatever the order of the `load_module` lines.
 ModSecurity then inspects the request in the precontent phase, before `try_files` and `mirror`, unless another module loaded with `load_module` ends that phase or the request in its own precontent handler first.

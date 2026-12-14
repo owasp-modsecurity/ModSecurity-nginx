@@ -123,8 +123,9 @@ This holds even for a phase 1 or phase 2 rule that matches on the client
 address alone, such as an IP block list. It does not apply to HTTP/2 and
 HTTP/3, where nginx may have read the headers already when it rejects the
 pseudo-headers: there the interventions are enforced, and a request that
-nginx rejected before it stored `:path` gets a 500 before the rules see its
-headers. From libmodsecurity 3.0.15, the JSON audit log still reports an
+nginx rejected before it stored `:path` (or a `:path` that does not parse)
+is inspected with an empty `REQUEST_URI`, not the error page's URI. From
+libmodsecurity 3.0.15, the JSON audit log still reports an
 intervention that is not enforced with `"is_interrupted": true`:
 libmodsecurity sets it when the module fetches the intervention, which it
 does whether or not it enforces it. The phase 3 and phase 4

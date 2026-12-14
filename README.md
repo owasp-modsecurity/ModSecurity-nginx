@@ -73,10 +73,110 @@ Turns on or off ModSecurity functionality.
 Note that this configuration directive is no longer related to the SecRule state.
 Instead, it now serves solely as an nginx flag to enable or disable the module.
 
+The setting of the location that handles a request applies to its whole
+response, including the content its subrequests add to it, such as SSI
+includes. A location with `modsecurity off` that is reached only through such a
+subrequest is still inspected as part of the including response. The included
+content cannot be left out of the inspection on its own: a setting or exclusion
+in the including location (for example `SecResponseBodyAccess Off` in its
+`modsecurity_rules`, or a rule with `ctl:ruleRemoveById`) applies to its whole
+response.
+
+While ModSecurity is on for a request, the output of its subrequests (SSI
+includes, `slice`) is read into memory instead of being sent with `sendfile`,
+even when its type is not inspected. When the response's type is inspected
+(its Content-Type is listed in `SecResponseBodyMimeType`), that output counts
+toward `SecResponseBodyLimit`: with `SecResponseBodyLimitAction Reject`, a
+response with large included or sliced content is cut off once it reaches the
+limit, so check the limit for such setups.
+
 ModSecurity inspects the request (phases 1 and 2) in the access phase of nginx, after `limit_req` and `limit_conn`.
 With `satisfy any`, an access module whose handler runs before the connector's can admit the client and end the access phase first; an access module loaded with `load_module` usually does, whatever the order of the `load_module` lines.
 ModSecurity then inspects the request in the precontent phase, before `try_files` and `mirror`, unless another module loaded with `load_module` ends that phase or the request in its own precontent handler first.
 nginx versions older than 1.13.4 have no precontent phase: there, under `satisfy any`, such a module can admit a request ModSecurity has not inspected.
+
+When nginx fails to read a request body that is already being read (an
+invalid chunk, or a chunked or HTTP/2 body that goes over
+`client_max_body_size`), it redirects the request to the `error_page` target
+without inspecting the body. When the client aborts or times out, only a
+`post_action` target is run. The part of the body that was read is inspected
+only when the target is processed, and only if the target has
+`modsecurity on`.
+A target that can forward the request body (`proxy_pass`, `fastcgi_pass`,
+`grpc_pass`, `uwsgi_pass`, `scgi_pass`) must therefore keep `modsecurity on`.
+Otherwise the partial body reaches the backend without phase 2 inspection.
+On that target, the phase 2 verdict on the partial body is enforced. A body
+that fails to parse because it was cut short (for example, a multipart body
+without its final boundary) can then be denied by a `REQBODY_ERROR` rule, and
+the client gets that deny instead of the configured error page.
+
+A request that nginx rejects before the access phase (for example a missing
+`Host` header, or a `return` in the rewrite phase) is inspected when nginx
+serves an `error_page` for it, and the rules can block it there. When nginx
+did not accept the request line of an HTTP/1.x request itself (an invalid or
+too long request line, an invalid URI, an unsupported HTTP version: 400, 414,
+505), the rules still run and log on the error page, but their phase 1 and
+phase 2 interventions are not enforced (with `modsecurity_use_error_log on`,
+the error log line says "not enforced"): the rules see neither the URI nor
+the headers the client sent, and the error page is served as configured.
+This holds even for a phase 1 or phase 2 rule that matches on the client
+address alone, such as an IP block list. It does not apply to HTTP/2 and
+HTTP/3, where nginx may have read the headers already when it rejects the
+pseudo-headers: there the interventions are enforced, and a request that
+nginx rejected before it stored `:path` (or a `:path` that does not parse)
+is inspected with an empty `REQUEST_URI`, not the error page's URI. From
+libmodsecurity 3.0.15, the JSON audit log still reports an
+intervention that is not enforced with `"is_interrupted": true`:
+libmodsecurity sets it when the module fetches the intervention, which it
+does whether or not it enforces it. The phase 3 and phase 4
+rules inspect the response nginx sends for such a request, and their
+interventions are enforced as for any other response: a phase 3 rule that
+matches on the client address or on a value set in phase 1 or 2 can still
+replace the error page. With CRS, a custom response rule on the inbound
+anomaly score would do so for every such request, since the rule on a
+missing `Host` header always matches there. A phase 4 rule can only cut the
+response off, as its headers are already sent. A request that nginx rejects
+after it has stored the URI (an invalid host in the request line, an invalid
+or too large header: 400, 494) can still be blocked, with a 403, by rules
+that match only because of what nginx did not read, such as a rule on a
+missing `Host` header. When nginx refused the body of an HTTP/1.x request
+(`Content-Length` together with `Transfer-Encoding`, `Transfer-Encoding` on
+HTTP/1.0, an unknown `Transfer-Encoding`, a `TRACE` or `CONNECT` request
+with a body: 400, 405, 501), the body is not read on the error page, and,
+when the module is on where the error page is served, it does not reach the
+error page's target either; the phase 2 rules run without it.
+
+With `modsecurity on`, nginx does not answer range requests. Once the request
+headers have been inspected, the connector removes the client's `Range` and
+`If-Range`, so static files, cached responses and the slice module send the
+complete response that the library inspects, and no `Accept-Ranges` header is
+sent. The connector cannot see `SecResponseBodyAccess` or
+`SecResponseBodyMimeType`, so this also applies to responses whose body the
+library does not inspect: clients that rely on ranges (video seeking, download
+resume) get the whole response.
+
+Upstream modules still forward the client's `Range` and `If-Range`, and the
+backend may answer `206` itself: an uncached `proxy_pass`, `fastcgi_pass`,
+`uwsgi_pass` and `scgi_pass` (as `HTTP_RANGE` and `HTTP_IF_RANGE`), and
+`grpc_pass`. So does a cached location that sets
+`proxy_set_header Range $http_range;` to cache ranges. In locations whose
+responses are inspected, do not forward `$http_range`, and stop the client's
+headers:
+
+```nginx
+proxy_set_header Range "";
+proxy_set_header If-Range "";
+
+fastcgi_param HTTP_RANGE "";
+fastcgi_param HTTP_IF_RANGE "";
+# the same with uwsgi_param and scgi_param
+
+grpc_set_header Range "";
+grpc_set_header If-Range "";
+```
+
+nginx inherits each of these directives only into levels that define none of
+their own, so add them next to the existing ones.
 
 modsecurity_rules_file
 ----------------------
@@ -162,6 +262,35 @@ or a directory on its path, with a symlink and have root append request data to
 any file. The debug log contains request data, so also keep the directory and
 file unreadable by unprivileged users (see the
 [Hardening Notes](SECURITY.md#hardening-notes)).
+
+Rules after an internal redirect: when an internal redirect (`try_files`,
+`index`, `X-Accel-Redirect`, `error_page`) takes a request into a location
+whose rules differ from those of the location the current transaction was
+started in (its own `modsecurity_rules*`, or inherited from a different block),
+the request is inspected again in a new transaction with the rules of the
+location it is redirected to. The rules of that location apply in all phases:
+to the request (phases 1 and 2), to the response (phases 3 and 4) and to
+logging. Rules that only the location the transaction was started in defines do
+not apply there (its request rules have already run before the redirect), and
+neither do rule exclusions and other tuning that only it has
+(`SecRuleRemoveById`, `SecRuleUpdateTargetById`, ...): a request that passes
+the location the transaction was started in can be blocked in the location it
+is redirected to. Exclusions that only that location has do apply there. Put
+rules, exclusions and tuning for redirected requests in the location that
+serves the request, or at `server` or `http` level. No new transaction is
+started after an intervention or once the response headers were sent. Nor is
+one started when the location the request is redirected to has
+`modsecurity off`: the current transaction goes on, and unless it raised an
+intervention, its rules apply to the response there (phases 3 and 4) and to
+logging.
+
+Rules that both locations inherit run once in each transaction. Counters in
+persistent collections (`ip`, `global`, `session`, `user`), such as those of
+rate limiting or brute force detection, are therefore updated twice for such a
+request. The audit log gets a record for each transaction: the first one is
+written before the request has a final status (it shows 200) and has no
+response data, and with `modsecurity_transaction_id` both records have the
+same id.
 
 modsecurity_transaction_id
 --------------------------
@@ -273,6 +402,54 @@ example) has no transaction.
 
 On nginx versions before 1.29.0, and on freenginx, which has no Early
 Hints, the directive is accepted and has no effect.
+
+## Compressed responses
+
+The connector does not decompress response bodies. When a response's
+`Content-Encoding` names a compression coding (`gzip`, `x-gzip`, `deflate`,
+`br`, `zstd`, `dcb`, `dcz`, `pack200-gzip`, `compress` or `x-compress`, also
+as one element of a list), its body is not passed to libmodsecurity. Examples are a backend that compresses
+its output, a `gzip_static` file, `add_header Content-Encoding` on a
+pre-compressed file and a cache entry stored compressed. For these responses:
+
+- `RESPONSE_BODY` rules do not see the body; phase 4 runs with an empty body;
+- `SecResponseBodyLimit` and `SecResponseBodyLimitAction` do not apply;
+- the audit log has no response body (part E).
+
+The connector logs this once per request at `info` level, after phase 3, for
+responses that have a body. Other `Content-Encoding` values, such as
+`identity` or `none`, are inspected as before. Responses that nginx's own gzip
+filter compresses are not affected: the connector sees them before that
+filter.
+
+To have proxied responses inspected, keep the backend from compressing them in
+the locations you inspect:
+
+```nginx
+location / {
+    modsecurity on;
+    proxy_set_header Accept-Encoding "";
+    proxy_pass http://backend;
+}
+```
+
+This does not change compression towards the client, because nginx's gzip
+filter decides from the client's own `Accept-Encoding`. It does not help for
+`gzip_static` files, pre-compressed files or cache entries that already hold
+compressed content. gRPC message compression (`grpc-encoding`) is not covered
+either. ModSecurity v2 had `SecDisableBackendCompression` for the proxy case;
+libmodsecurity v3 does not support that directive.
+
+To refuse compressed responses instead of passing them on uninspected, use a
+phase 3 rule. It leaves out `HEAD` requests and `204` and `304` responses,
+which have no body:
+
+```
+SecRule RESPONSE_HEADERS:Content-Encoding "@rx (?:^|,)[ \t]*(?:x-gzip|gzip|deflate|br|zstd|dcb|dcz|pack200-gzip|x-compress|compress)[ \t]*(?:,|$)" \
+    "id:1000,phase:3,t:lowercase,deny,status:502,log,msg:'Compressed response body not inspected',chain"
+    SecRule REQUEST_METHOD "!@streq HEAD" "chain"
+        SecRule RESPONSE_STATUS "!@rx ^(?:204|304)$"
+```
 
 # Contributing
 

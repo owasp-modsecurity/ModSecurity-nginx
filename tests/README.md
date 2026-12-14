@@ -23,10 +23,11 @@ The nginx integration tests deliberately cover all supported HTTP versions:
   requests of both versions to rules on `REQUEST_PROTOCOL`, so it checks
   the protocol version the connector passes to libmodsecurity.
 - **HTTP/2:** the `modsecurity-h2*.t`, `modsecurity-proxy-h2.t`,
-  `modsecurity-request-body-h2.t`, response-header and response-location
-  suites use `listen 127.0.0.1:PORT;` with `http2 on;` in the relevant
-  server. The `http2` directive exists since nginx 1.25.1 (our CI starts
-  at 1.28); with an older nginx these suites are skipped.
+  `modsecurity-request-body-h2.t`, `modsecurity-incomplete-request-line.t`,
+  response-header and response-location suites use
+  `listen 127.0.0.1:PORT;` with `http2 on;` in the relevant server. The
+  `http2` directive exists since nginx 1.25.1 (our CI starts at 1.28);
+  with an older nginx these suites are skipped.
   `http2 on;` applies to every listener of the server, so a listener next
   to the HTTP/2 one also accepts HTTP/2 with prior knowledge, and HTTP/1.x
   remains available on all of them.

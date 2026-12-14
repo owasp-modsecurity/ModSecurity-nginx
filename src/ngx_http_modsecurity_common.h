@@ -1,6 +1,7 @@
 /*
  * ModSecurity connector for nginx, http://www.modsecurity.org/
  * Copyright (c) 2015 Trustwave Holdings, Inc. (http://www.trustwave.com/)
+ * Copyright (c) 2026 OWASP Foundation (http://www.owasp.org/)
  *
  * You may not use this file except in compliance with
  * the License.  You may obtain a copy of the License at
@@ -56,7 +57,7 @@
 
 #define MODSECURITY_NGINX_MAJOR "1"
 #define MODSECURITY_NGINX_MINOR "0"
-#define MODSECURITY_NGINX_PATCHLEVEL "4"
+#define MODSECURITY_NGINX_PATCHLEVEL "5"
 #define MODSECURITY_NGINX_TAG ""
 #define MODSECURITY_NGINX_TAG_NUM "100"
 
@@ -81,6 +82,9 @@ typedef struct {
     ngx_http_request_t *r;
     Transaction *modsec_transaction;
     ModSecurityIntervention *delayed_intervention;
+
+    /* rules_origin of the location the transaction was created in */
+    void *rules_origin;
 
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     /*
@@ -115,6 +119,7 @@ typedef struct {
     unsigned native_logging_failed:1;
     unsigned intervention_triggered:1;
     unsigned request_body_processed:1;
+    unsigned request_body_error:1;
     /*
      * Set by ngx_http_modsecurity_process_intervention() when the
      * intervention it applied was a redirect, i.e. it installed the
@@ -122,6 +127,15 @@ typedef struct {
      * r->headers_out.location, which the response may carry anyway.
      */
     unsigned intervention_redirect:1;
+    unsigned request_headers_processed:1;
+    unsigned log_interventions_only:1;
+    /*
+     * Set by the header filter when a phase 3 intervention has replaced
+     * the response with an error or redirect page that could not be sent
+     * at once, and the content handler goes on: the body filter drops the
+     * body of the original response.
+     */
+    unsigned response_replaced:1;
     /*
      * msc_process_response_body() ran: the response-body phase is a one-shot
      * finalize, so later body filter invocations for the same transaction
@@ -135,6 +149,16 @@ typedef struct {
      * ("satisfy any"); the precontent handler goes on with it.
      */
     unsigned access_fallback:1;
+    /* modsecurity_use_error_log of the location that sent the response */
+    unsigned use_error_log:1;
+    /*
+     * What nginx decided for the response just sent: header only (HEAD, a
+     * 204 or 304, r->header_only set by a module) or a 101 status (an
+     * upgraded connection). Recorded by the header filter after the next
+     * header filters ran, so a later post_action cannot change it.
+     */
+    unsigned no_response_body:1;
+    unsigned response_body_encoded:1;
 } ngx_http_modsecurity_ctx_t;
 
 
@@ -172,6 +196,12 @@ typedef struct {
     void                      *pool;
     /* RulesSet or Rules */
     void                      *rules_set;
+    /*
+     * rules_set of the nearest block (this one or an enclosing one) that
+     * has modsecurity_rules* directives of its own: blocks with the same
+     * rules_origin have the same rules.  NULL when no block has any.
+     */
+    void                      *rules_origin;
 
     ngx_flag_t                 enable;
     ngx_flag_t                 use_error_log;

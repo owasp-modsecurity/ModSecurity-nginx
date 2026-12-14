@@ -1,6 +1,7 @@
 /*
  * ModSecurity connector for nginx, http://www.modsecurity.org/
  * Copyright (c) 2015 Trustwave Holdings, Inc. (http://www.trustwave.com/)
+ * Copyright (c) 2026 OWASP Foundation (http://www.owasp.org/)
  *
  * You may not use this file except in compliance with
  * the License.  You may obtain a copy of the License at
@@ -93,6 +94,81 @@ ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
                       "ModSecurity: no transaction to run the logging "
                       "phase for");
         return NGX_ERROR;
+    }
+
+    /*
+     * The body filter runs the response body phase when it sees the last
+     * buffer. A response which ends without one (the upstream closed the
+     * connection prematurely, the client went away) never gets there,
+     * although what was received so far has already been passed on to the
+     * client. It is too late to block, but the data still has to be
+     * inspected and logged.
+     *
+     * As before, there is no response body phase for a response which
+     * nginx marks header only (HEAD, and a 204 or 304: over HTTP/1 only
+     * one without a status line, e.g. one that nginx itself makes), for a
+     * response replaced after a phase 1
+     * intervention, for an upgraded connection (101: a clean close passes
+     * the last buffer through the body filter, a timeout or an error does
+     * not), nor when the request has sent no response at all
+     * (r->header_sent: no_response_body is only recorded once a header
+     * went out, e.g. not for "return 444").
+     *
+     * Header only and the 101 come from ctx->no_response_body, which the
+     * header filter records after nginx's own header filters: a post_action
+     * sets r->header_only and may change the status and r->upstream before
+     * the log phase, so neither can be read here.
+     *
+     * A subrequest gets no ctx (ngx_http_modsecurity_get_module_ctx()),
+     * also when logged with "log_subrequest on": r == r->main is only a
+     * safeguard.
+     *
+     * After a post_action, r has the loc conf of the post_action location:
+     * modsecurity_use_error_log is the one saved by the header filter.
+     */
+    if (r == r->main && ctx->processed && !ctx->response_body_processed
+        && r->header_sent && !ctx->no_response_body
+        && !ctx->intervention_triggered)
+    {
+        ModSecurityIntervention       intervention;
+
+        dd("response body was not processed, calling "
+           "msc_process_response_body for %p", ctx);
+
+        old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
+        msc_process_response_body(ctx->modsec_transaction);
+        ngx_http_modsecurity_pcre_malloc_done(old_pool);
+        ctx->response_body_processed = 1;
+
+        /*
+         * A pending intervention would stop the rules of the logging phase:
+         * take it, and log it.  It cannot be applied, so it must not change
+         * the status the transaction logs either, as
+         * ngx_http_modsecurity_process_intervention() would.
+         */
+        ngx_memzero(&intervention, sizeof(ModSecurityIntervention));
+        intervention.status = 200;
+
+        if (msc_intervention(ctx->modsec_transaction, &intervention) > 0) {
+            if (ctx->use_error_log) {
+                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "%s",
+                              intervention.log ? intervention.log
+                              : "(no log message was specified)");
+            }
+
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "ModSecurity: the response body phase ran after "
+                          "the response was sent, the intervention could "
+                          "not be applied");
+        }
+
+        if (intervention.log != NULL) {
+            free(intervention.log);
+        }
+
+        if (intervention.url != NULL) {
+            free(intervention.url);
+        }
     }
 
     dd("calling msc_process_logging for %p", ctx);

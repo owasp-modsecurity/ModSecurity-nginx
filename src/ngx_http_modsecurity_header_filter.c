@@ -38,6 +38,7 @@ static ngx_int_t ngx_http_modsecurity_resolv_header_last_modified(ngx_http_reque
 static ngx_int_t ngx_http_modsecurity_resolv_header_connection(ngx_http_request_t *r, ngx_str_t name, off_t offset);
 static ngx_int_t ngx_http_modsecurity_resolv_header_transfer_encoding(ngx_http_request_t *r, ngx_str_t name, off_t offset);
 static ngx_int_t ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, off_t offset);
+static ngx_uint_t ngx_http_modsecurity_cache_hit(ngx_http_request_t *r);
 
 ngx_http_modsecurity_header_out_t ngx_http_modsecurity_headers_out[] = {
 
@@ -559,7 +560,8 @@ ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, o
  * from the access phase: error_page and msie_refresh apply, and nginx
  * sends its own redirect page. As for ngx_http_filter_finalize_request(),
  * filter_finalize and the NGX_ERROR result stop the content handler from
- * sending the original body.
+ * sending the original body; the caller handles NGX_AGAIN the same way for
+ * both.
  */
 static ngx_int_t
 ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
@@ -717,6 +719,41 @@ ngx_http_modsecurity_location(ngx_http_request_t *r, ngx_str_t *value)
 }
 
 
+/*
+ * Whether the response comes from the cache of the current upstream.
+ * r->cached alone is not enough: it is cleared only on a cache miss, so it
+ * stays set after an X-Accel-Redirect from a cached response.  r->cache is
+ * reset by ngx_http_internal_redirect() and by a new upstream, but a new
+ * upstream with a cache of its own sets it again, also on a cache bypass.
+ * The cache status of the current upstream tells these apart: it is 0 on a
+ * new upstream and BYPASS on a bypass.
+ */
+
+static ngx_uint_t
+ngx_http_modsecurity_cache_hit(ngx_http_request_t *r)
+{
+#if (NGX_HTTP_CACHE)
+    if (r->upstream == NULL || !r->cached || r->cache == NULL) {
+        return 0;
+    }
+
+    switch (r->upstream->cache_status) {
+
+    case NGX_HTTP_CACHE_HIT:
+    case NGX_HTTP_CACHE_STALE:
+    case NGX_HTTP_CACHE_UPDATING:
+    case NGX_HTTP_CACHE_REVALIDATED:
+        return 1;
+
+    default:
+        return 0;
+    }
+#else
+    return 0;
+#endif
+}
+
+
 ngx_int_t
 ngx_http_modsecurity_header_filter_init(void)
 {
@@ -729,6 +766,105 @@ ngx_http_modsecurity_header_filter_init(void)
 #endif
 
     return NGX_OK;
+}
+
+
+static ngx_table_elt_t *
+ngx_http_modsecurity_response_encoding(ngx_http_request_t *r)
+{
+    u_char           *p, *last, *start;
+    ngx_str_t        *c;
+    ngx_uint_t        i;
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+
+    static ngx_str_t  codings[] = {
+        ngx_string("gzip"),
+        ngx_string("x-gzip"),
+        ngx_string("deflate"),
+        ngx_string("br"),
+        ngx_string("zstd"),
+        ngx_string("dcb"),
+        ngx_string("dcz"),
+        ngx_string("pack200-gzip"),
+        ngx_string("compress"),
+        ngx_string("x-compress"),
+        ngx_null_string
+    };
+
+    part = &r->headers_out.headers.part;
+    h = part->elts;
+
+    for (i = 0; /* void */; i++) {
+
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+
+        if (h[i].hash == 0
+            || h[i].key.len != sizeof("Content-Encoding") - 1
+            || ngx_strncasecmp(h[i].key.data, (u_char *) "Content-Encoding",
+                               sizeof("Content-Encoding") - 1) != 0)
+        {
+            continue;
+        }
+
+        p = h[i].value.data;
+        last = p + h[i].value.len;
+
+        while (p < last) {
+
+            while (p < last && (*p == ' ' || *p == '\t' || *p == ',')) {
+                p++;
+            }
+
+            start = p;
+
+            while (p < last && *p != ' ' && *p != '\t' && *p != ',') {
+                p++;
+            }
+
+            for (c = codings; c->len; c++) {
+                if ((size_t) (p - start) == c->len
+                    && ngx_strncasecmp(start, c->data, c->len) == 0)
+                {
+                    return &h[i];
+                }
+            }
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * Pass a main request's response header on, and record whether nginx sends
+ * a body after it. The core, HTTP/2 and HTTP/3 header filters run inside
+ * this call and set r->header_only for HEAD, 204 and 304 as they see fit
+ * (HTTP/1 not for a 204 or 304 that carries a status line), so the log
+ * phase uses what they decided. ngx_http_send_header() returns before the
+ * header filters for a post_action, so the value of the response the
+ * client got stays.
+ */
+static ngx_int_t
+ngx_http_modsecurity_next_header_filter_main(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_http_next_header_filter(r);
+
+    ctx->no_response_body = r->header_only
+        || r->headers_out.status == NGX_HTTP_SWITCHING_PROTOCOLS;
+
+    return rc;
 }
 
 
@@ -784,15 +920,18 @@ ngx_int_t
 ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
 {
     ngx_http_modsecurity_ctx_t *ctx;
+    ngx_http_modsecurity_conf_t *mcf;
     ngx_list_part_t *part = &r->headers_out.headers.part;
     ngx_table_elt_t *data = part->elts;
     ngx_str_t key;
     ngx_str_t value;
     ngx_uint_t i = 0;
     int ret = 0;
+    ngx_int_t rc;
     ngx_uint_t status;
     char *http_response_ver;
     ngx_pool_t *old_pool;
+    ngx_table_elt_t *encoding;
 
 
 /* XXX: if NOT_MODIFIED, do we need to process it at all?  see xslt_header_filter() */
@@ -820,7 +959,7 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     }
 
     if (ctx->intervention_triggered) {
-        return ngx_http_next_header_filter(r);
+        return ngx_http_modsecurity_next_header_filter_main(r, ctx);
     }
 
 /* XXX: can it happen ?  already processed i mean */
@@ -832,7 +971,7 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
          * FIXME: verify if this request is already processed.
          */
         dd("Already processed... going to the next header...");
-        return ngx_http_next_header_filter(r);
+        return ngx_http_modsecurity_next_header_filter_main(r, ctx);
     }
 
     /*
@@ -840,9 +979,27 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
      *
      * FIXME: I don't see a reason to keep it `1' when SecResponseBody is disabled.
      */
-    r->filter_need_in_memory = 1;
+    encoding = ngx_http_modsecurity_response_encoding(r);
+
+    if (encoding != NULL) {
+        /* the library would only see compressed bytes; leave the body out */
+        ctx->response_body_encoded = 1;
+
+    } else {
+        r->filter_need_in_memory = 1;
+    }
+
+    /*
+     * Do not advertise Accept-Ranges for a response the library inspects.
+     * The macro also clears r->allow_ranges, so the range filter leaves the
+     * response alone even if the client's range is still set.
+     */
+    ngx_http_clear_accept_ranges(r);
 
     ctx->processed = 1;
+
+    mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
+    ctx->use_error_log = mcf->use_error_log;
     /*
      *
      * Assuming ModSecurity module is running immediately before the
@@ -951,14 +1108,82 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
     msc_process_response_headers(ctx->modsec_transaction, status, http_response_ver);
     ngx_http_modsecurity_pcre_malloc_done(old_pool);
     ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
-    if (r->error_page) {
-        return ngx_http_next_header_filter(r);
-    }
     if (ret > 0) {
+        /*
+         * the error page is not inspected, and an internal redirect to it
+         * (error_page) does not start a new transaction
+         */
+        ctx->intervention_triggered = 1;
         if (ctx->intervention_redirect) {
-            return ngx_http_modsecurity_finalize_redirect(r, ret);
+            rc = ngx_http_modsecurity_finalize_redirect(r, ret);
+
+        } else {
+            rc = ngx_http_filter_finalize_request(r,
+                                                  &ngx_http_modsecurity_module,
+                                                  ret);
         }
-        return ngx_http_filter_finalize_request(r, &ngx_http_modsecurity_module, ret);
+
+        /*
+         * The response has been replaced by the error page (or the redirect
+         * page), and the contexts of the other modules are gone.  If the
+         * page could not be written at once (HTTP/2 flow control, a full
+         * socket, limit_rate), this is NGX_AGAIN, and the rest of the page
+         * is sent later; NGX_ERROR would drop it.  But the content handler
+         * goes on after ngx_http_send_header(), and one that uses its own
+         * context there (fastcgi, grpc, njs) would crash.
+         *
+         * Keep NGX_AGAIN only for handlers known to stop on r->header_only
+         * and not to use a module context: the content phase handlers of
+         * nginx (static, index, random_index, autoindex, gzip_static, dav:
+         * no r->content_handler) and a cache hit of the current upstream.
+         * Any other handler is stopped with NGX_ERROR, and the client may
+         * get the page cut short; for an upstream response nginx closes the
+         * connection (with HTTP/2, the stream) at its end after the page
+         * anyway.
+         *
+         * Two cases still take the NGX_AGAIN path although the context of
+         * the module that sends the response is gone: a third-party phase
+         * handler, before or in the content phase, in a location with no
+         * content handler (for example access_by_lua with ngx.say()), and
+         * a content handler other than an upstream one in a named location
+         * reached by an X-Accel-Redirect from a cached response, since
+         * ngx_http_named_location() keeps r->upstream and r->cache.
+         *
+         * The body filter drops the body of the original response only on
+         * the NGX_AGAIN path, where its handler goes on.  On NGX_ERROR (also
+         * NGX_OK and NGX_DONE, which both calls above map to it) the handler
+         * is stopped, and a response that still comes is the one of the
+         * error page: an error_page to a proxied location answers after
+         * this returns, and must be sent whole.
+         */
+        if (rc == NGX_AGAIN) {
+            if (r->content_handler == NULL
+                || ngx_http_modsecurity_cache_hit(r))
+            {
+                r->header_only = 1;
+                ctx->response_replaced = 1;
+
+            } else {
+                return NGX_ERROR;
+            }
+        }
+
+        return rc;
+    }
+
+    /*
+     * header_only for HEAD, 204 and 304 is set by the header filters that
+     * run after this one
+     */
+    if (encoding != NULL
+        && !r->header_only
+        && r->method != NGX_HTTP_HEAD
+        && r->headers_out.status != NGX_HTTP_NO_CONTENT
+        && r->headers_out.status != NGX_HTTP_NOT_MODIFIED)
+    {
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                      "ModSecurity: response body not inspected, "
+                      "Content-Encoding is \"%V\"", &encoding->value);
     }
 
     /*
@@ -981,5 +1206,5 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
      */
      //r->headers_out.content_length_n = -1;
 
-    return ngx_http_next_header_filter(r);
+    return ngx_http_modsecurity_next_header_filter_main(r, ctx);
 }

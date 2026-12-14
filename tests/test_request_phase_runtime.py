@@ -118,6 +118,24 @@ struct ngx_http_request_s {
 #define NGX_HTTP_VERSION_10 1000
 #define NGX_HTTP_VERSION_11 1001
 #define NGX_HTTP_VERSION_20 2000
+#define ngx_string(str) { sizeof(str) - 1, (u_char *) str }
+#define NGX_HTTP_UNKNOWN 0x00000001
+#define NGX_HTTP_GET 0x00000002
+#define NGX_HTTP_HEAD 0x00000004
+#define NGX_HTTP_POST 0x00000008
+#define NGX_HTTP_PUT 0x00000010
+#define NGX_HTTP_DELETE 0x00000020
+#define NGX_HTTP_MKCOL 0x00000040
+#define NGX_HTTP_COPY 0x00000080
+#define NGX_HTTP_MOVE 0x00000100
+#define NGX_HTTP_OPTIONS 0x00000200
+#define NGX_HTTP_PROPFIND 0x00000400
+#define NGX_HTTP_PROPPATCH 0x00000800
+#define NGX_HTTP_LOCK 0x00001000
+#define NGX_HTTP_UNLOCK 0x00002000
+#define NGX_HTTP_PATCH 0x00004000
+#define NGX_HTTP_TRACE 0x00008000
+#define NGX_HTTP_CONNECT 0x00010000
 #define NGX_SOCKADDR_STRLEN 64
 #define NGX_HTTP_UNKNOWN 0x00000001
 #define NGX_HTTP_GET 0x00000002
@@ -646,7 +664,7 @@ int main(int argc, char **argv)
      * internal redirect */
     else if (strcmp(state, "not-internal") == 0) request.request_start = (u_char *)"POST";
     else if (strcmp(state, "no-request-start") == 0) request.internal = 1;
-    else if (strcmp(state, "none") != 0) return 2;
+    else if (strcmp(state, "none") != 0 && strcmp(scenario, "parsed-method") != 0) return 2;
     rejected = strncmp(state, "rejected-line", 13) == 0;
 
     /* "native": the phase returns value; "intervention": a rule of the
@@ -658,7 +676,9 @@ int main(int argc, char **argv)
     if (strcmp(scenario, "native") == 0) native_results[phase] = value;
     else if (failed) { native_results[phase] = 0; intervention_results[phase] = value; }
     else if (intervened) intervention_results[phase] = value;
-    else if (strcmp(scenario, "empty-uri") == 0) request.unparsed_uri.len = 0;
+    else if (strcmp(scenario, "empty-uri") == 0) {
+        request.unparsed_uri.len = 0; expected_uri = "";
+    }
     else if (strcmp(scenario, "body-file") == 0) {
         /* the body is in a file; its helper returns value */
         buffer.in_file = 1; buffer.file = &body_file; body_file_result = value;
@@ -675,6 +695,12 @@ int main(int argc, char **argv)
             append_result = 0;
         }
     }
+    else if (strcmp(scenario, "parsed-method") == 0) {
+        /* nginx parsed the method but did not store its name: value is
+         * r->method, and the state is the name expected ("none": empty). */
+        request.method_name.len = 0; request.method = (ngx_uint_t)value;
+        expected_method = strcmp(state, "none") == 0 ? "" : state;
+    }
     else if (strcmp(scenario, "allow") != 0) return 2;
     enforced = intervened && !rejected;
 
@@ -686,9 +712,13 @@ int main(int argc, char **argv)
     CHECK(pcre_inits == pcre_dones && !pcre_misuse && pcre_pool == &previous_pcre_pool);
     CHECK(!bad_arguments && request.ctx == &created && hostnames_set == 1);
 
-    if (strcmp(scenario, "allow") == 0 || (rejected && intervened && !failed)) {
-        /* nothing enforced: a rule's verdict for a rejected request line is
-         * only logged */
+    if (strcmp(scenario, "allow") == 0 || strcmp(scenario, "empty-uri") == 0
+        || strcmp(scenario, "parsed-method") == 0
+        || (rejected && intervened && !failed))
+    {
+        /* An empty URI or method reaches the URI phase as "", and every
+         * phase runs.  Nothing is enforced for a rejected request line:
+         * a rule's verdict there is only logged. */
         CHECK(logged_only == (intervened ? 1 : 0));
         CHECK(result == NGX_DECLINED && outcome == SERVED);
         CHECK(finalize_calls == 0 && error_log_calls == 0 && status_updates == 0);
@@ -740,15 +770,6 @@ int main(int argc, char **argv)
         CHECK(body_reads == 1 && body_files == value && body_appends == !value);
         CHECK(native_calls[REQUEST_BODY_PHASE] == 1 && created.request_body_processed);
         CHECK(status_updates == 0 && !created.intervention_triggered);
-        return 0;
-    }
-
-    if (strcmp(scenario, "empty-uri") == 0) {
-        /* Unchanged: an empty URI is refused before the URI phase. */
-        CHECK(result == NGX_HTTP_INTERNAL_SERVER_ERROR && outcome == result);
-        CHECK(native_calls[CONNECTION] == 1 && native_calls[URI] == 0);
-        CHECK(native_calls[REQUEST_HEADERS] == 0 && headers_added == 0 && body_reads == 0);
-        CHECK(finalize_calls == 0 && error_log_calls == 0);
         return 0;
     }
 
@@ -835,6 +856,7 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_access_process_intervention", "static int"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
         ("ngx_http_modsecurity_request_phases", "static ngx_int_t"),
+        ("ngx_http_modsecurity_method_name", "static ngx_str_t"),
         ("ngx_http_modsecurity_access_handler", "ngx_int_t"),
         ("ngx_http_modsecurity_precontent_handler", "ngx_int_t"),
     ):
@@ -844,6 +866,14 @@ def program(access: str) -> str:
 
 PHASES = {"connection": 0, "uri": 1, "request headers": 2}
 SATISFY = ("all", "any")
+METHODS = {
+    0x00000002: "GET", 0x00000004: "HEAD", 0x00000008: "POST",
+    0x00000010: "PUT", 0x00000020: "DELETE", 0x00000040: "MKCOL",
+    0x00000080: "COPY", 0x00000100: "MOVE", 0x00000200: "OPTIONS",
+    0x00000400: "PROPFIND", 0x00000800: "PROPPATCH", 0x00001000: "LOCK",
+    0x00002000: "UNLOCK", 0x00004000: "PATCH", 0x00008000: "TRACE",
+    0x00010000: "CONNECT",
+}
 
 
 class RequestPhaseRuntimeTests(unittest.TestCase):
@@ -909,10 +939,11 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
             with self.subTest(phase=name):
                 self.case("native", phase, 0, "all", "error-page")
 
-    def test_empty_uri_is_refused_before_the_uri_phase(self):
+    def test_empty_uri_is_passed_to_the_uri_phase(self):
         for state in ("none", "not-internal", "no-request-start"):
-            with self.subTest(state=state):
-                self.case("empty-uri", 0, 0, "all", state)
+            for satisfy in SATISFY:
+                with self.subTest(state=state, satisfy=satisfy):
+                    self.case("empty-uri", 0, 0, satisfy, state)
 
     def test_rejected_request_line_method(self):
         for state in ("rejected-line", "rejected-line-get",
@@ -936,6 +967,16 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
         for value, where in ((0, "memory"), (1, "file")):
             with self.subTest(first=where):
                 self.case("body-stop", 0, value, "all")
+
+    def test_method_name_comes_from_the_parsed_method(self):
+        # NGX_HTTP_* from ngx_http_request.h
+        for method, name in METHODS.items():
+            with self.subTest(method=name):
+                self.case("parsed-method", 0, method, "all", name)
+
+    def test_unknown_method_without_a_name_is_passed_empty(self):
+        # NGX_HTTP_UNKNOWN, e.g. HTTP/2 without :method
+        self.case("parsed-method", 0, 0x1, "all")
 
     def test_interventions_are_enforced_as_before(self):
         for name, phase in PHASES.items():

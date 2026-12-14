@@ -705,24 +705,40 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         if (n_uri == (char*)-1 || n_method == (char*)-1) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
-        if (ngx_http_modsecurity_request_line_rejected(r)) {
-            /*
-             * The rules see what nginx kept of the request line it did not
-             * accept: no URI, and the client's method (see above).  A line
-             * nginx rejected before the space after the method (an invalid
-             * character, a method too long for the buffer) keeps the method
-             * nginx set for the error page (GET).
-             */
-            if (n_uri == NULL) {
-                n_uri = "";
-            }
-            if (n_method == NULL) {
-                n_method = "";
-            }
-        }
+        /*
+         * nginx can reject a request (400, 414, 505, ...) before it has
+         * stored the method name or the URI, and still run the phases for
+         * it through an error_page or a post_action.  The method name is
+         * then taken from r->method, and stays empty only when nginx has
+         * not parsed a known method either: e.g. an HTTP/2 request without
+         * :method sent on to a named location or by a post_action (an
+         * error_page redirect to a URI sets the method to GET, or keeps
+         * HEAD).  @within is true for an empty REQUEST_METHOD: a method
+         * allow list rule (!@within) does not flag it.  The URI can be
+         * empty as well: nginx refuses a named location while r->uri is
+         * empty, but an internal redirect to a URI sets r->uri, not
+         * r->unparsed_uri.  msc_process_uri() requires C strings: pass
+         * them empty.  The empty URI is deliberate: REQUEST_URI is what
+         * nginx kept of the client's request line (r->unparsed_uri), as on
+         * any other error_page pass, and not the error_page target.  It
+         * can be empty even when nginx parsed the request line and rejected
+         * only its URI (for example "GET /../x HTTP/1.0"): the rules do not
+         * see the target the client sent then.
+         *
+         * For a request line nginx did not accept
+         * (ngx_http_modsecurity_request_line_rejected()), the rules see what
+         * nginx kept of it: no URI, and the client's method (see above).  A
+         * line nginx rejected before the space after the method (an invalid
+         * character, a method too long for the buffer) keeps the method nginx
+         * set for the error page (GET).
+         */
         if (n_uri == NULL) {
             dd("uri is of length zero");
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            n_uri = "";
+        }
+        if (n_method == NULL) {
+            dd("method is of length zero");
+            n_method = "";
         }
         old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
         ret = msc_process_uri(ctx->modsec_transaction, n_uri, n_method,

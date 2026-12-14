@@ -386,14 +386,6 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
         ctx->intervention_redirect = 1;
         ctx->intervention_triggered = 1;
 
-        /*
-         * The header filter passes the status of the response to the
-         * library, but after an intervention in the access phase it skips
-         * the transaction: record the redirect status for the audit log
-         * here, as for an intervention without a URL below.
-         */
-        msc_update_status_code(transaction, intervention.status);
-
         status = intervention.status;
         goto done;
     }

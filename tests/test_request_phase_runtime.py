@@ -37,11 +37,15 @@ PREAMBLE = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 typedef unsigned char u_char;
 typedef intptr_t ngx_int_t;
 typedef uintptr_t ngx_uint_t;
 typedef struct { size_t len; u_char *data; } ngx_str_t;
-typedef struct { int unused; } ngx_pool_t;
+typedef struct ngx_pool_cleanup_s {
+    void (*handler)(void *data); void *data; struct ngx_pool_cleanup_s *next;
+} ngx_pool_cleanup_t;
+typedef struct { ngx_pool_cleanup_t *cleanup; } ngx_pool_t;
 typedef struct { int unused; } Transaction;
 typedef struct { int unused; } ngx_sockaddr_t;
 typedef struct ngx_http_request_s ngx_http_request_t;
@@ -50,8 +54,11 @@ typedef struct ngx_list_part_s {
 } ngx_list_part_t;
 typedef struct { ngx_list_part_t part; } ngx_list_t;
 typedef struct { ngx_str_t key, value; } ngx_table_elt_t;
-typedef struct { ngx_str_t name; } ngx_file_t;
-typedef struct { u_char *pos, *last; int last_buf, in_file; ngx_file_t *file; } ngx_buf_t;
+typedef struct { int fd; ngx_str_t name; off_t offset; } ngx_file_t;
+typedef struct {
+    u_char *pos, *last; off_t file_pos, file_last;
+    int last_buf, in_file; ngx_file_t *file;
+} ngx_buf_t;
 typedef struct ngx_chain_s { ngx_buf_t *buf; struct ngx_chain_s *next; } ngx_chain_t;
 typedef struct { ngx_file_t file; } ngx_temp_file_t;
 typedef struct { ngx_temp_file_t *temp_file; ngx_chain_t *bufs; } ngx_http_request_body_t;
@@ -77,8 +84,9 @@ typedef struct {
     unsigned log_interventions_only:1;
     unsigned response_body_processed:1;
     unsigned access_fallback:1;
+    void *rules_origin;
 } ngx_http_modsecurity_ctx_t;
-typedef struct { int enable; } ngx_http_modsecurity_conf_t;
+typedef struct { int enable; void *rules_origin; } ngx_http_modsecurity_conf_t;
 typedef struct { ngx_uint_t satisfy; } ngx_http_core_loc_conf_t;
 typedef struct { ngx_str_t server_name; } ngx_http_core_srv_conf_t;
 struct ngx_http_request_s {
@@ -91,6 +99,7 @@ struct ngx_http_request_s {
     struct {
         ngx_str_t server; ngx_list_t headers;
         ngx_table_elt_t *transfer_encoding, *content_length;
+        ngx_table_elt_t *range, *if_range;
         long long content_length_n; int chunked;
     } headers_in;
     ngx_http_request_body_t *request_body;
@@ -137,6 +146,8 @@ struct ngx_http_request_s {
 #define NGX_HTTP_TRACE 0x00008000
 #define NGX_HTTP_CONNECT 0x00010000
 #define NGX_SOCKADDR_STRLEN 64
+#define NGX_INVALID_FILE (-1)
+#define ngx_memzero(buf, n) (void) memset(buf, 0, n)
 #define NGX_HTTP_UNKNOWN 0x00000001
 #define NGX_HTTP_GET 0x00000002
 #define NGX_HTTP_HEAD 0x00000004
@@ -219,6 +230,11 @@ static void *loc_conf(ngx_http_request_t *r, int *module)
 #define ngx_http_get_module_srv_conf(r, module) ((r)->core_srv_conf)
 
 static void ngx_http_core_run_phases(ngx_http_request_t *r) { (void)r; }
+static ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
+{
+    (void)r;
+    return NGX_OK;
+}
 static void ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 {
     (void)r; ++finalize_calls; finalized_with = rc;
@@ -487,13 +503,13 @@ static int precontent_cases(ngx_http_request_t *request)
     CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
     CHECK(processing_count() == 0);
 
-    /* On an error page the access phase handler stops after the request
-     * headers phase; the precontent handler does not go on to the body. */
+    /* On an error page the access phase handler runs every phase, as on
+     * any other pass (GHSA-278m); the precontent handler leaves it. */
     request->ctx = NULL;
     request->error_page = 1;
     reset_counters();
     CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
-    CHECK(native_calls[REQUEST_HEADERS] == 1 && body_reads == 0);
+    CHECK(ran_every_phase_once() && !created.access_fallback);
     reset_counters();
     CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
     CHECK(processing_count() == 0);
@@ -520,11 +536,14 @@ static int precontent_cases(ngx_http_request_t *request)
     request->ctx = NULL;
     reset_counters();
     body_read_result = NGX_AGAIN;
+    /* the reference ngx_http_read_client_request_body() takes is given
+     * back by the handler itself, not by the post handler (GHSA-7748) */
+    request->count = 1;
     result = ngx_http_modsecurity_precontent_handler(request);
     body_read_result = NGX_OK;
     CHECK(result == NGX_DONE && created.waiting_more_body && created.access_fallback);
     CHECK(native_calls[REQUEST_HEADERS] == 1 && native_calls[REQUEST_BODY_PHASE] == 0);
-    request->count = 1;
+    CHECK(request->count == 0);
     ngx_http_modsecurity_request_read(request);
     CHECK(!created.waiting_more_body && request->count == 0);
     CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
@@ -552,12 +571,12 @@ int main(int argc, char **argv)
 {
     ngx_pool_t pool = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t modsecurity_conf = {1};
+    ngx_http_modsecurity_conf_t modsecurity_conf = {1, NULL};
     ngx_http_core_loc_conf_t core_conf = {NGX_HTTP_SATISFY_ALL};
     ngx_http_core_srv_conf_t core_srv_conf = {{sizeof(SERVER_NAME) - 1, (u_char *)SERVER_NAME}};
     u_char bytes[] = REQUEST_BODY;
     ngx_buf_t buffer = {0}, second = {0};
-    ngx_file_t body_file = {{0, NULL}};
+    ngx_file_t body_file = {0, {0, NULL}, 0};
     ngx_chain_t next = {0};
     ngx_chain_t chain = {0};
     ngx_http_request_body_t body = {0};
@@ -856,7 +875,6 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_access_process_intervention", "static int"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
         ("ngx_http_modsecurity_request_phases", "static ngx_int_t"),
-        ("ngx_http_modsecurity_method_name", "static ngx_str_t"),
         ("ngx_http_modsecurity_access_handler", "ngx_int_t"),
         ("ngx_http_modsecurity_precontent_handler", "ngx_int_t"),
     ):

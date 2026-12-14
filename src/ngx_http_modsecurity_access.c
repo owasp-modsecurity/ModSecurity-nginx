@@ -433,10 +433,21 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
     if (ctx->waiting_more_body == 1)
     {
-        dd("waiting for more data before proceed. / count: %d",
+        /*
+         * While the body is awaited only the post handler resumes the phases,
+         * and it clears this flag first.  Getting here with the flag set means
+         * that nginx gave up reading the body and has redirected the request:
+         * through error_page (400, 413, 500) or, after a client abort or
+         * timeout, through post_action.  No more data will come and nobody
+         * would resume the request: inspect what was read, and enforce the
+         * verdict even on an error_page pass, since the redirect target may
+         * hand the partial body to a backend.
+         */
+        dd("reading the request body has failed. / count: %d",
             r->main->count);
 
-        return NGX_DONE;
+        ctx->waiting_more_body = 0;
+        ctx->body_read_failed = 1;
     }
 
     if (ctx->body_requested == 0)
@@ -473,6 +484,14 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
             r->main->count--;
 #endif
 
+            /*
+             * The read can fail within this call as well (a part of the body
+             * came with the headers, the next read brings a bad chunk): the
+             * error_page pass must then enforce its verdict on what was read,
+             * as after a failure while waiting for the body.
+             */
+            ctx->body_read_failed = 1;
+
             return rc;
         }
 
@@ -506,6 +525,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
     {
         int ret = 0;
         int already_inspected = 0;
+        ngx_chain_t *cl;
 
         dd("request body is ready to be processed");
 
@@ -535,6 +555,26 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
             dd("request body inspection: file -- %s", file_name);
 
             msc_request_body_from_file(ctx->modsec_transaction, file_name);
+
+            /*
+             * nginx writes the buffered body to the file only when its
+             * buffer is full, and writes the rest and replaces bufs with a
+             * single buffer in the file only once the whole body has been
+             * read.  After a failed read the part after the last write is
+             * still in memory, and an error_page target that forwards the
+             * body would send it: inspect it after the file.  For a
+             * complete body there is nothing in memory to add.  If writing
+             * the file itself fails part way (500), the bytes written are
+             * also still in bufs, and the rules may see them twice.
+             */
+            for (cl = r->request_body->bufs; cl; cl = cl->next) {
+                if (!ngx_buf_in_memory(cl->buf)) {
+                    continue;
+                }
+
+                msc_append_request_body(ctx->modsec_transaction,
+                    cl->buf->pos, cl->buf->last - cl->buf->pos);
+            }
 
             already_inspected = 1;
         } else {
@@ -581,7 +621,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
 
         ret = ngx_http_modsecurity_process_intervention(ctx->modsec_transaction, r, 0);
-        if (r->error_page) {
+        if (r->error_page && !ctx->body_read_failed) {
             return NGX_DECLINED;
             }
         if (ret > 0) {

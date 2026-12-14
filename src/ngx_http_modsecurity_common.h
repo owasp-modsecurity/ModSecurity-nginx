@@ -135,6 +135,7 @@ typedef struct {
      * ("satisfy any"); the precontent handler goes on with it.
      */
     unsigned access_fallback:1;
+    unsigned body_read_failed:1;
 } ngx_http_modsecurity_ctx_t;
 
 

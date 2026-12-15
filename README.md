@@ -93,7 +93,7 @@ limit, so check the limit for such setups.
 ModSecurity inspects the request (phases 1 and 2) in the access phase of nginx, after `limit_req` and `limit_conn`.
 With `satisfy any`, an access module whose handler runs before the connector's can admit the client and end the access phase first; an access module loaded with `load_module` usually does, whatever the order of the `load_module` lines.
 ModSecurity then inspects the request in the precontent phase, before `try_files` and `mirror`, unless another module loaded with `load_module` ends that phase or the request in its own precontent handler first.
-nginx versions older than 1.13.4 have no precontent phase: there, under `satisfy any`, such a module can admit a request ModSecurity has not inspected.
+nginx versions older than 1.13.4 have no precontent phase: there, under `satisfy any`, such a module can admit a request ModSecurity has not inspected, and a request that an internal redirect (such as `try_files` or `error_page`) brings into a location with other ModSecurity rules is inspected only with the rules of the location it came from.
 
 When nginx fails to read a request body that is already being read (an
 invalid chunk, or a chunked or HTTP/2 body that goes over

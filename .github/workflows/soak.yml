@@ -7,10 +7,12 @@ on:
     inputs:
       duration:
         description: Seconds per soak run
-        default: "120"
+        type: number
+        default: 120
       concurrency:
         description: Concurrent traffic workers
-        default: "8"
+        type: number
+        default: 8
       nginx_version:
         description: nginx to build (1.28.x / 1.29.x / 1.30.x or release-x.y.z)
         default: "1.29.x"

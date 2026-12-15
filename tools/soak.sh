@@ -23,7 +23,7 @@
 #   * a phase:3 "redirect:" action replacing an already-populated response --
 #     the Location header must survive and the discarded response's entity
 #     headers must not leak (header_filter.c / body_filter.c)
-#   (the last two assert on behavior fixed in #384/#385; see
+#   (the phase-4 deny asserts on behavior fixed in #384; see
 #   SOAK_RESPONSE_PHASE_CASES below)
 # so allocation/free of the ModSecurity transaction, header forwarding, and
 # request/response body inspection all run every iteration.
@@ -37,12 +37,11 @@
 #   MODSECURITY_MODULE_SO : path to ngx_http_modsecurity_module.so, for a
 #                            --add-dynamic-module build (default: sibling of
 #                            the nginx binary). Unused for a static build.
-#   SOAK_RESPONSE_PHASE_CASES : set to 1 to enable the phase-4 deny and
-#                            phase-3 redirect assertions (cases 8b and 9).
-#                            They encode the behavior fixed in #384 and #385;
-#                            on a build without those fixes they fail on
-#                            every run, so they default to off. Flip the
-#                            default below once both are merged.
+#   SOAK_RESPONSE_PHASE_CASES : set to 1 to enable the phase-4 deny
+#                            assertion (case 8b). It encodes the behavior
+#                            fixed in #384; on a build without that fix it
+#                            fails on every run, so it defaults to off. Flip
+#                            the default below once #384 is merged.
 #
 # Exit non-zero on ANY of: valgrind/helgrind error, nginx crash/non-clean
 # exit, error-log alert/emerg, or a WAF verdict regression (benign blocked /
@@ -53,6 +52,13 @@ set -euo pipefail
 NGINX="${1:?usage: soak.sh <nginx-binary> [duration] [concurrency]}"
 DURATION="${2:-60}"
 CONC="${3:-8}"
+# bash evaluates them as arithmetic expressions, which can run commands
+case "$DURATION$CONC" in
+*[!0-9]*)
+    echo "usage: soak.sh <nginx-binary> [duration] [concurrency]: whole numbers" >&2
+    exit 2
+    ;;
+esac
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 WORK="$(mktemp -d)"
@@ -69,10 +75,11 @@ CURL=(curl -s --max-time 120)
 # SIGKILLed, so nginx is started in its own process group (setsid below) and
 # the whole group is signalled: TERM first, KILL if it does not go away.
 cleanup() {
-    if [ -n "${NGINX_PID:-}" ] && kill -0 "$NGINX_PID" 2>/dev/null; then
+    # test the group: its workers outlive a master that died
+    if [ -n "${NGINX_PID:-}" ] && kill -0 -- "-$NGINX_PID" 2>/dev/null; then
         kill -TERM -- "-$NGINX_PID" 2>/dev/null || true
         for _ in $(seq 1 100); do
-            kill -0 "$NGINX_PID" 2>/dev/null || break
+            kill -0 -- "-$NGINX_PID" 2>/dev/null || break
             sleep 0.1
         done
         kill -KILL -- "-$NGINX_PID" 2>/dev/null || true
@@ -97,6 +104,7 @@ head -c 120000 /dev/urandom | base64 >"$WORK/html/respbody"
 # Served with real Content-Length/Last-Modified/ETag, so the redirect case
 # below actually has stale entity headers to discard.
 head -c 8000 /dev/urandom | base64 >"$WORK/html/entityheaders"
+STALE_LEN=$(wc -c <"$WORK/html/entityheaders")
 
 # Locate the built module (.so). --add-dynamic-module builds it into objs/;
 # if the caller installed it, allow an override via $MODSECURITY_MODULE_SO.
@@ -193,12 +201,16 @@ NGINX_PID=$!
 # Wait for listen. valgrind starts slowly, so allow up to ~120s; bail early
 # if the process already died (config error, missing module, etc.) rather
 # than burning the full timeout.
+# The deadline is wall-clock time and each probe gets a short deadline of
+# its own: a worker that accepts and never answers would otherwise hold
+# every probe for the full CURL deadline.
 up=0
-for _ in $(seq 1 1200); do
+start_deadline=$(($(date +%s) + 120))
+while [ "$(date +%s)" -lt "$start_deadline" ]; do
     if ! kill -0 "$NGINX_PID" 2>/dev/null; then
         break # process gone -- startup failed, report below
     fi
-    "${CURL[@]}" -f -o /dev/null "http://127.0.0.1:18223/" 2>/dev/null && {
+    curl -s --max-time 2 -f -o /dev/null "http://127.0.0.1:18223/" 2>/dev/null && {
         up=1
         break
     }
@@ -350,12 +362,6 @@ worker() {
         9) # WAF-triggered redirect on an already-populated response: Location
             # must be present, and the discarded response's stale
             # Content-Length must not leak into the redirect.
-            if [ "$RESPONSE_PHASE_CASES" != 1 ]; then
-                # Pending #385: not driven at all until then, since the
-                # redirect path also leaks the strdup()'d intervention URL
-                # on every request (memcheck reports it as definitely lost).
-                continue
-            fi
             resp_headers=$("${CURL[@]}" -D - -o /dev/null -H 'X-Redirect-Me: 1' \
                 "http://127.0.0.1:18223/entityheaders" 2>/dev/null || echo "")
             case "$resp_headers" in
@@ -372,9 +378,9 @@ worker() {
                 return 1
                 ;;
             esac
+            # nginx sends its own redirect page, with that page's length
             case "$resp_headers" in
-            *"Content-Length: 0"*) : ;;
-            *)
+            *"Content-Length: $STALE_LEN"$'\r'*)
                 echo "redirect: stale Content-Length leaked: $resp_headers"
                 return 1
                 ;;
@@ -397,10 +403,10 @@ for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
 kill -QUIT "$NGINX_PID" 2>/dev/null || true
 shutdown_timeout=0
 for _ in $(seq 1 1800); do
-    kill -0 "$NGINX_PID" 2>/dev/null || break
+    kill -0 -- "-$NGINX_PID" 2>/dev/null || break
     sleep 0.1
 done
-if kill -0 "$NGINX_PID" 2>/dev/null; then
+if kill -0 -- "-$NGINX_PID" 2>/dev/null; then
     shutdown_timeout=1
     kill -KILL -- "-$NGINX_PID" 2>/dev/null || true
 fi

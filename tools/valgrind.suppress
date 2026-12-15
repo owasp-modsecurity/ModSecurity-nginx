@@ -94,7 +94,9 @@
 # ---------------------------------------------------------------------------
 # libp11-kit (pulled in transitively via libcurl/openssl) does an invalid
 # pthread_mutex_destroy() in its own atexit handler during process exit --
-# confirmed via --gen-suppressions=all against this exact soak. Runtime/
+# confirmed via --gen-suppressions=all against this exact soak. The ld.so
+# frames between them and the exit handlers are wildcarded: glibc 2.37 added
+# _dl_call_fini, which the bookworm image (2.36) does not have. Runtime/
 # third-party noise at process teardown, not something the connector or
 # nginx core controls.
 # ---------------------------------------------------------------------------
@@ -103,8 +105,7 @@
    Helgrind:Misc
    obj:*/vgpreload_helgrind*
    obj:*/libp11-kit.so*
-   fun:_dl_call_fini
-   fun:_dl_fini
+   ...
    fun:__run_exit_handlers
    fun:exit
    fun:ngx_worker_process_exit
@@ -115,8 +116,7 @@
    Helgrind:Misc
    obj:*/vgpreload_helgrind*
    obj:*/libp11-kit.so*
-   fun:_dl_call_fini
-   fun:_dl_fini
+   ...
    fun:__run_exit_handlers
    fun:exit
    fun:ngx_master_process_exit

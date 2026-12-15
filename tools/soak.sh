@@ -210,7 +210,10 @@ if [ "$up" -ne 1 ]; then
     cat "$WORK/logs/stderr.txt" 2>/dev/null || true
     echo "--- error.log ---"
     cat "$WORK/logs/error.log" 2>/dev/null || echo "(none written)"
-    if compgen -G "$WORK/logs/valgrind.*" "$WORK/logs/helgrind.*" >/dev/null; then
+    # one pattern per compgen: it ignores a second one
+    if compgen -G "$WORK/logs/valgrind.*" >/dev/null \
+        || compgen -G "$WORK/logs/helgrind.*" >/dev/null
+    then
         echo "--- valgrind/helgrind log ---"
         cat "$WORK"/logs/valgrind.* "$WORK"/logs/helgrind.* 2>/dev/null || true
     fi
@@ -328,10 +331,20 @@ worker() {
             else
                 rc=0
                 "${CURL[@]}" -o /dev/null "http://127.0.0.1:18223/leak" 2>/dev/null || rc=$?
-                [ "$rc" -ne 0 ] || {
-                    echo "resp leak: transfer completed cleanly (want aborted mid-transfer)"
-                    return 1
-                }
+                # Only a cut-short transfer counts: 18 (partial file), 52
+                # (empty reply), 56 (receive failure). A timeout (28) or a
+                # refused connection (7) means a wedged or dead worker.
+                case "$rc" in
+                    18|52|56) ;;
+                    0)
+                        echo "resp leak: transfer completed cleanly (want aborted mid-transfer)"
+                        return 1
+                        ;;
+                    *)
+                        echo "resp leak: curl failed with $rc (want aborted mid-transfer)"
+                        return 1
+                        ;;
+                esac
             fi
             ;;
         9) # WAF-triggered redirect on an already-populated response: Location

@@ -434,6 +434,22 @@ ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
 
 
 /*
+ * An internal redirect brought the request into a location whose rules
+ * differ from the ones the transaction was created with, and the
+ * transaction can still be replaced by one with the rules of this location:
+ * see ngx_http_modsecurity_request_phases().
+ */
+static ngx_uint_t
+ngx_http_modsecurity_rules_changed(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_http_modsecurity_conf_t *mcf)
+{
+    return ctx->rules_origin != mcf->rules_origin
+           && !ctx->intervention_triggered
+           && !r->header_sent;
+}
+
+
+/*
  * Runs the request phases, 1 and 2, of the transaction.  It is entered
  * again after an NGX_DONE, from the phase it returned it in: when the
  * request body arrives, ngx_http_modsecurity_request_read() resumes the
@@ -472,11 +488,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
     dd("recovering ctx: %p", ctx);
 
-    if (ctx != NULL
-        && ctx->rules_origin != mcf->rules_origin
-        && !ctx->intervention_triggered
-        && !r->header_sent)
-    {
+    if (ctx != NULL && ngx_http_modsecurity_rules_changed(r, ctx, mcf)) {
         ngx_pool_cleanup_t  *cln;
 
         /*
@@ -1174,13 +1186,18 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
  *
  * Subrequests skip the access phase and are not inspected; neither are
  * they here.  A transaction the access phase handler started is left to
- * it.  This handler never returns NGX_OK, which would end the precontent
- * phase before try_files and mirror run.
+ * it, unless an internal redirect of any kind (try_files, index,
+ * error_page, X-Accel-Redirect, a named location) brought the request into
+ * a location with other rules and the access phase there ended before its
+ * handler ran: the transaction is then replaced here, as that handler
+ * would have replaced it.  This handler never returns NGX_OK, which would
+ * end the precontent phase before try_files and mirror run.
  */
 ngx_int_t
 ngx_http_modsecurity_precontent_handler(ngx_http_request_t *r)
 {
-    ngx_http_modsecurity_ctx_t  *ctx;
+    ngx_http_modsecurity_ctx_t   *ctx;
+    ngx_http_modsecurity_conf_t  *mcf;
 
     if (r != r->main) {
         return NGX_DECLINED;
@@ -1189,10 +1206,21 @@ ngx_http_modsecurity_precontent_handler(ngx_http_request_t *r)
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
     if (ctx != NULL && !ctx->access_fallback) {
-        return NGX_DECLINED;
-    }
+        mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
 
-    if (ctx == NULL) {
+        if (mcf == NULL || mcf->enable != 1
+            || !ngx_http_modsecurity_rules_changed(r, ctx, mcf))
+        {
+            return NGX_DECLINED;
+        }
+
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "ModSecurity: the access phase ended before "
+                       "its handler ran after an internal redirect, "
+                       "inspecting the request with the rules of this "
+                       "location in the precontent phase");
+
+    } else if (ctx == NULL) {
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "ModSecurity: the access phase ended before "
                        "its handler ran, inspecting the request in the "

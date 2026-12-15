@@ -230,9 +230,10 @@ static void *loc_conf(ngx_http_request_t *r, int *module)
 #define ngx_http_get_module_srv_conf(r, module) ((r)->core_srv_conf)
 
 static void ngx_http_core_run_phases(ngx_http_request_t *r) { (void)r; }
+static int log_calls;
 static ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
 {
-    (void)r;
+    (void)r; ++log_calls;
     return NGX_OK;
 }
 static void ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
@@ -256,6 +257,7 @@ static ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_create_ctx(ngx_http_requ
 {
     memset(&created, 0, sizeof(created));
     created.r = r; created.modsec_transaction = &transaction;
+    created.rules_origin = r->modsecurity_conf->rules_origin;
     r->ctx = &created;
     return &created;
 }
@@ -477,8 +479,16 @@ static int ran_every_phase_once(void)
  * ngx_http_modsecurity_precontent_handler(): the request phases run there
  * only when the access phase handler did not run for the main request.
  */
+static int cleanup_calls;
+static void count_cleanup(void *data)
+{
+    (void)data; ++cleanup_calls;
+}
+
 static int precontent_cases(ngx_http_request_t *request)
 {
+    static int first_rules, other_rules, third_rules;
+    ngx_pool_cleanup_t cleanup;
     ngx_http_request_t parent = *request, subrequest = *request;
     ngx_int_t result;
 
@@ -564,6 +574,110 @@ static int precontent_cases(ngx_http_request_t *request)
     CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_HTTP_FORBIDDEN);
     CHECK(finalize_calls == 0 && body_reads == 0);
     intervention_results[REQUEST_HEADERS] = 0;
+    request->core_conf->satisfy = NGX_HTTP_SATISFY_ANY;
+
+    /* An internal redirect (try_files) into a location with other rules,
+     * where the access phase ended before the access phase handler ran
+     * ("satisfy any"): the precontent handler replaces the transaction the
+     * access phase handler started in the first location, and runs every
+     * phase once with the rules of this one. */
+    request->ctx = NULL;
+    request->modsecurity_conf->rules_origin = &first_rules;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    CHECK(!created.access_fallback && created.rules_origin == &first_rules);
+    request->modsecurity_conf->rules_origin = &other_rules;
+    reset_counters();
+    /* the transaction of the first location, in the pool cleanup list as
+     * ngx_http_modsecurity_create_ctx() leaves it */
+    cleanup.handler = count_cleanup; cleanup.data = &created; cleanup.next = NULL;
+    request->pool->cleanup = &cleanup;
+    log_calls = cleanup_calls = 0;
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    request->pool->cleanup = NULL;
+    /* the old transaction is logged and freed once, before the new one */
+    CHECK(log_calls == 1 && cleanup_calls == 1 && cleanup.handler == NULL);
+    CHECK(request->ctx == &created && created.access_fallback);
+    CHECK(created.rules_origin == &other_rules);
+    CHECK(ran_every_phase_once() && created.request_body_processed);
+
+    /* Entered again: no phase repeats. */
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0);
+
+    /* The same rules in both locations: the transaction goes on. */
+    request->ctx = NULL;
+    request->modsecurity_conf->rules_origin = &first_rules;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0 && !created.access_fallback);
+
+    /* ModSecurity off in the second location: nothing to do. */
+    request->modsecurity_conf->rules_origin = &other_rules;
+    request->modsecurity_conf->enable = 0;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0 && created.rules_origin == &first_rules);
+    request->modsecurity_conf->enable = 1;
+
+    /* A transaction that intervened, or a request whose header was sent,
+     * is not replaced, as in the access phase handler. */
+    created.intervention_triggered = 1;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0 && created.rules_origin == &first_rules);
+    created.intervention_triggered = 0;
+    request->header_sent = 1;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0 && created.rules_origin == &first_rules);
+    request->header_sent = 0;
+
+    /* The body arrives later: the replacement waits for it, and the post
+     * handler resumes the new transaction in the precontent phase. */
+    request->ctx = NULL;
+    request->modsecurity_conf->rules_origin = &first_rules;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    request->modsecurity_conf->rules_origin = &other_rules;
+    reset_counters();
+    body_read_result = NGX_AGAIN;
+    request->count = 1;
+    result = ngx_http_modsecurity_precontent_handler(request);
+    body_read_result = NGX_OK;
+    CHECK(result == NGX_DONE && created.waiting_more_body && created.access_fallback);
+    CHECK(created.rules_origin == &other_rules);
+    ngx_http_modsecurity_request_read(request);
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(ran_every_phase_once() && created.request_body_processed);
+
+    /* A transaction the precontent handler started, redirected again into
+     * a third set of rules: replaced as well. */
+    request->modsecurity_conf->rules_origin = &third_rules;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(created.rules_origin == &third_rules && created.access_fallback);
+    CHECK(ran_every_phase_once());
+
+    /* A rule of the destination denies in the request headers phase: the
+     * intervention is enforced from the precontent phase. */
+    request->ctx = NULL;
+    request->modsecurity_conf->rules_origin = &first_rules;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    request->modsecurity_conf->rules_origin = &other_rules;
+    reset_counters();
+    intervention_results[REQUEST_HEADERS] = NGX_HTTP_FORBIDDEN;
+    result = ngx_http_modsecurity_precontent_handler(request);
+    intervention_results[REQUEST_HEADERS] = 0;
+    CHECK(result == NGX_DONE && finalize_calls == 1 && finalized_with == NGX_HTTP_FORBIDDEN);
+    CHECK(created.intervention_triggered && body_reads == 0);
+
+    request->modsecurity_conf->rules_origin = NULL;
+    request->core_conf->satisfy = NGX_HTTP_SATISFY_ALL;
     return 0;
 }
 
@@ -874,6 +988,7 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_body_refused", "static ngx_uint_t"),
         ("ngx_http_modsecurity_access_process_intervention", "static int"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
+        ("ngx_http_modsecurity_rules_changed", "static ngx_uint_t"),
         ("ngx_http_modsecurity_request_phases", "static ngx_int_t"),
         ("ngx_http_modsecurity_access_handler", "ngx_int_t"),
         ("ngx_http_modsecurity_precontent_handler", "ngx_int_t"),

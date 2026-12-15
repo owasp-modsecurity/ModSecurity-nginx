@@ -958,7 +958,8 @@ ngx_http_modsecurity_init(ngx_conf_t *cf)
 static ngx_int_t
 ngx_http_modsecurity_add_variables(ngx_conf_t *cf)
 {
-    ngx_http_variable_t  *var, *v;
+    ngx_http_variable_t  *var;
+    ngx_http_variable_t  *v;
 
     for (v = ngx_http_modsecurity_vars; v->name.len; v++) {
         var = ngx_http_add_variable(cf, &v->name, v->flags);
@@ -982,7 +983,9 @@ ngx_http_modsecurity_tx_variable(ngx_http_request_t *r,
     ngx_str_t                   *name = (ngx_str_t *) data;
     u_char                      *key;
     char                        *value;
-    size_t                       len, prefix, i;
+    size_t                       len;
+    size_t                       prefix;
+    size_t                       i;
     int                          rc;
     ngx_http_modsecurity_ctx_t  *ctx;
 

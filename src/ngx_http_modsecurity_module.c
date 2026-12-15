@@ -989,7 +989,13 @@ ngx_http_modsecurity_tx_variable(ngx_http_request_t *r,
     int                          rc;
     ngx_http_modsecurity_ctx_t  *ctx;
 
-    ctx = ngx_http_modsecurity_get_module_ctx(r);
+    /*
+     * The transaction belongs to the main request: a subrequest (SSI,
+     * auth_request, mirror) reads the same TX values, and it shares
+     * r->variables with the main request, so an empty value cached here
+     * would hide them from the main request too.
+     */
+    ctx = ngx_http_modsecurity_get_module_ctx(r->main);
     if (ctx == NULL || ctx->modsec_transaction == NULL) {
         v->not_found = 1;
         return NGX_OK;
@@ -1020,9 +1026,18 @@ ngx_http_modsecurity_tx_variable(ngx_http_request_t *r,
      */
     for (i = 0; i < len; i++) {
         if (value[i] == CR || value[i] == LF || value[i] == '\0') {
-            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                          "ModSecurity: \"$%V\" is empty, the TX value "
-                          "contains CR, LF or NUL", name);
+            /*
+             * The value is evaluated again by every directive that uses it
+             * and after every phase: log once per request, so that a client
+             * cannot add several lines to the error log with one request.
+             */
+            if (!ctx->tx_variable_rejected) {
+                ctx->tx_variable_rejected = 1;
+                ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                              "ModSecurity: \"$%V\" is empty, the TX value "
+                              "contains CR, LF or NUL (logged once per "
+                              "request)", name);
+            }
             msc_free(value);
             v->not_found = 1;
             return NGX_OK;

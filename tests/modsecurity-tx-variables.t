@@ -19,7 +19,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http/);
+my $t = Test::Nginx->new()->has(qw/http ssi/);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -50,6 +50,7 @@ http {
                 SecRule ARGS:deny "@unconditionalMatch" "id:3,phase:1,deny,status:403,setvar:tx.reason=denied"
             ';
             add_header X-Tag $msc_tx_waf_tag;
+            add_header X-Tag-Again $msc_tx_waf_tag;
             add_header X-Mixed $msc_tx_mixed_case;
             error_page 403 /blocked;
         }
@@ -69,6 +70,20 @@ http {
             add_header X-Reason $msc_tx_reason always;
         }
 
+        location /ssi {
+            modsecurity on;
+            modsecurity_rules '
+                SecRuleEngine On
+                SecRule ARGS:tag "@unconditionalMatch" "id:20,phase:1,pass,nolog,setvar:tx.waf_tag=%{ARGS.tag}"
+            ';
+            ssi on;
+            add_header X-Main "[$msc_tx_waf_tag]";
+        }
+
+        location /sub {
+            return 200 "sub=[$msc_tx_waf_tag]";
+        }
+
         location /off {
             modsecurity off;
             add_header X-Tag "[$msc_tx_waf_tag]";
@@ -81,7 +96,8 @@ $t->write_file('index.html', 'ok');
 $t->write_file('off', 'ok');
 $t->write_file('late', 'ok');
 $t->write_file('blocked', 'blocked');
-$t->try_run('no msc_get_tx() in libmodsecurity')->plan(9);
+$t->write_file('ssi.html', '<!--# include virtual="/sub" -->');
+$t->try_run('no msc_get_tx() in libmodsecurity')->plan(12);
 
 ###############################################################################
 
@@ -93,6 +109,8 @@ like(http_get('/off?tag=admin'), qr/X-Tag: \[\]/, 'empty when modsecurity is off
 my $r = http_get('/index.html?tag=a%0d%0aX-Injected:%201');
 unlike($r, qr/X-Injected/, 'CRLF in tx value does not inject headers');
 unlike($r, qr/X-Tag:/, 'tx value with CRLF is empty');
+my @warnings = $t->read_file('error.log') =~ /the TX value contains CR, LF or NUL/g;
+is(scalar @warnings, 1, 'CRLF warning logged once per request');
 
 like(http_get('/late'), qr/X-Late: \[\]/, 'phase 3 value not seen by add_header');
 like($t->read_file('late.log'), qr/^late=yes$/m,
@@ -100,5 +118,9 @@ like($t->read_file('late.log'), qr/^late=yes$/m,
 
 like(http_get('/index.html?deny=1'), qr/X-Reason: denied/,
 	'tx value kept after error_page redirect');
+
+$r = http_get('/ssi.html?tag=admin');
+like($r, qr/sub=\[admin\]/, 'tx value seen in a subrequest');
+like($r, qr/X-Main: \[admin\]/, 'tx value kept in the main request');
 
 ###############################################################################

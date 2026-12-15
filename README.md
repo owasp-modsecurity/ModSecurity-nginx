@@ -473,8 +473,9 @@ still returns its values, even in a location with `modsecurity off`. This
 lets the access log of a blocked request record why it was blocked.
 
 TX values can contain user input. A value containing CR, LF or NUL is
-treated as empty (and logged as a warning) so it cannot inject headers;
-other content is passed as is, so escape it where your use requires.
+treated as empty, with a warning logged once per request, so it cannot
+inject headers; other content is passed as is, so escape it where your
+use requires.
 
 ```nginx
 modsecurity_rules '

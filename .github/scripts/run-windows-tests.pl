@@ -23,9 +23,10 @@
 # TEST_RETRY_BUDGET seconds (default 420) from the start of the script,
 # which leaves the remaining files time within the step's limit. A file
 # that passes on a later run is reported as a warning and does not fail the
-# job; it is listed under "retried" in the summary. A file that fails, or is
-# killed after a test result, is not run again. The script exits with 1 if
-# any file failed or was still killed on its last run.
+# job; it is listed under "retried" in the summary. A file that fails, is
+# killed after a test result, or exits while it is being killed, is not run
+# again. The script exits with 1 if any file failed or was still killed on
+# its last run.
 
 use strict;
 use warnings;
@@ -86,7 +87,7 @@ exit(@failed || @killed ? 1 : 0);
 # Runs one file and returns 'ok', 'failed', 'killed', or 'rerun' for a
 # file killed before its first test result while $again (a rerun is left)
 # is true and the budget allows a rerun: that kill is a warning, any other
-# an error.
+# an error (also when the file prints a result or exits during the kill).
 
 sub run_file {
 	my ($file, $again) = @_;
@@ -156,19 +157,33 @@ sub run_file {
 			: $again && !$tested ? ', no time left to run it again'
 			: '';
 		show_processes();
-		system("taskkill /F /T /PID $pid");
+		my $exited = waitpid($pid, WNOHANG) == $pid;
+		# a reaped pid may already belong to another process
+		system("taskkill /F /T /PID $pid") unless $exited;
 		my $end = time + 10;
-		my $gone;
-		sleep 0.2 until ($gone = waitpid($pid, WNOHANG) == $pid)
+		my $gone = $exited;
+		sleep 0.2 until $gone
+			|| ($gone = waitpid($pid, WNOHANG) == $pid)
 			|| time >= $end;
 		print "::warning::$file: perl process $pid still there\n"
 			unless $gone;
 		# an nginx that the test file did not start as its own child
 		system("taskkill /F /IM nginx.exe >NUL 2>&1");
 		$copy->();
+		$tested = 1 if $line =~ /^(?:not )?ok \d/;
 		close $out;
 		remove($log);
 		show_error_log();
+
+		# a test result printed, or an exit, between the warning and
+		# the kill
+		if ($retry && ($tested || $exited)) {
+			printf "::error::%s: %s before the kill, not run"
+				. " again\n", $file, $tested
+				? 'printed a test result' : 'exited';
+			$retry = 0;
+		}
+
 		return $retry ? 'rerun' : 'killed';
 	}
 

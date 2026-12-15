@@ -87,6 +87,7 @@ http {
             SecRule ARGS "\@streq attack1" "id:11,phase:1,deny,status:403,log"
             SecRule ARGS "\@streq attack2" "id:12,phase:2,deny,status:403,log"
             SecRule ARGS:a "\@streq countme" "id:13,phase:1,pass,log"
+            SecRule ARGS:a "\@streq twice" "id:18,phase:1,pass,log"
         ';
 
         satisfy any;
@@ -113,6 +114,25 @@ http {
             try_files \$uri /any;
         }
 
+        # try_files into a location with rules of its own: the connector's
+        # access phase handler starts the transaction in /from, the test
+        # access module ends the access phase of /own before it runs again
+
+        location /from {
+            modsecurity_test_access off;
+            allow all;
+            try_files /nonexistent /own;
+        }
+
+        location /own {
+            modsecurity_rules '
+                SecRule ARGS "\@streq attack3" "id:14,phase:1,deny,status:403,log"
+                SecRule ARGS "\@streq attack4" "id:15,phase:2,deny,status:403,log"
+                SecRule ARGS "\@streq attack5" "id:16,phase:3,deny,status:403,log"
+                SecRule ARGS:a "\@streq once" "id:17,phase:1,pass,log"
+            ';
+        }
+
         # the auth_request subrequest has the URI and the arguments of the
         # main request: rule 13 logs once per inspected request
 
@@ -134,8 +154,9 @@ $t->write_file('noaccess', 'served');
 $t->write_file('limited', 'served');
 $t->write_file('sub', 'served');
 $t->write_file('auth', 'auth');
+$t->write_file('own', 'served');
 $t->run();
-$t->plan(18);
+$t->plan(27);
 
 ###############################################################################
 
@@ -178,6 +199,27 @@ like(http_get('/tried?a=attack1'), qr/^HTTP.*403/, 'try_files, deny');
 like(http_get('/tried?a=nothing'), qr/^HTTP.*200.*served$/s,
 	'try_files, allow');
 
+# try_files into a location with other rules: the transaction of /from is
+# replaced in the precontent phase, and the rules of /own are enforced
+
+like(http_get('/own?a=attack3'), qr/^HTTP.*403/, 'own rules, phase 1');
+like(http_get('/from?a=attack3'), qr/^HTTP.*403/,
+	'try_files into other rules, phase 1');
+like(http_post('/from', 'a=attack4'), qr/^HTTP.*403/,
+	'try_files into other rules, phase 2');
+like(http_get('/from?a=attack5'), qr/^HTTP.*403/,
+	'try_files into other rules, phase 3');
+like(http_get('/from?a=nothing'), qr/^HTTP.*200.*served$/s,
+	'try_files into other rules, allow');
+
+# the rules of /own run once; the rules both locations inherit run once in
+# each transaction (rule 18, server level)
+
+like(http_get('/from?a=once'), qr/^HTTP.*200.*served$/s,
+	'try_files into other rules, own rule once');
+like(http_get('/from?a=twice'), qr/^HTTP.*200.*served$/s,
+	'try_files into other rules, inherited rule');
+
 # Subrequests are not inspected
 
 like(http_get('/sub?a=countme'), qr/^HTTP.*200.*served$/s, 'subrequest');
@@ -190,8 +232,17 @@ my $log = $t->read_file('error.log');
 my @phase1 = $log =~ /\[id "11"\]/g;
 my @phase2 = $log =~ /\[id "12"\]/g;
 my @inspected = $log =~ /\[id "13"\]/g;
+my @own1 = $log =~ /\[id "14"\]/g;
+my @own2 = $log =~ /\[id "15"\]/g;
+my @own3 = $log =~ /\[id "16"\]/g;
+my @once = $log =~ /\[id "17"\]/g;
+my @twice = $log =~ /\[id "18"\]/g;
 
 is(scalar(@phase1) . ' ' . scalar(@phase2), '5 5', 'denials logged');
+is(scalar(@own1) . ' ' . scalar(@own2) . ' ' . scalar(@own3), '2 1 1',
+	'own rules denials logged');
+is(scalar(@once) . ' ' . scalar(@twice), '1 2',
+	'own rule evaluated once, inherited rule once per transaction');
 is(scalar(@inspected), 1, 'subrequest not inspected');
 
 ###############################################################################

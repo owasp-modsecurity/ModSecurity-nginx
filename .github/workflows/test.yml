@@ -463,8 +463,9 @@ jobs:
           git log -1 --oneline
       - name: Get PCRE2, zlib and OpenSSL sources
         run: bash ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh nginx/objs/lib
-      # Building OpenSSL takes most of the job (10-15 minutes), and its result depends only on the OpenSSL source, the compiler and how
-      # nginx builds it: keep the installed OpenSSL (the openssl directory that
+      # Building OpenSSL takes most of the job (10-15 minutes), and its result
+      # depends only on the OpenSSL source, the compiler and how nginx builds
+      # it: keep the installed OpenSSL (the openssl directory that
       # nginx's makefile.msvc installs into) for the next runs. The source is
       # still fetched and checked above, as nginx's configure expects it.
       - name: "OpenSSL build cache: key"
@@ -473,10 +474,12 @@ jobs:
           set -e
           rules='${{ hashFiles('nginx/auto/lib/openssl/make', 'nginx/auto/lib/openssl/makefile.msvc') }}'
           test -n "$VCToolsVersion" && test -n "$OPENSSL_VERSION" && test -n "$OPENSSL_SHA256"
-          test -n "$ImageOS" && test -n "$rules"
+          # the target of the MSVC environment, which nginx builds OpenSSL for
+          # (VC-WIN64A, VC-WIN64-ARM or VC-WIN32), not the runner's architecture
+          test -n "$ImageOS" && test -n "$VSCMD_ARG_TGT_ARCH" && test -n "$rules"
           {
             echo "path=nginx/objs/lib/openssl-${OPENSSL_VERSION}/openssl"
-            echo "key=${ImageOS}-${{ runner.arch }}-openssl-${OPENSSL_VERSION}-${OPENSSL_SHA256:0:16}-msvc-${VCToolsVersion}-${OPENSSL_OPT// /_}-${rules:0:16}"
+            echo "key=${ImageOS}-${VSCMD_ARG_TGT_ARCH}-openssl-${OPENSSL_VERSION}-${OPENSSL_SHA256:0:16}-msvc-${VCToolsVersion}-${OPENSSL_OPT// /_}-${rules:0:16}"
           } >> "$GITHUB_OUTPUT"
       - name: "OpenSSL build cache: restore"
         id: openssl-cache

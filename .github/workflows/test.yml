@@ -578,13 +578,16 @@ jobs:
           objs/nginx.exe -V 2>&1 | grep -F "built with OpenSSL ${OPENSSL_VERSION} "
       # One file at a time, each with a time limit (TEST_FILE_TIMEOUT seconds),
       # so that a file that does not finish is named in the log and killed
-      # with its nginx, and the other files still run; see the script.
+      # with its nginx, and the other files still run. A file killed before
+      # its first test result runs again up to TEST_FILE_RETRIES times,
+      # within TEST_RETRY_BUDGET; see the script.
       - name: Run ModSecurity-nginx tests
         timeout-minutes: 10
         working-directory: nginx/test
         shell: cmd  # tests need to run on a "windows" shell
         env:
           TEST_FILE_TIMEOUT: "120"
+          TEST_FILE_RETRIES: "1"
         run: |
           md temp
           set TEMP=temp

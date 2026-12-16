@@ -159,6 +159,8 @@ typedef struct {
      */
     unsigned no_response_body:1;
     unsigned response_body_encoded:1;
+    /* a $msc_tx_* value with CR, LF or NUL was logged for this request */
+    unsigned tx_variable_rejected:1;
 } ngx_http_modsecurity_ctx_t;
 
 

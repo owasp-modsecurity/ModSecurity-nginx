@@ -53,5 +53,9 @@ RUN ldconfig
 
 COPY tools/soak.sh tools/valgrind.suppress /opt/soak/
 
+# soak.sh runs nginx under its own prefix on an unprivileged port
+RUN useradd --system --create-home --shell /usr/sbin/nologin soak
+USER soak
+
 ENTRYPOINT ["/opt/soak/soak.sh"]
 CMD ["/usr/local/nginx/sbin/nginx"]

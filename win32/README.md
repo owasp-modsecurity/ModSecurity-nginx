@@ -21,7 +21,7 @@
 
 Install these once:
 
-<!-- update-pinned-versions.yml rewrites the Conan, Git for Windows and Strawberry Perl links below to the versions of docker/Dockerfile, and win32-readme.yml installs the Conan version of its link: keep their text. -->
+<!-- update-pinned-versions.yml rewrites the Conan, Git for Windows and Strawberry Perl links below (Git and Perl to the versions of docker/Dockerfile), and win32-readme.yml installs the Conan version of its link: keep their text. -->
 
  * [Build Tools for Visual Studio 2022](https://aka.ms/vs/17/release/vs_buildtools.exe)
    * Install *Desktop development with C++* workload, which includes:
@@ -278,7 +278,7 @@ After each rebuild, run the [tests](#tests) again in the **command prompt**.
 
 ## Docker container
 
-A `Dockerfile` configuration file is provided in the `docker` subdir that creates a Windows container image which installs the [prerequisites](#prerequisites) and builds libModSecurity v3 and nginx w/ModSecurity-nginx.
+A `Dockerfile` configuration file is provided in the `docker` subdir that creates a Windows container image which installs the [prerequisites](#prerequisites) (except Conan) and builds nginx w/ModSecurity-nginx. libModSecurity v3 is not built: the image uses the prebuilt Windows package of a [libModSecurity release](https://github.com/owasp-modsecurity/ModSecurity/releases).
 
 NOTE: Windows containers are supported in Docker Desktop for Windows, using the *Switch to Windows containers...* option on the context menu of the system tray icon.
 
@@ -288,7 +288,7 @@ To build the docker image, execute the following command (from the `win32\docker
 
 The build runs the ModSecurity-nginx tests. These build arguments (`--build-arg NAME=value`) change what it builds:
 
- * `MOD_SECURITY_TAG`: the libModSecurity branch or tag (default `v3/master`).
+ * `MOD_SECURITY_VERSION` and `MOD_SECURITY_SHA256`: the libModSecurity v3 release, without the `v` of its tag (3.0.18 or newer: older releases have no Windows packages), and the SHA-256 sum of its `libmodsecurity-v<version>-windows-x64.zip`. Set both together; the defaults are in the `Dockerfile`.
  * `MOD_SECURITY_NGINX_REPO`: the ModSecurity-nginx repository (default `https://github.com/owasp-modsecurity/ModSecurity-nginx.git`).
  * `MOD_SECURITY_NGINX_TAG`: a branch, tag or commit SHA of that repository (default `master`).
  * `RUN_TESTS=0`: skips the tests, to run them in a container of the image instead.
@@ -296,6 +296,8 @@ The build runs the ModSecurity-nginx tests. These build arguments (`--build-arg 
 NOTE: On Windows the test run sometimes hangs, in the suites that use `run_daemon()`, and then the `docker build` does not finish. To run the tests with a time limit of your own, build with `--build-arg RUN_TESTS=0` and run them in a container of the image:
 
  * `docker run --rm -w C:\src\nginx\test -e TEST_NGINX_BINARY=..\objs\nginx.exe --entrypoint cmd modsecurity_nginx:latest /S /C prove modsecurity*.t`
+
+NOTE: To build against a libModSecurity branch instead of a release, follow the steps of the [first build](#first-build), which build libModSecurity from source.
 
 NOTE: `build-nginx.sh` fetches PCRE2, zlib and OpenSSL with the `.github/scripts` of the ModSecurity-nginx checkout, so `MOD_SECURITY_NGINX_TAG` must name a version that has `.github/scripts/fetch-nginx-libs.sh` (v1.0.4 and older do not).
 

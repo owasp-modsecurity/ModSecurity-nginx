@@ -1,7 +1,8 @@
 name: Update pinned versions
 
 # Weekly checks for newer pinned library and Windows tool releases:
-# PCRE2, zlib, OpenSSL, Git for Windows, Conan, Strawberry Perl and MSYS2.
+# PCRE2, zlib, OpenSSL, Git for Windows, Conan, Strawberry Perl, MSYS2 and the
+# libModSecurity package of the Windows Docker image.
 # The workflow verifies asset digests and archives before proposing updates.
 # Dependabot separately updates the GitHub Actions themselves.
 #

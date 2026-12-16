@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Looks for newer releases of the libraries and tools that are pinned with a
-# SHA-256 sum, and rewrites each pin that has one:
+# Looks for newer releases of the pinned libraries and tools, and rewrites
+# each pin that has one:
 #  * PCRE2, zlib and OpenSSL in resolve-nginx-ref.sh: the sources that nginx
 #    is built with on Windows and in the pinned Linux job of test.yml
-#  * Git for Windows, Conan, Strawberry Perl and MSYS2 in
-#    win32/docker/Dockerfile: the build tools of the Windows Docker image.
-#    win32/README.md links the same installers: its links are rewritten too
-#    (win32-readme.yml installs the Conan version that the README links).
-# Each pinned file is a GitHub release asset, and its sum is the "digest"
-# GitHub shows for it. The asset is downloaded and checked against it; a
-# source archive must also hold the directory the build uses (pcre2-X.Y,
-# zlib-X.Y, openssl-X.Y.Z).
+#  * Git for Windows, Strawberry Perl, MSYS2 and the prebuilt libModSecurity
+#    package in win32/docker/Dockerfile, for the Windows Docker image.
+#    win32/README.md links the same Git and Perl installers: its links are
+#    rewritten too
+#  * Conan in win32/README.md: the installer link, whose version
+#    win32-readme.yml installs
+# Each pinned file is a GitHub release asset. It is pinned with its SHA-256
+# sum (except the Conan link, which has none), the "digest" GitHub shows for
+# it. The asset is downloaded and checked against it; a source archive must
+# also hold the directory the build uses (pcre2-X.Y, zlib-X.Y, openssl-X.Y.Z).
 #
 # Writes one Markdown list item per update to the file given as the only
 # argument ("- PCRE2 10.48 → 10.49 (<release URL>)"), for the pull request
@@ -60,8 +62,9 @@ done
 # Updates:
 #   any    every release
 #   major  the same major version: a new OpenSSL major needs a check of the
-#          nginx releases that support it, as OPENSSL4_MIN_NGINX records, and a
-#          new Conan major can change the commands that the build runs
+#          nginx releases that support it, as OPENSSL4_MIN_NGINX records, a new
+#          Conan major can change the commands that the build runs, and the
+#          module is written for libModSecurity v3
 #   minor  the same minor version, for the OpenSSL 3.5 LTS series
 pin_list=(
   "PCRE2    PCRE2Project/pcre2                  pcre2-             .tar.gz                       pcre2-{v}   any   PCRE2"
@@ -72,6 +75,7 @@ pin_list=(
   "CONAN    conan-io/conan                      conan-             -windows-x86_64-installer.exe {v}         major Conan"
   "PERL     StrawberryPerl/Perl-Dist-Strawberry strawberry-perl-   -64bit.msi                    *           any   Strawberry Perl"
   "MSYS2    msys2/msys2-installer               msys2-base-x86_64- .sfx.exe                      *           any   MSYS2"
+  "MODSEC   owasp-modsecurity/ModSecurity       libmodsecurity-v   -windows-x64.zip              v{v}        major libModSecurity"
 )
 
 # Prints "tag<TAB>asset name<TAB>digest" for each asset of the releases of
@@ -120,11 +124,12 @@ asset_version() {
 }
 
 # Reads the pinned version, release tag and SHA-256 sum of pin $1 from the
-# stage into current, current_tag and current_sha256. Fails when a line is
-# missing or not unique.
+# stage into current, current_tag and current_sha256 (empty for Conan, which is
+# pinned without a sum). Fails when a line is missing or not unique.
 read_pin() {
   local pin="$1" from="$work/stage.$stage" asset
   current_tag=""
+  current_sha256=""
   case "$pin" in
     PCRE2 | ZLIB | OPENSSL | OPENSSL3)
       current=$(line_value "$from/$pins" "${pin}_VERSION=\"" '"') \
@@ -137,8 +142,9 @@ read_pin() {
         && current_sha256=$(line_value "$from/$docker" "ARG GIT_SHA256=" "")
       ;;
     CONAN)
-      current=$(line_value "$from/$docker" "ARG CONAN_VERSION=" "") \
-        && current_sha256=$(line_value "$from/$docker" "ARG CONAN_SHA256=" "")
+      # as win32-readme.yml reads it (two such links give two lines, which the
+      # check of the version rejects)
+      current=$(sed -n 's/^ \* \[Conan package manager \([0-9.]*\)\](.*$/\1/p' "$from/$readme")
       ;;
     PERL)
       current=$(line_value "$from/$docker" "ARG PERL_VERSION=" "") \
@@ -150,6 +156,10 @@ read_pin() {
         && asset=$(line_value "$from/$docker" "ARG MSYS2_BINARY=" "") \
         && current=$(asset_version "$asset") \
         && current_sha256=$(line_value "$from/$docker" "ARG MSYS2_SHA256=" "")
+      ;;
+    MODSEC)
+      current=$(line_value "$from/$docker" "ARG MOD_SECURITY_VERSION=" "") \
+        && current_sha256=$(line_value "$from/$docker" "ARG MOD_SECURITY_SHA256=" "")
       ;;
     *)
       return 1
@@ -214,11 +224,9 @@ update_files() {
              "[Git for Windows ${new_git%%.windows.*}](${download}/${new_tag}/${new_asset})"
       ;;
     CONAN)
-      edit "$docker" "ARG CONAN_VERSION=${old}" "ARG CONAN_VERSION=${new}" \
-        && edit "$docker" "ARG CONAN_SHA256=${old_sha256}" "ARG CONAN_SHA256=${new_sha256}" \
-        && edit "$readme" \
-             "[Conan package manager ${old}](${download}/${old_tag}/${old_asset})" \
-             "[Conan package manager ${new}](${download}/${new_tag}/${new_asset})"
+      edit "$readme" \
+        "[Conan package manager ${old}](${download}/${old_tag}/${old_asset})" \
+        "[Conan package manager ${new}](${download}/${new_tag}/${new_asset})"
       ;;
     PERL)
       edit "$docker" "ARG PERL_VERSION=${old}" "ARG PERL_VERSION=${new}" \
@@ -233,6 +241,11 @@ update_files() {
         && edit "$docker" "ARG MSYS2_BINARY=${old_asset}" "ARG MSYS2_BINARY=${new_asset}" \
         && edit "$docker" "ARG MSYS2_SHA256=${old_sha256}" "ARG MSYS2_SHA256=${new_sha256}"
       ;;
+    MODSEC)
+      edit "$docker" "ARG MOD_SECURITY_VERSION=${old}" "ARG MOD_SECURITY_VERSION=${new}" \
+        && edit "$docker" "ARG MOD_SECURITY_SHA256=${old_sha256}" \
+             "ARG MOD_SECURITY_SHA256=${new_sha256}"
+      ;;
     *)
       echo "::error::no files to update for ${pin}"
       return 1
@@ -246,7 +259,7 @@ for entry in "${pin_list[@]}"; do
   read -r var repo asset_prefix asset_suffix tag_format track name <<< "$entry"
 
   if ! read_pin "$var" \
-     || [[ ! "$current" =~ ^[0-9]+(\.[0-9]+)*$ || ! "$current_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+     || [[ ! "$current" =~ ^[0-9]+(\.[0-9]+)*$ || ! "$current_sha256" =~ ^([0-9a-f]{64})?$ ]]; then
     echo "::error::the pinned files have no single version and SHA-256 line for ${var}"
     failed=1
     continue
@@ -331,7 +344,8 @@ for entry in "${pin_list[@]}"; do
     failed=1
     continue
   fi
-  # a source archive (an installer is checked by the build that runs it)
+  # a source archive (the image build checks the installers and the
+  # libModSecurity package, by using them)
   archive=false
   if [[ "$asset" == *.tar.gz ]]; then
     archive=true

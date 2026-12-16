@@ -91,7 +91,7 @@ typedef struct { ngx_uint_t satisfy; } ngx_http_core_loc_conf_t;
 typedef struct { ngx_str_t server_name; } ngx_http_core_srv_conf_t;
 struct ngx_http_request_s {
     ngx_pool_t *pool; ngx_connection_t *connection; ngx_http_request_t *main;
-    int count, http_version, header_sent, error_page;
+    int count, http_version, header_sent, error_page, post_action;
     int internal, discard_body, expect_tested, keepalive, lingering_close, filter_finalize;
     ngx_uint_t method;
     u_char *request_start, *request_end, *method_end;
@@ -748,6 +748,21 @@ int main(int argc, char **argv)
     else if (strcmp(state, "http2") == 0) {
         request.http_version = NGX_HTTP_VERSION_20; expected_version = "2.0";
     }
+    else if (strncmp(state, "post-action", 11) == 0) {
+        /* ngx_http_post_action() sets r->http_version to HTTP/0.9 and leaves
+         * r->http_protocol, which is empty for an HTTP/0.9 request */
+        request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        if (strcmp(state, "post-action") == 0) {
+            request.http_protocol.data = (u_char *)"HTTP/1.1"; request.http_protocol.len = 8; expected_version = "1.1";
+        } else if (strcmp(state, "post-action-spaces") == 0) {
+            /* r->http_protocol keeps the spaces after the version */
+            request.http_protocol.data = (u_char *)"HTTP/1.1  "; request.http_protocol.len = 10; expected_version = "1.1";
+        } else if (strcmp(state, "post-action-http2") == 0) {
+            request.http_protocol.data = (u_char *)"HTTP/2.0"; request.http_protocol.len = 8; expected_version = "2.0";
+        } else {
+            expected_version = "0.9";
+        }
+    }
     else if (strcmp(state, "rejected-line") == 0) {
         /* the error page pass of a request line nginx did not accept (see
          * the module's ngx_http_modsecurity_request_line_rejected()): no
@@ -989,6 +1004,7 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_access_process_intervention", "static int"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
         ("ngx_http_modsecurity_rules_changed", "static ngx_uint_t"),
+        ("ngx_http_modsecurity_intervention_rc", "static ngx_int_t"),
         ("ngx_http_modsecurity_request_phases", "static ngx_int_t"),
         ("ngx_http_modsecurity_access_handler", "ngx_int_t"),
         ("ngx_http_modsecurity_precontent_handler", "ngx_int_t"),
@@ -1025,7 +1041,8 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
 
     def test_allowed_request_runs_every_phase_once(self):
         for state in ("none", "no-headers", "empty-header-value", "empty-body",
-                      "no-host", "http2"):
+                      "no-host", "http2", "post-action", "post-action-spaces", "post-action-http2",
+                      "post-action-http09"):
             for satisfy in SATISFY:
                 with self.subTest(state=state, satisfy=satisfy):
                     self.case("allow", 0, 0, satisfy, state)

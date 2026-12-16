@@ -1,0 +1,51 @@
+# The matrix of .github/workflows/test.yml: the Ubuntu and Windows images that
+# build-linux and build-windows run on, and the nginx versions they build
+# against, one per line. Add a line to build on or against another one,
+# comment one out to skip it. (A workflow file cannot hold these lists: the
+# update workflow, whose token may not change workflow files, rewrites them.)
+#
+# .github/scripts/validate-test-matrix.sh checks the lists before every build:
+# each list but windows_experimental needs at least one entry, and no entry
+# may occur twice.
+#
+# update-pinned-versions.yml proposes changes to this file once a week (see
+# .github/scripts/update-test-matrix.sh): it adds the new nginx release series
+# and Ubuntu images, moves the "# mainline" and "# stable" comments, and drops
+# the Ubuntu images that GitHub deprecates or will deprecate. Keep the format:
+# one "- name" line per entry, below its key.
+
+# The Ubuntu images: only "ubuntu-NN.04", the x64 images of the GitHub-hosted
+# runners, not the Arm ones ("ubuntu-NN.04-arm")
+os:
+  - ubuntu-22.04
+  - ubuntu-24.04
+  - ubuntu-26.04
+
+# The Windows images: "windows-YYYY" or "windows-YYYY-vsYYYY". The updater only
+# reports the deprecated ones: changing an image also changes Visual Studio, so
+# this list is edited by hand. The jobs use the Visual Studio of their image.
+windows_os:
+  - windows-2022
+  # windows-2025 comes with Visual Studio 2027, which these jobs have not been
+  # tried with yet (https://github.com/actions/runner-images/issues/15373).
+  # To try it, enable it here and list it in windows_experimental.
+  # - windows-2025
+
+# The images of windows_os whose jobs may fail without failing the workflow,
+# e.g. ["windows-2025"]
+windows_experimental: []
+
+# The nginx versions: "master", "X.Y.x" and "release-X.Y.Z", the forms that
+# resolve-nginx-ref.sh accepts. "X.Y.x" resolves to the newest release-X.Y.N
+# tag; the other forms are used as they are. The resolved ref also selects the
+# OpenSSL version for the pinned builds: OpenSSL 4 for the pinned Linux job
+# (master) and for newer releases on Windows, OpenSSL 3 for older releases on
+# Windows.
+# nginx has no LTS: a series with an even minor version is stable (fixes only),
+# one with an odd minor version is mainline (new features).
+nginx_version:
+  - "master"  # development tip: catches upstream API changes before a release
+  - "1.31.x"  # mainline
+  - "1.30.x"  # stable
+  - "1.29.x"
+  - "1.28.x"

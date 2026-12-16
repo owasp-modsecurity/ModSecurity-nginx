@@ -59,6 +59,13 @@ case "$DURATION$CONC" in
     exit 2
     ;;
 esac
+# base 10: a leading zero would otherwise read as octal
+DURATION=$((10#$DURATION))
+CONC=$((10#$CONC))
+if [ "$DURATION" -lt 1 ] || [ "$CONC" -lt 1 ]; then
+    echo "usage: soak.sh <nginx-binary> [duration] [concurrency]: both at least 1" >&2
+    exit 2
+fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 WORK="$(mktemp -d)"
@@ -362,8 +369,13 @@ worker() {
         9) # WAF-triggered redirect on an already-populated response: Location
             # must be present, and the discarded response's stale
             # Content-Length must not leak into the redirect.
+            rc=0
             resp_headers=$("${CURL[@]}" -D - -o /dev/null -H 'X-Redirect-Me: 1' \
-                "http://127.0.0.1:18223/entityheaders" 2>/dev/null || echo "")
+                "http://127.0.0.1:18223/entityheaders" 2>/dev/null) || rc=$?
+            if [ "$rc" -ne 0 ]; then
+                echo "redirect: curl failed with $rc: $resp_headers"
+                return 1
+            fi
             case "$resp_headers" in
             *"HTTP/1.1 302"*) : ;;
             *)

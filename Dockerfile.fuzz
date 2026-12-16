@@ -29,10 +29,10 @@ FROM debian:bookworm-slim AS pcre2-nojit
 ARG PCRE2_VERSION=10.42
 ARG PCRE2_SHA256=c33b418e3b936ee3153de2c61cc638e7e4fe3156022a5c77d0711bcbb9d64f1f
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends build-essential wget ca-certificates && \
+    apt-get install -y --no-install-recommends build-essential curl ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /build
-RUN wget -q -O pcre2.tar.gz "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-${PCRE2_VERSION}/pcre2-${PCRE2_VERSION}.tar.gz" && \
+RUN curl -fsSL --proto '=https' --proto-redir '=https' -o pcre2.tar.gz "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-${PCRE2_VERSION}/pcre2-${PCRE2_VERSION}.tar.gz" && \
     echo "${PCRE2_SHA256}  pcre2.tar.gz" | sha256sum -c - && \
     tar -xzf pcre2.tar.gz && \
     cd "pcre2-${PCRE2_VERSION}" && \

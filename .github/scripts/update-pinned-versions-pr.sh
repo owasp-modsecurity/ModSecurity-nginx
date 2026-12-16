@@ -2,7 +2,8 @@
 # Publish the changes of the update script named by $UPDATE. A successful
 # check with no changes also withdraws an obsolete bot proposal. A failed
 # check without changes leaves existing proposals alone; valid partial changes
-# may still be published. Needs git, gh, jq and the workflow environment.
+# may still be published. Needs git, gh, jq and the workflow environment, and
+# yq for the test-matrix update.
 # Usage: update-pinned-versions-pr.sh <changes file> <success|failure>
 set -Eeuo pipefail
 
@@ -14,7 +15,7 @@ list="$1"
 outcome="$2"
 
 case "$UPDATE" in
-  pinned-versions) ;;
+  pinned-versions | test-matrix) ;;
   *) echo "::error::Unknown update ${UPDATE}"; exit 1 ;;
 esac
 withdrawn_marker="<!-- modsecurity-nginx-update:${UPDATE}:withdrawn -->"
@@ -110,6 +111,46 @@ case "$UPDATE" in
     intro="Newer releases of the libraries and tools that are pinned with a SHA-256 sum: the PCRE2, zlib and OpenSSL sources in \`.github/scripts/resolve-nginx-ref.sh\`, which the Windows jobs and the pinned Linux job build nginx with, and the build tools of the Windows Docker image in \`win32/docker/Dockerfile\`, which \`win32/README.md\` links too (\`win32-readme.yml\` installs the Conan version of that link):"
     notes="Each SHA-256 sum is the digest GitHub shows for the release asset; the workflow downloaded the asset and checked it against that digest."
     checks="Quality Assurance and the path-specific win32-docker/win32-readme checks"
+    ;;
+  test-matrix)
+    files=(.github/test-matrix.yml)
+    form='^- (add nginx [0-9]+\.[0-9]+\.x \((mainline|stable)\)|add ubuntu-[0-9]+\.04|drop ubuntu-[0-9]+\.04 \((deprecated|deprecation announced|removed)\)): https://github\.com/[^ ]+$'
+    if ! bash .github/scripts/validate-test-matrix.sh .github/test-matrix.yml; then
+      echo "::error::The updated test matrix is not valid: not committing."
+      exit 1
+    fi
+    # Compare YAML values, so quotes and inline comments do not hide
+    # an image change. Require the exact names from the report, and
+    # reject removals of nginx series or changes to any other key
+    # (including the manually maintained Windows runner list).
+    before=$(git show HEAD:.github/test-matrix.yml | yq -o=json -I=0 '.')
+    after=$(yq -o=json -I=0 '.' .github/test-matrix.yml)
+    found=$(jq -cSn --argjson before "$before" --argjson after "$after" '
+      {
+        nginx_added: ($after.nginx_version - $before.nginx_version | sort),
+        nginx_removed: ($before.nginx_version - $after.nginx_version | sort),
+        os_added: ($after.os - $before.os | sort),
+        os_removed: ($before.os - $after.os | sort),
+        other_keys_changed: (($before | del(.os, .nginx_version))
+                             != ($after | del(.os, .nginx_version)))
+      }')
+    listed=$(jq -cRsS '
+      [split("\n")[] | select(length > 0)] as $lines
+      | {
+          nginx_added: ([$lines[] | select(startswith("- add nginx "))
+            | capture("^- add nginx (?<name>[0-9]+\\.[0-9]+\\.x) ").name] | sort),
+          nginx_removed: [],
+          os_added: ([$lines[] | select(startswith("- add ubuntu-"))
+            | capture("^- add (?<name>ubuntu-[0-9]+\\.04):").name] | sort),
+          os_removed: ([$lines[] | select(startswith("- drop ubuntu-"))
+            | capture("^- drop (?<name>ubuntu-[0-9]+\\.04) ").name] | sort),
+          other_keys_changed: false
+        }' < "$list")
+    # e.g. "ci: update the test matrix: add nginx 1.32.x, drop ubuntu-22.04"
+    title="ci: update the test matrix: $(sed -E 's/^- (add|drop) (nginx )?([^ :]+).*$/\1 \2\3/' "$list" | join)"
+    intro="Changes to \`.github/test-matrix.yml\`, the Ubuntu images and the nginx versions that the Linux and Windows jobs of \`test.yml\` build on and against:"
+    notes="A new nginx release series gets an \"X.Y.x\" line above the listed ones; no series is removed. nginx has no LTS: a series with an even minor version is stable, one with an odd minor version is mainline, and the \`# mainline\` and \`# stable\` comments mark the newest of each. An Ubuntu image is added once the [Available Images](https://github.com/actions/runner-images#available-images) table of actions/runner-images lists it without a beta or preview badge, and dropped once it is deprecated, an [announcement](https://github.com/actions/runner-images/issues?q=label%3AAnnouncement) says it will be, or the table no longer lists it. The jobs that name their image themselves keep it; the workflow reports those on a deprecated image for a change by hand."
+    checks="Quality Assurance, which builds with the new lists"
     ;;
   *)
     echo "::error::Unknown update ${UPDATE}."

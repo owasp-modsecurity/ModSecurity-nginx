@@ -35,3 +35,28 @@ jobs:
             tests/test_pinned_automation.py
       - name: Test SHA-256 integrity and PR lifecycle
         run: python3 -m unittest discover -s tests -p test_pinned_automation.py -v
+
+  # A job of its own, which no build job needs: a failure here is a red check
+  # without keeping test.yml from building.
+  test-matrix-tests:
+    name: Test the test matrix automation
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check Bash syntax, ShellCheck and whitespace
+        run: |
+          bash -n .github/scripts/update-test-matrix.sh
+          bash -n .github/scripts/validate-test-matrix.sh
+          if command -v shellcheck > /dev/null; then
+            shellcheck .github/scripts/update-test-matrix.sh .github/scripts/validate-test-matrix.sh
+          fi
+          # against the empty tree: the whole files, not only a change to them
+          git diff --check "$(git hash-object -t tree /dev/null)" HEAD -- \
+            .github/test-matrix.yml .github/scripts/update-test-matrix.sh \
+            .github/scripts/validate-test-matrix.sh tests/test_update_automation.py
+      - name: Test the validator, the updater and its pull request
+        run: python3 -m unittest discover -s tests -p test_update_automation.py -v

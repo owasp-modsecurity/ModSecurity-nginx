@@ -16,34 +16,47 @@ concurrency:
 permissions: {}
 
 jobs:
+  # Only checks and reads .github/test-matrix.yml, as every build needs this
+  # job. The update automation is tested in test-pinned-updates.yml.
+  matrix:
+    name: Read the test matrix
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      os: ${{ steps.read.outputs.os }}
+      windows_os: ${{ steps.read.outputs.windows_os }}
+      windows_experimental: ${{ steps.read.outputs.windows_experimental }}
+      nginx_version: ${{ steps.read.outputs.nginx_version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Validate the test matrix
+        run: bash .github/scripts/validate-test-matrix.sh .github/test-matrix.yml
+      - name: Read .github/test-matrix.yml
+        id: read
+        shell: bash
+        # each list as "key=[names]", for the matrix of the jobs below
+        run: |
+          yq -o=json -I=0 '.' .github/test-matrix.yml \
+            | jq -r 'to_entries[] | "\(.key)=\(.value | tojson)"' >> "$GITHUB_OUTPUT"
+
   build-linux:
     name: ${{ matrix.os }}-${{ matrix.compiler }}-nginx-${{ matrix.nginx_version }}${{ matrix.pcre == 'pcre1' && '-pcre1' || '' }}${{ matrix.libs == 'pinned' && '-pinned' || '' }}
+    needs: matrix
     permissions:
       contents: read
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # The Ubuntu releases to build on, one per line, like nginx_version.
-        os:
-          - ubuntu-22.04
-          - ubuntu-24.04
-          - ubuntu-26.04
+        # The Ubuntu images to build on and the nginx versions to build against
+        # are listed in .github/test-matrix.yml: edit them there.
+        os: ${{ fromJSON(needs.matrix.outputs.os) }}
         compiler: [gcc, clang]
-        # The nginx versions to build against, one per line. build-windows uses
-        # the same list (*nginx_versions). Add a line to build against another
-        # version, comment one out to skip it. Only "X.Y.x", "release-X.Y.Z"
-        # and "master" are accepted by resolve-nginx-ref.sh. "X.Y.x"
-        # resolves to the newest release-X.Y.N tag; the other forms are used
-        # as they are. The resolved ref also selects the OpenSSL version for
-        # the pinned builds: OpenSSL 4 for the pinned Linux job (master) and
-        # for newer releases on Windows, OpenSSL 3 for older releases on Windows.
-        nginx_version: &nginx_versions
-          - "master"  # development tip: catches upstream API changes before a release
-          - "1.31.x"  # mainline
-          - "1.30.x"  # stable
-          - "1.29.x"
-          - "1.28.x"
+        nginx_version: ${{ fromJSON(needs.matrix.outputs.nginx_version) }}
         pcre: [pcre2]
         # nginx is built against the distribution's PCRE2, zlib and OpenSSL
         # (apt), as most users run the connector.
@@ -59,7 +72,8 @@ jobs:
             libs: apt
           # nginx master can drop or break its PCRE1 support at any time. This
           # job then fails in every pull request without a change of its own:
-          # switch it to the mainline "X.Y.x" (today "1.31.x") and open an issue.
+          # switch it to the mainline "X.Y.x" (marked "# mainline" in
+          # .github/test-matrix.yml) and open an issue.
           - os: ubuntu-24.04
             compiler: clang
             nginx_version: "master"
@@ -375,15 +389,22 @@ jobs:
 
 
   build-windows:
-    name: windows-nginx-${{ matrix.nginx_version }}
-    # Kept on the runner image that builds the prebuilt libModSecurity packages
-    # (release-windows.yml in owasp-modsecurity/ModSecurity); not a requirement.
-    runs-on: windows-2022
+    # The windows-2022 jobs keep the check names they had before they shared
+    # this matrix with other images.
+    name: ${{ matrix.os == 'windows-2022' && 'windows' || matrix.os }}-nginx-${{ matrix.nginx_version }}
+    needs: matrix
+    # windows-2022 is the runner image that builds the prebuilt libModSecurity
+    # packages (release-windows.yml in owasp-modsecurity/ModSecurity); the
+    # module does not have to be built on the same one.
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ contains(fromJSON(needs.matrix.outputs.windows_experimental), matrix.os) }}
     strategy:
       fail-fast: false
       matrix:
-        # The same nginx versions as build-linux: edit the list there.
-        nginx_version: *nginx_versions
+        # From .github/test-matrix.yml: the Windows images, and the same nginx
+        # versions as build-linux.
+        os: ${{ fromJSON(needs.matrix.outputs.windows_os) }}
+        nginx_version: ${{ fromJSON(needs.matrix.outputs.nginx_version) }}
     env:
       NGINX_VERSION: ${{ matrix.nginx_version }}
       # The libModSecurity release whose prebuilt Windows package (x64, Release)
@@ -399,6 +420,7 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
+      # Without vsversion, the action uses the Visual Studio of the image
       - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@v1
       - name: Set up msys

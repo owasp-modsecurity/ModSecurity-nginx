@@ -19,6 +19,8 @@ import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+DOCKERFILE = Path("win32/docker/Dockerfile")
+README = Path("win32/README.md")
 UPDATER = Path(".github/scripts/update-pinned-versions.sh")
 PUBLISHER = Path(".github/scripts/update-pinned-versions-pr.sh")
 PINS = Path(".github/scripts/resolve-nginx-ref.sh")
@@ -67,10 +69,8 @@ elif args[0] == "api":
     if endpoint.endswith("/releases?per_page=100"):
         if (root / "fail-releases").exists():
             raise SystemExit(1)
-        if endpoint.startswith("repos/PCRE2Project/pcre2/"):
-            output(json.loads((root / "pinned-assets.json").read_text()))
-        else:
-            output([])
+        releases = root / (endpoint.split("/")[2] + "-releases.json")
+        output(json.loads(releases.read_text()) if releases.exists() else [])
     elif endpoint == "repos/local-test/repository/pulls":
         if (root / "fail-pr-list").exists():
             raise SystemExit(1)
@@ -109,8 +109,7 @@ class PinnedAutomationTests(unittest.TestCase):
         self.runner_temp = self.temp / "runner"
         for folder in (self.repo, self.fixtures, self.runner_temp, self.temp / "bin"):
             folder.mkdir()
-        for relative in (UPDATER, PUBLISHER, PINS, Path("win32/docker/Dockerfile"),
-                         Path("win32/README.md")):
+        for relative in (UPDATER, PUBLISHER, PINS, DOCKERFILE, README):
             dest = self.repo / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / relative, dest)
@@ -145,7 +144,8 @@ class PinnedAutomationTests(unittest.TestCase):
             "#!" + sys.executable + "\n"
             "from pathlib import Path\nimport os, shutil, sys\n"
             "args = sys.argv[1:]\n"
-            "shutil.copyfile(Path(os.environ['UPDATE_FIXTURES']) / 'pcre2-99.99.tar.gz', args[args.index('-o') + 1])\n"
+            "asset = args[-1].rsplit('/', 1)[1]\n"
+            "shutil.copyfile(Path(os.environ['UPDATE_FIXTURES']) / asset, args[args.index('-o') + 1])\n"
         )
         curl.chmod(0o755)
         self._release(hashlib.sha256(self.archive.read_bytes()).hexdigest())
@@ -157,12 +157,21 @@ class PinnedAutomationTests(unittest.TestCase):
             archive.addfile(item)
 
     def _release(self, sha):
-        (self.fixtures / "pinned-assets.json").write_text(json.dumps([{
-            "tag_name": "pcre2-99.99",
-            "draft": False,
-            "prerelease": False,
-            "assets": [{"name": "pcre2-99.99.tar.gz", "digest": "sha256:" + sha}],
-        }]))
+        self._fixture("pcre2-releases.json", [
+            self._published("pcre2-99.99", {"pcre2-99.99.tar.gz": sha})])
+
+    @staticmethod
+    def _published(tag, assets):
+        """A release of GitHub's REST API; assets: SHA-256 sums by file name"""
+        return {
+            "tag_name": tag, "draft": False, "prerelease": False,
+            "assets": [{"name": name, "digest": "sha256:" + sha} for name, sha in assets.items()],
+        }
+
+    def _asset(self, name):
+        """A file that curl finds under this name; returns its SHA-256 sum"""
+        (self.fixtures / name).write_text("content of " + name)
+        return hashlib.sha256((self.fixtures / name).read_bytes()).hexdigest()
 
     def _run(self, *args, check=True):
         result = subprocess.run(args, cwd=self.repo, env=self.env, text=True, capture_output=True)
@@ -271,6 +280,64 @@ class PinnedAutomationTests(unittest.TestCase):
         names = self._run("git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").stdout
         self.assertEqual(names.strip(), str(PINS))
         self.assertTrue(any(x[:2] == ["pr", "create"] for x in self._calls()))
+
+    def _changed_lines(self):
+        """The lines that the update added, by file"""
+        added = {}
+        for line in self._run("git", "diff", "-U0").stdout.splitlines():
+            if line.startswith("+++ b/"):
+                lines = added.setdefault(line[len("+++ b/"):], [])
+            elif line.startswith("+"):
+                lines.append(line[1:])
+        return added
+
+    def test_libmodsecurity_package_of_the_docker_image(self):
+        self._git()
+        (self.fixtures / "pcre2-releases.json").unlink()
+        package = "libmodsecurity-v3.99.0-windows-x64.zip"
+        sha = self._asset(package)
+        other = "0" * 64
+        # v2.9 releases are newer at times, and have no such package
+        self._fixture("ModSecurity-releases.json", [
+            self._published("v4.0.0", {"libmodsecurity-v4.0.0-windows-x64.zip": other}),
+            self._published("v2.99.0", {"modsecurity-v2.99.0.tar.gz": other}),
+            self._published("v3.99.0", {
+                "libmodsecurity-v3.99.0-windows-x64-debug.zip": other,
+                package: sha,
+                "libmodsecurity-v3.99.0-windows-x86.zip": other,
+                "modsecurity-v3.99.0.tar.gz": other,
+            }),
+        ])
+        self.assertEqual(self._update().returncode, 1)
+        self.assertEqual(self._changed_lines(), {str(DOCKERFILE): [
+            "ARG MOD_SECURITY_VERSION=3.99.0", "ARG MOD_SECURITY_SHA256=" + sha]})
+        self.assertRegex(self.changes.read_text(), r"^- libModSecurity [0-9.]+ → 3\.99\.0 "
+                         r"\(https://github\.com/owasp-modsecurity/ModSecurity/releases/tag/v3\.99\.0\)\n$")
+        self._publish(outcome="failure")
+        self.assertTrue(self._created())
+
+    def test_conan_link_without_a_sum_in_the_repository(self):
+        self._git()
+        (self.fixtures / "pcre2-releases.json").unlink()
+        major = re.search(r"\[Conan package manager ([0-9]+)\.", (self.repo / README).read_text()).group(1)
+        version = major + ".999.0"
+        installer = f"conan-{version}-windows-x86_64-installer.exe"
+        releases = [self._published(version, {installer: self._asset(installer)})]
+        self._fixture("conan-releases.json", releases)
+        self.assertEqual(self._update().returncode, 1)
+        self.assertEqual(self._changed_lines(), {str(README): [
+            f" * [Conan package manager {version}]"
+            f"(https://github.com/conan-io/conan/releases/download/{version}/{installer})"]})
+        self._publish(outcome="failure")
+        self.assertTrue(self._created())
+
+    def test_conan_link_must_be_unique(self):
+        readme = self.repo / README
+        link = re.search(r"^ \* \[Conan package manager .*\n", readme.read_text(), re.M).group(0)
+        readme.write_text(readme.read_text().replace(link, link + link))
+        result = self._update()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no single version and SHA-256 line for CONAN", result.stdout)
 
     def test_no_changes_after_failed_check_does_not_close(self):
         self._git()

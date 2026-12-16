@@ -102,13 +102,14 @@ case "$UPDATE" in
   pinned-versions)
     files=(.github/scripts/resolve-nginx-ref.sh win32/docker/Dockerfile win32/README.md)
     form='^- [A-Za-z0-9 ]+ [0-9.]+ → [0-9.]+ \(https://github\.com/[^ ]+\)$'
-    # one new SHA-256 line per update
-    found="$(git diff -U0 | count '^\+(ARG )?[A-Z0-9]+_SHA256="?[0-9a-f]{64}"?$') updates"
+    # one new SHA-256 line per update, or the README link of Conan, which has
+    # no sum
+    found="$(git diff -U0 | count '^\+((ARG )?[A-Z0-9_]+_SHA256="?[0-9a-f]{64}"?$| \* \[Conan package manager [0-9.]+\]\()') updates"
     listed="$(count '' < "$list") updates"
     # e.g. "ci: update the pinned versions to PCRE2 10.49, Git for Windows 2.57.0"
     title="ci: update the pinned versions to $(sed 's/^- \(.*\) [0-9.]* → \([0-9.]*\) (.*$/\1 \2/' "$list" | join)"
-    intro="Newer releases of the libraries and tools that are pinned with a SHA-256 sum: the PCRE2, zlib and OpenSSL sources in \`.github/scripts/resolve-nginx-ref.sh\`, which the Windows jobs and the pinned Linux job build nginx with, and the build tools of the Windows Docker image in \`win32/docker/Dockerfile\`, which \`win32/README.md\` links too (\`win32-readme.yml\` installs the Conan version of that link):"
-    notes="Each SHA-256 sum is the digest GitHub shows for the release asset; the workflow downloaded the asset and checked it against that digest."
+    intro="Newer releases of the pinned libraries and tools: the PCRE2, zlib and OpenSSL sources in \`.github/scripts/resolve-nginx-ref.sh\`, which the Windows jobs and the pinned Linux job build nginx with; the build tools and the prebuilt libModSecurity package of the Windows Docker image in \`win32/docker/Dockerfile\`; and the installer links in \`win32/README.md\` (\`win32-readme.yml\` installs the Conan version of its link):"
+    notes="Each SHA-256 sum is the digest GitHub shows for the release asset; the workflow downloaded the asset and checked it against that digest. (The Conan link has no sum in the repository.)"
     checks="Quality Assurance and the path-specific win32-docker/win32-readme checks"
     ;;
   *)

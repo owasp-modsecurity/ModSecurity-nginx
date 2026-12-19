@@ -91,9 +91,9 @@ typedef struct {
      * enforced intervention (a deny, a redirect, the 500 of one that could
      * not be applied) or the 500 of a failed phase.  0 while there is none.
      * nginx can run the phases again for the same request afterwards: an
-     * error_page to a named location, or a post_action.  The request is
-     * then ended again with this status, see
-     * ngx_http_modsecurity_request_phases().
+     * error_page (to a named location or a URI), or a post_action.  It is
+     * then ended again with this status, or its body is dropped, see
+     * ngx_http_modsecurity_served_again().
      */
     ngx_int_t intervention_status;
 
@@ -172,8 +172,7 @@ typedef struct {
     unsigned response_body_encoded:1;
     /*
      * Set by ngx_http_modsecurity_rewrite_handler() when the request
-     * entered a named location with "modsecurity on" after
-     * intervention_status was set.
+     * entered a named location after intervention_status was set.
      */
     unsigned intervention_named:1;
 } ngx_http_modsecurity_ctx_t;
@@ -221,6 +220,14 @@ typedef struct {
     void                      *rules_origin;
 
     ngx_flag_t                 enable;
+    /*
+     * "modsecurity" is set in this location{} or in one that encloses it,
+     * not only at the server{} or http{} level (or not at all): with
+     * "modsecurity off", the location serves a request that this module
+     * has ended, when nginx runs it through an error_page to a named
+     * location or a post_action, see ngx_http_modsecurity_served_again()
+     */
+    ngx_flag_t                 enable_in_location;
     ngx_flag_t                 use_error_log;
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     ngx_flag_t                 sanity_checks_enabled;
@@ -255,6 +262,7 @@ int ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_htt
 ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_create_ctx(ngx_http_request_t *r);
 ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_get_module_ctx(ngx_http_request_t *r);
 char *ngx_str_to_char(ngx_str_t a, ngx_pool_t *p);
+void ngx_http_modsecurity_flush_body_variables(ngx_http_request_t *r);
 #if (NGX_PCRE2)
 #define ngx_http_modsecurity_pcre_malloc_init(x) NULL
 #define ngx_http_modsecurity_pcre_malloc_done(x) (void)x

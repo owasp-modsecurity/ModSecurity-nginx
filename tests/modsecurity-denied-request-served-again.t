@@ -17,11 +17,13 @@
 # that the module has denied, through an error_page to a named location or
 # a post_action.  The request is denied again there and does not reach a
 # backend; a "return" in the named location still answers, and
-# "modsecurity off" there passes the request on as before.  An error_page
-# to a URI still serves the error page, but without the body of a request
-# denied before its body was read, unless its location goes on to a named
-# location.  A named location that inherits "modsecurity off" still gets
-# the request: a documented limit.
+# "modsecurity off" there passes the request on as before.  The request is
+# also denied again in every location it is sent on to from there, and in a
+# named location that inherits "modsecurity off" from the server level:
+# only "modsecurity off" in the location itself passes it on.  An
+# error_page to a URI still serves the error page, but without the body of
+# the request, read or not, unless its location goes on to a named
+# location.
 
 ###############################################################################
 
@@ -58,6 +60,7 @@ http {
     %%TEST_GLOBALS_HTTP%%
 
     lingering_timeout 1s;
+    client_body_buffer_size 1k;
 
     modsecurity on;
     modsecurity_rules '
@@ -89,10 +92,14 @@ http {
         # error_page to a URI that proxies
 
         location /uri/ {
+            # nginx caches the value of $content_length for the request
+            set $cl $content_length;
             error_page 403 /error;
         }
 
         location = /error {
+            proxy_set_header X-CL "cl=$content_length";
+            proxy_set_header X-File "file=$request_body_file";
             proxy_pass http://127.0.0.1:8081;
         }
 
@@ -134,6 +141,84 @@ http {
         }
 
         location @off {
+            modsecurity off;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        # "modsecurity off" in the named location, which sends the request
+        # on to a location where it is on
+
+        location /off-try/ {
+            error_page 403 = @off-try;
+        }
+
+        location @off-try {
+            modsecurity off;
+            try_files /no-such-file /to-backend;
+        }
+
+        location /off-rewrite/ {
+            error_page 403 = @off-rewrite;
+        }
+
+        location @off-rewrite {
+            modsecurity off;
+            rewrite ^ /to-backend last;
+        }
+
+        # ... a static page of its own
+
+        location /off-page/ {
+            error_page 403 = @off-page;
+        }
+
+        location @off-page {
+            modsecurity off;
+            try_files /403.html =404;
+        }
+
+        # ... a location with "modsecurity off" of its own, or of the
+        # location that encloses it
+
+        location /off-off/ {
+            error_page 403 = @off-off;
+        }
+
+        location @off-off {
+            modsecurity off;
+            try_files /no-such-file /backend-off;
+        }
+
+        location = /backend-off {
+            modsecurity off;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location /off-nested/ {
+            error_page 403 = @off-nested;
+        }
+
+        location @off-nested {
+            modsecurity off;
+            rewrite ^ /outer-off/inner last;
+        }
+
+        location /outer-off/ {
+            modsecurity off;
+
+            location /outer-off/inner {
+                proxy_pass http://127.0.0.1:8081;
+            }
+        }
+
+        # error_page to a URI with "modsecurity off": the body still does
+        # not go with it
+
+        location /uri-off/ {
+            error_page 403 /error-off;
+        }
+
+        location = /error-off {
             modsecurity off;
             proxy_pass http://127.0.0.1:8081;
         }
@@ -239,9 +324,9 @@ http {
         }
     }
 
-    # documented limit: a named location that inherits "modsecurity off"
-    # from the server level gets the request that the only location with
-    # "modsecurity on" ended
+    # "modsecurity off" at the server level, "modsecurity on" only in the
+    # location that ends the request: the named, post_action or error_page
+    # location inherits "off"
 
     server {
         listen       127.0.0.1:8084;
@@ -255,6 +340,20 @@ http {
         }
 
         location @inherited-off {
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location /on-pa/ {
+            modsecurity on;
+            post_action @inherited-off;
+        }
+
+        location /on-uri/ {
+            modsecurity on;
+            error_page 403 /error-inherited-off;
+        }
+
+        location = /error-inherited-off {
             proxy_pass http://127.0.0.1:8081;
         }
     }
@@ -280,7 +379,8 @@ EOF
 
 mkdir($t->testdir() . '/html');
 for my $dir (qw/named uri uri-named detect return off rewrite if static-uri
-	pa-deny pa-deny-uri pa-off/)
+	pa-deny pa-deny-uri pa-off off-try off-rewrite off-page off-off off-nested
+	uri-off/)
 {
 	mkdir($t->testdir() . "/html/$dir");
 	$t->write_file("html/$dir/page", "static page\n");
@@ -292,7 +392,7 @@ $t->run_daemon(\&backend, $t->testdir() . '/backend.log');
 $t->run()->waitforsocket('127.0.0.1:' . port(8081))
 	or die "backend did not start";
 
-$t->plan(43);
+$t->plan(65);
 
 ###############################################################################
 
@@ -355,12 +455,52 @@ like(http_get('/return/page?x=phase1'), qr/custom block page/,
 like(http_get('/off/page?x=phase1'), qr/GOT:\nGET \/off\/page\?x=phase1 /,
 	'named, modsecurity off: proxied');
 
-# documented limit: "modsecurity off" inherited by the named location, the
-# request is passed on as before (README: turn ModSecurity on there too)
+# "modsecurity off" in the named location, which sends the request on:
+# denied again in the location it gets to, unless that has
+# "modsecurity off" of its own (or of the location that encloses it)
 
-like(http_get('/on/page?x=phase1', socket => sock(8084)),
-	qr/GOT:\nGET \/on\/page\?x=phase1 /,
-	'named, modsecurity off inherited: proxied (documented limit)');
+$r = post('/off-try/page', 'p=attack-off-try');
+ok($r =~ /^HTTP\/1\.1 403 / && $r !~ /GOT:/,
+	'named, modsecurity off, try_files on: not proxied');
+
+$r = http_get('/off-try/page?x=phase1');
+ok($r =~ /^HTTP\/1\.1 403 / && $r !~ /GOT:/,
+	'named, modsecurity off, try_files on, phase 1: not proxied');
+
+$r = post('/off-rewrite/page', 'p=attack-off-rewrite');
+ok($r =~ /^HTTP\/1\.1 403 / && $r !~ /GOT:/,
+	'named, modsecurity off, rewrite on: not proxied');
+
+like(http_get('/off-page/page?x=phase1'), qr/custom static 403/,
+	'named, modsecurity off, static page: served');
+
+like(post('/off-off/page', 'p=attack-off-off'),
+	qr/GOT:\nPOST \/backend-off .*attack-off-off/s,
+	'named, modsecurity off, try_files off: proxied');
+
+like(http_get('/off-nested/page?x=phase1'),
+	qr/GOT:\nGET \/outer-off\/inner\?x=phase1 /,
+	'named, modsecurity off, enclosing location off: proxied');
+
+# "modsecurity off" inherited from the server level does not count
+
+$r = http_get('/on/page?x=phase1', socket => sock(8084));
+ok($r =~ /^HTTP\/1\.1 403 / && $r !~ /GOT:/,
+	'named, modsecurity off inherited: not proxied');
+
+$r = post('/on/page', 'p=attack-inherited-p2', port => 8084);
+ok($r =~ /^HTTP\/1\.1 403 / && $r !~ /GOT:/,
+	'named, modsecurity off inherited, phase 2: not proxied');
+
+$r = post('/on-uri/page', 'p=on-uri-p2-attack', port => 8084);
+like($r, qr/GOT:\nGET \/error-inherited-off /,
+	'uri, modsecurity off inherited, phase 2: error page served');
+ok(clean($r, qr/on-uri-p2-attack|Content-Length: [1-9]/i),
+	'uri, modsecurity off inherited, phase 2: no body');
+
+$r = post('/on-uri/page', 'p=on-uri-p1-body', ua => 'badbot', port => 8084);
+ok(clean($r, qr/on-uri-p1-body|Content-Length: [1-9]/i),
+	'uri, modsecurity off inherited, phase 1: no body');
 
 # recursive_error_pages: denied again at once, no redirection cycle
 
@@ -373,6 +513,7 @@ ok($r =~ /^HTTP\/1\.1 403 / && $r !~ /GOT:/, 'recursive: not proxied');
 $r = post('/uri/page', 'p=uri-p1-body', ua => 'badbot');
 like($r, qr/GOT:\nGET \/error /, 'uri, phase 1: error page served');
 ok(clean($r, qr/uri-p1-body|Content-Length: [1-9]/i), 'uri, phase 1: no body');
+like($r, qr/^X-CL: cl=$/m, 'uri, phase 1: no length in $content_length');
 
 $r = post('/uri/page', 'p=uri-p1-late', ua => 'badbot', late => 1);
 ok(clean($r, qr/uri-p1-late|Content-Length: [1-9]/i),
@@ -405,10 +546,34 @@ $r = http("GET /static-uri/page?x=phase1 HTTP/1.1" . CRLF
 like($r, qr/^HTTP\/1\.1 403 .*custom static 403.*HTTP\/1\.1 200 .*static page/s,
 	'uri, phase 1, no body: connection kept');
 
-# the body of a request denied in phase 2 was inspected: unchanged
+# the body of a request denied in phase 2 was inspected, but does not go
+# with the error page either
 
-like(post('/uri/page', 'p=attack-uri-p2'), qr/GOT:\nGET \/error /,
-	'uri, phase 2: error page served');
+$r = post('/uri/page', 'p=attack-uri-p2');
+like($r, qr/GOT:\nGET \/error /, 'uri, phase 2: error page served');
+ok(clean($r, qr/attack-uri-p2|Content-Length: [1-9]/i), 'uri, phase 2: no body');
+like($r, qr/^X-CL: cl=0$/m, 'uri, phase 2: no length in $content_length');
+
+$r = post('/uri/page', 'p=attack-uri-p2-chunked', chunked => 1);
+ok(clean($r, qr/attack-uri-p2-chunked|Content-Length: [1-9]|Transfer-Encoding/i),
+	'uri, phase 2, chunked body: no body');
+
+$r = post('/uri/page', 'p=attack-uri-p2-file&q=' . ('x' x 4096));
+like($r, qr/GOT:\nGET \/error /, 'uri, phase 2, body in a file: error page served');
+ok(clean($r, qr/attack-uri-p2-file|xxxx|Content-Length: [1-9]/i),
+	'uri, phase 2, body in a file: no body');
+like($r, qr/^X-File: file=$/m, 'uri, phase 2, body in a file: no $request_body_file');
+
+# ... nor where ModSecurity is off
+
+$r = post('/uri-off/page', 'p=attack-uri-off-p2');
+like($r, qr/GOT:\nGET \/error-off /, 'uri, modsecurity off, phase 2: error page served');
+ok(clean($r, qr/attack-uri-off-p2|Content-Length: [1-9]/i),
+	'uri, modsecurity off, phase 2: no body');
+
+$r = post('/uri-off/page', 'p=uri-off-p1-body', ua => 'badbot');
+ok(clean($r, qr/uri-off-p1-body|Content-Length: [1-9]/i),
+	'uri, modsecurity off, phase 1: no body');
 
 # post_action: neither after a location that denied the request, nor after
 # one that did not inspect it and where the rules deny it now
@@ -444,6 +609,7 @@ EOF
 http_get('/pa-off/page?x=phase1&m=pa-off');
 http_get('/pa-return/x?m=pa-allowed');
 
+http_get('/on-pa/page?x=phase1&m=pa-inherited-off', socket => sock(8084));
 http_get('/x?x=phase1&m=pa-inherited', socket => sock(8082));
 http_get('/x?m=pa-inherited-ok', socket => sock(8082));
 
@@ -463,8 +629,13 @@ like($log, qr/pa-off/, 'post_action, modsecurity off: proxied');
 like($log, qr/pa-allowed/, 'post_action, allowed: proxied');
 unlike($log, qr/m=pa-inherited /, 'post_action inherited: never proxied');
 like($log, qr/pa-inherited-ok/, 'post_action inherited, allowed: proxied');
+unlike($log, qr/pa-inherited-off/,
+	'post_action, modsecurity off inherited: not proxied');
 
-unlike($log, qr/named-p1|uri-p1/, 'no body denied in phase 1 proxied');
+unlike($log, qr/named-p1|uri-p1|uri-off-p1|on-uri-p1/,
+	'no body denied in phase 1 proxied');
+unlike($log, qr/attack-(named|uri|inherited|off-try|off-rewrite)|on-uri-p2/,
+	'no body denied in phase 2 proxied, but with modsecurity off of its own');
 
 ###############################################################################
 
@@ -498,9 +669,11 @@ sub post {
 		$head .= 'Content-Length: ' . length($body) . CRLF . CRLF;
 	}
 
-	return http($head . $body) unless $extra{late} || $extra{expect};
+	return http($head . $body,
+		$extra{port} ? (socket => sock($extra{port})) : ())
+		unless $extra{late} || $extra{expect};
 
-	my $s = IO::Socket::INET->new('127.0.0.1:' . port(8080));
+	my $s = IO::Socket::INET->new('127.0.0.1:' . port($extra{port} || 8080));
 	$s->print($head);
 	select undef, undef, undef, 0.3;
 	return http($body, socket => $s);

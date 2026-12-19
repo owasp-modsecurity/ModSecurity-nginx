@@ -13,8 +13,8 @@
 # other questions related to licensing please contact OWASP.
 #
 
-# Tests for ModSecurity module over HTTP/2: a request denied before its body
-# was read does not reach a backend through an error_page to a named
+# Tests for ModSecurity module over HTTP/2: a denied request, with its body
+# read or not, does not reach a backend through an error_page to a named
 # location, and an error_page to a URI gets no body (see
 # modsecurity-denied-request-served-again.t).
 
@@ -100,7 +100,7 @@ $t->run_daemon(\&backend);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081))
 	or die "backend did not start";
 
-$t->plan(9);
+$t->plan(11);
 
 ###############################################################################
 
@@ -131,6 +131,11 @@ ok($body =~ /GOT:\nGET \/error / && $body !~ /uri-late|Content-Length: [1-9]/i,
 
 ($status, $body) = post('/uri/page', 'p=attack-uri', 'curl', 1);
 like($body, qr/GOT:\nGET \/error /, 'uri, phase 2: error page served');
+unlike($body, qr/attack-uri|Content-Length: [1-9]/i, 'uri, phase 2: no body');
+
+($status, $body) = post('/uri/page', 'p=attack-uri-nocl', 'curl', 0);
+ok($body =~ /GOT:\nGET \/error / && $body !~ /attack-uri-nocl|Content-Length: [1-9]/i,
+	'uri, phase 2, no length: no body');
 
 ###############################################################################
 

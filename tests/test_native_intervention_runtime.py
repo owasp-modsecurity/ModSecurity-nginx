@@ -428,6 +428,7 @@ int main(int argc, char **argv)
                     ctx.intervention_triggered = 0;
                     ctx.intervention_status = 0;
                     request.header_sent = committed;
+                    request.error_page = 0;
                     lib_return = invalid[i];
                     if (outputs) arm(302, target, message);
                     result = ngx_http_modsecurity_process_intervention(&transaction, &request, 1);
@@ -441,11 +442,14 @@ int main(int argc, char **argv)
                     UNCHANGED_RESPONSE();
                     CHECK(early_log_calls == 0 && !ctx.logged);
                     if (committed) {
-                        CHECK(status_calls == 0);
+                        CHECK(status_calls == 0 && !request.error_page);
                     } else {
                         CHECK(status_calls == 1 && updated_status == 500);
                         CHECK(ctx.intervention_triggered
                               && ctx.intervention_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
+                        /* nginx's own 500, not an error_page, as for
+                         * ngx_http_modsecurity_redirect_failed() */
+                        CHECK(request.error_page);
                     }
                 }
             }

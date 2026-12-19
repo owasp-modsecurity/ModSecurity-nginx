@@ -59,6 +59,7 @@ http {
         modsecurity_rules '
             SecRuleEngine On
             SecResponseBodyAccess On
+            SecResponseBodyLimitAction ProcessPartial
             SecRule RESPONSE_BODY "@contains BAD BODY" "id:15,phase:4,pass,log"
             SecRule REQUEST_URI "!@rx ^/(?:complete|large)$" "id:11,phase:4,deny,log,status:403,chain"
                 SecRule RESPONSE_BODY "@contains BAD BODY" "t:none"

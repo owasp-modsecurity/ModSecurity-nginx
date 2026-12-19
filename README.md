@@ -111,6 +111,40 @@ that fails to parse because it was cut short (for example, a multipart body
 without its final boundary) can then be denied by a `REQBODY_ERROR` rule, and
 the client gets that deny instead of the configured error page.
 
+Once ModSecurity has ended a request (a deny or a redirect in any phase up to
+phase 3, or a 500 of the module), nginx can run the request through its
+phases again: an `error_page` for that status to a named location, or a
+`post_action`. The request is then still the one that was ended, with its
+method, URI, headers and body. Where ModSecurity is on (`modsecurity on` in
+the named location or in the `post_action` location), it ends the request
+again with the same status, and nginx answers with its own page for it,
+not with an `error_page`. This status comes from the location that ended
+the request, so the rules of the named location do not change it: it is
+ended again even if they set `SecRuleEngine DetectionOnly`. Only a
+`return` in the named location still answers, as it runs before
+ModSecurity. Everything else in it is replaced by nginx's page: a static
+page (`rewrite ^ /403.html break;`), `try_files`, `proxy_pass`,
+`fastcgi_pass` and the like. To serve a custom page for a ModSecurity deny
+from a named location, set `modsecurity off` in it; that location then gets
+the request as the client sent it. The same holds for a named or
+`post_action` location that inherits `modsecurity off` from the server or
+http level: if only the location that ends the request has
+`modsecurity on`, the ended request still reaches the backend of such a
+location. Turn ModSecurity on there too, for example with
+`modsecurity on` at the server level.
+
+An `error_page` to a URI (`error_page 403 /403.html;`) still serves the
+page, with the method changed to `GET`. If the location of that URI sends
+the request on to a named location (for example the last parameter of
+`try_files`), ModSecurity ends it again there (where it is on), and nginx
+answers with its own page. nginx passes the request body on to the
+location of the URI too. For a request ended in phase 2, this is the body
+that ModSecurity read and inspected, so a backend that serves the page gets
+it. For a request ended in phase 1, before its body was read, ModSecurity
+drops the body there (where it is on) and closes the connection after the
+response, so the body, which was never inspected, does not reach a backend
+that serves the page. A request without a body keeps its connection.
+
 A request that nginx rejects before the access phase (for example a missing
 `Host` header, or a `return` in the rewrite phase) is inspected when nginx
 serves an `error_page` for it, and the rules can block it there. When nginx

@@ -218,12 +218,21 @@ ngx_http_modsecurity_redirect_failed(ngx_http_request_t *r,
  * be processed.  Once the response header is sent neither can be applied,
  * and NGX_ERROR is returned instead.  A negative value therefore means
  * r->header_sent is set.
+ *
+ * A post_action runs the request through the phases again after its
+ * response, with r->header_sent still set from that response.  Nothing is
+ * sent to the client in that pass (ngx_http_send_header() returns at once
+ * for it), so the status is returned there too: it only ends the pass, as
+ * "deny all" does, and its content handler does not get the request.
+ *
+ * A status > 0 is also kept in ctx->intervention_status.
  */
 int
 ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_request_t *r, ngx_int_t early_log)
 {
     int                           rc;
     int                           status;
+    ngx_uint_t                    header_sent;
     size_t                        len;
     u_char                       *url;
     ngx_table_elt_t              *location;
@@ -232,6 +241,8 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
     ModSecurityIntervention       intervention;
 
     dd("processing intervention");
+
+    header_sent = r->header_sent && !r->post_action;
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
     mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
@@ -245,7 +256,7 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "ModSecurity: no context, configuration or "
                       "transaction to process the intervention");
-        return r->header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
+        return header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
     /*
@@ -263,7 +274,12 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
         /* libModSecurity returns a C++ bool here, 0 or 1 */
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "ModSecurity: invalid intervention result %d", rc);
-        status = r->header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
+        status = header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR;
+        if (status > 0) {
+            /* as for any status this function returns, see below */
+            msc_update_status_code(transaction, status);
+            ctx->intervention_triggered = 1;
+        }
         goto done;
     }
 
@@ -316,12 +332,12 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
                 ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
                     "ModSecurity: the redirect URL contains CR or LF, not redirecting");
             }
-            status = r->header_sent
+            status = header_sent
                      ? NGX_ERROR : ngx_http_modsecurity_redirect_failed(r, ctx);
             goto done;
         }
 
-        if (r->header_sent)
+        if (header_sent)
         {
             dd("Headers are already sent. Cannot perform the redirection at this point.");
             status = NGX_ERROR;
@@ -411,7 +427,7 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
             (void) ngx_http_modsecurity_log_handler(r);
         }
 
-        if (r->header_sent)
+        if (header_sent)
         {
             dd("Headers are already sent. Cannot perform the redirection at this point.");
             status = NGX_ERROR;
@@ -435,6 +451,10 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
     status = 0;
 
 done:
+
+    if (status > 0) {
+        ctx->intervention_status = status;
+    }
 
     /*
      * libModSecurity hands out strdup() copies of "url" and "log": the
@@ -822,6 +842,7 @@ static ngx_int_t
 ngx_http_modsecurity_init(ngx_conf_t *cf)
 {
     ngx_http_handler_pt *h_access;
+    ngx_http_handler_pt *h_rewrite;
 #if defined(nginx_version) && nginx_version >= 1013004
     ngx_http_handler_pt *h_precontent;
 #endif
@@ -849,6 +870,26 @@ ngx_http_modsecurity_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
     *h_access = ngx_http_modsecurity_access_handler;
+
+    /*
+     * Marks a request that enters a named location after this module has
+     * ended it, see ngx_http_modsecurity_rewrite_handler().  nginx runs the
+     * handlers of a phase in the reverse order of their modules, and this
+     * module always comes after ngx_http_rewrite_module: a static build
+     * lists it with the filter modules, which follow all other HTTP
+     * modules, and ngx_module_order places a dynamic one among the filter
+     * modules too.  The mark is therefore set before "rewrite", "if" or
+     * "return" of the named location run.  A rewrite phase handler of a
+     * third-party filter module listed after this one, or of a dynamic
+     * HTTP module without a module order, runs before it, though.
+     */
+    h_rewrite = ngx_array_push(&cmcf->phases[NGX_HTTP_REWRITE_PHASE].handlers);
+    if (h_rewrite == NULL)
+    {
+        dd("Not able to create a new NGX_HTTP_REWRITE_PHASE handle");
+        return NGX_ERROR;
+    }
+    *h_rewrite = ngx_http_modsecurity_rewrite_handler;
 
 #if defined(nginx_version) && nginx_version >= 1013004
     /*

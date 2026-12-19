@@ -86,6 +86,17 @@ typedef struct {
     /* rules_origin of the location the transaction was created in */
     void *rules_origin;
 
+    /*
+     * The status this module ended the request with: the status of an
+     * enforced intervention (a deny, a redirect, the 500 of one that could
+     * not be applied) or the 500 of a failed phase.  0 while there is none.
+     * nginx can run the phases again for the same request afterwards: an
+     * error_page to a named location, or a post_action.  The request is
+     * then ended again with this status, see
+     * ngx_http_modsecurity_request_phases().
+     */
+    ngx_int_t intervention_status;
+
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     /*
      * Should be filled with the headers that were sent to ModSecurity.
@@ -159,6 +170,12 @@ typedef struct {
      */
     unsigned no_response_body:1;
     unsigned response_body_encoded:1;
+    /*
+     * Set by ngx_http_modsecurity_rewrite_handler() when the request
+     * entered a named location with "modsecurity on" after
+     * intervention_status was set.
+     */
+    unsigned intervention_named:1;
 } ngx_http_modsecurity_ctx_t;
 
 
@@ -263,6 +280,7 @@ ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r);
 
 /* ngx_http_modsecurity_access.c */
 ngx_int_t ngx_http_modsecurity_access_handler(ngx_http_request_t *r);
+ngx_int_t ngx_http_modsecurity_rewrite_handler(ngx_http_request_t *r);
 #if defined(nginx_version) && nginx_version >= 1013004
 ngx_int_t ngx_http_modsecurity_precontent_handler(ngx_http_request_t *r);
 #endif

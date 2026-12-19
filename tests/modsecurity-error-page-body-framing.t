@@ -130,6 +130,26 @@ http {
         }
     }
 
+    # recursive_error_pages, after a phase 1 block, to a proxied URI
+    server {
+        listen       127.0.0.1:8087;
+        server_name  localhost;
+
+        recursive_error_pages on;
+        error_page 400 403 501 /proxied;
+
+        modsecurity on;
+        modsecurity_rules '
+            SecRuleEngine On
+            SecRequestBodyAccess On
+            SecRule REQUEST_HEADERS:Transfer-Encoding "@rx gzip" "id:41,phase:1,deny,status:403,log"
+        ';
+
+        location = /proxied {
+            proxy_pass http://127.0.0.1:8081;
+        }
+    }
+
     # recursive_error_pages, a 413 for the refused length
     server {
         listen       127.0.0.1:8084;
@@ -196,7 +216,7 @@ $t->write_file("/http/err.html", $custom_txt);
 $t->run_daemon(\&backend);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081))
 	or die "backend did not start";
-$t->plan(19);
+$t->plan(20);
 
 ###############################################################################
 
@@ -322,14 +342,24 @@ $r = http("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n"
 ok($r =~ /GOT:/ && $r !~ /100 Continue/, 'named location: no 100 Continue');
 
 # recursive_error_pages: a further error_page pass after a phase 1 block
-# does not read the body either, and is answered at once
+# does not read the body either, and is answered at once: the block is
+# enforced again in the named location, and the request is not passed on
+
+$r = http("POST / HTTP/1.1\r\nHost: localhost\r\n"
+	. "Content-Length: 1000\r\nTransfer-Encoding: gzip\r\n"
+	. "Connection: close\r\n\r\nattack",
+	socket => IO::Socket::INET->new('127.0.0.1:' . port(8083)));
+ok($r =~ /^HTTP\/1\.1 403 / && $r !~ /GOT:/,
+	'recursive, after a phase 1 block: blocked again');
+
+# the same to a proxied URI: the error page is served, without the body
 
 ok(backend_clean(http("POST / HTTP/1.1\r\nHost: localhost\r\n"
 	. "Content-Length: 1000\r\nTransfer-Encoding: gzip\r\n"
 	. "Connection: close\r\n\r\nattack",
-	socket => IO::Socket::INET->new('127.0.0.1:' . port(8083))),
+	socket => IO::Socket::INET->new('127.0.0.1:' . port(8087))),
 	qr/attack|Content-Length: [1-9]/i),
-	'recursive, after a phase 1 block: no body');
+	'recursive to a URI, after a phase 1 block: no body');
 
 # the 413 of client_max_body_size on a recursive error_page pass: nginx
 # discards the body by its length, which the module leaves alone

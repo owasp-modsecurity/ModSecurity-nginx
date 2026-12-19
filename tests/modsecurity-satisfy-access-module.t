@@ -144,6 +144,18 @@ http {
         location = /auth {
             modsecurity_test_access off;
         }
+
+        # a request denied where the connector's access phase handler ran,
+        # sent by error_page to a named location where the test access
+        # module ends the access phase first
+
+        location /denied-named {
+            satisfy all;
+            error_page 403 = \@named;
+        }
+
+        location \@named {
+        }
     }
 }
 EOF
@@ -155,8 +167,9 @@ $t->write_file('limited', 'served');
 $t->write_file('sub', 'served');
 $t->write_file('auth', 'auth');
 $t->write_file('own', 'served');
+$t->write_file('denied-named', 'served');
 $t->run();
-$t->plan(27);
+$t->plan(28);
 
 ###############################################################################
 
@@ -220,6 +233,12 @@ like(http_get('/from?a=once'), qr/^HTTP.*200.*served$/s,
 like(http_get('/from?a=twice'), qr/^HTTP.*200.*served$/s,
 	'try_files into other rules, inherited rule');
 
+# A denied request is denied again in a named location, in the precontent
+# phase when the access phase ended before the connector's handler ran
+
+like(http_get('/denied-named?a=attack1'), qr/^HTTP.*403/,
+	'error_page to a named location, denied again');
+
 # Subrequests are not inspected
 
 like(http_get('/sub?a=countme'), qr/^HTTP.*200.*served$/s, 'subrequest');
@@ -238,7 +257,7 @@ my @own3 = $log =~ /\[id "16"\]/g;
 my @once = $log =~ /\[id "17"\]/g;
 my @twice = $log =~ /\[id "18"\]/g;
 
-is(scalar(@phase1) . ' ' . scalar(@phase2), '5 5', 'denials logged');
+is(scalar(@phase1) . ' ' . scalar(@phase2), '6 5', 'denials logged');
 is(scalar(@own1) . ' ' . scalar(@own2) . ' ' . scalar(@own3), '2 1 1',
 	'own rules denials logged');
 is(scalar(@once) . ' ' . scalar(@twice), '1 2',

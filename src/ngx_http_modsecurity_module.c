@@ -472,6 +472,63 @@ ngx_http_modsecurity_cleanup(void *data)
 }
 
 
+/*
+ * Evaluates modsecurity_transaction_id.  A request has one set of numbered
+ * regex captures ($1, $2, ...), set by the last regex that matched before the
+ * access phase (location, server_name, "if" or "rewrite").  A variable in
+ * the id that runs a regex of its own (a "map" with regex keys, for
+ * instance) stores its match in the same set, so a $1 read later by
+ * proxy_pass, alias, proxy_set_header and others would return the map's
+ * capture.  The captures are saved before the id is evaluated and restored
+ * afterwards.  Named captures of the map are
+ * variables and are not affected.
+ */
+static ngx_int_t
+ngx_http_modsecurity_transaction_id(ngx_http_request_t *r,
+    ngx_http_complex_value_t *id, ngx_str_t *value)
+{
+#if (NGX_PCRE)
+    int                        *captures;
+    u_char                     *captures_data;
+    ngx_int_t                   rc;
+    ngx_uint_t                  ncaptures;
+    ngx_http_core_main_conf_t  *cmcf;
+
+    captures = NULL;
+    captures_data = r->captures_data;
+    ncaptures = r->ncaptures;
+
+    if (r->captures != NULL) {
+        /*
+         * A regex writes its offsets into the vector r->captures points to,
+         * so the vector is copied, not only the pointer.  The copy has the
+         * full size nginx allocates (cmcf->ncaptures, see
+         * ngx_http_regex_exec()), as it becomes the request's vector and
+         * later regexes write into it.
+         */
+        cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+
+        captures = ngx_palloc(r->pool, cmcf->ncaptures * sizeof(int));
+        if (captures == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_memcpy(captures, r->captures, ncaptures * sizeof(int));
+    }
+
+    rc = ngx_http_complex_value(r, id, value);
+
+    r->captures = captures;
+    r->captures_data = captures_data;
+    r->ncaptures = ncaptures;
+
+    return rc;
+#else
+    return ngx_http_complex_value(r, id, value);
+#endif
+}
+
+
 ngx_http_modsecurity_ctx_t *
 ngx_http_modsecurity_create_ctx(ngx_http_request_t *r)
 {
@@ -513,7 +570,9 @@ ngx_http_modsecurity_create_ctx(ngx_http_request_t *r)
     dd("creating transaction with the following rules: '%p' -- ms: '%p'", mcf->rules_set, mmcf->modsec);
 
     if (mcf->transaction_id) {
-        if (ngx_http_complex_value(r, mcf->transaction_id, &s) != NGX_OK) {
+        if (ngx_http_modsecurity_transaction_id(r, mcf->transaction_id, &s)
+            != NGX_OK)
+        {
             return NULL;
         }
         ctx->modsec_transaction = msc_new_transaction_with_id(mmcf->modsec, mcf->rules_set, (char *) s.data, r->connection->log);

@@ -338,6 +338,14 @@ using the same unique identificator.
 
 String can contain variables.
 
+Evaluating the string leaves the numbered regex captures the request
+already has (`$1`, `$2`, ..., for example from the `location`, `server_name`,
+`if` or `rewrite` regex) unchanged for the directives evaluated after it,
+such as `proxy_pass`, `alias` or `proxy_set_header`, even when the string
+contains a `map` with regex keys.
+Numbered captures made by such a `map` while the string is evaluated are not
+available to later directives; its named captures and its value are.
+
 modsecurity_use_error_log
 -------------------------
 **syntax:** *modsecurity_use_error_log on | off*

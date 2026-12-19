@@ -93,7 +93,7 @@ typedef struct { ngx_uint_t satisfy; } ngx_http_core_loc_conf_t;
 typedef struct { ngx_str_t server_name; } ngx_http_core_srv_conf_t;
 struct ngx_http_request_s {
     ngx_pool_t *pool; ngx_connection_t *connection; ngx_http_request_t *main;
-    int count, http_version, header_sent, error_page, post_action;
+    int count, http_version, http_major, http_minor, header_sent, error_page, post_action;
     int internal, discard_body, expect_tested, keepalive, lingering_close, filter_finalize;
     ngx_uint_t method;
     u_char *request_start, *request_end, *method_end;
@@ -751,6 +751,49 @@ int main(int argc, char **argv)
     else if (strcmp(state, "http2") == 0) {
         request.http_version = NGX_HTTP_VERSION_20; expected_version = "2.0";
     }
+    /* a post_action pass: nginx has set r->http_version to HTTP/0.9, and
+     * r->http_major and r->http_minor hold the version of the response of
+     * a proxied first location.  The version passed is the one of the
+     * request line (r->http_protocol may end with spaces), as in the first
+     * pass, or 0.9 for an HTTP/0.9 request or a request line nginx did not
+     * accept (no r->http_protocol length). */
+    else if (strcmp(state, "post-action") == 0) {
+        request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        request.http_major = 1; request.http_minor = 0;
+        request.http_protocol.data = (u_char *)"HTTP/1.1  ";
+        request.http_protocol.len = 10;
+    }
+    else if (strcmp(state, "post-action-http10") == 0) {
+        request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        request.http_major = 1; request.http_minor = 1;
+        request.http_protocol.data = (u_char *)"HTTP/1.0";
+        request.http_protocol.len = 8; expected_version = "1.0";
+    }
+    else if (strcmp(state, "post-action-http102") == 0) {
+        /* a version nginx does not know: its text, as in the first pass */
+        request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        request.http_major = 1; request.http_minor = 1;
+        request.http_protocol.data = (u_char *)"HTTP/1.02 ";
+        request.http_protocol.len = 10; expected_version = "1.02 ";
+    }
+    else if (strcmp(state, "post-action-http2") == 0) {
+        request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        request.http_major = 1; request.http_minor = 1;
+        request.http_protocol.data = (u_char *)"HTTP/2.0";
+        request.http_protocol.len = 8; expected_version = "2.0";
+    }
+    else if (strcmp(state, "post-action-http09") == 0) {
+        request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        request.http_minor = 9; expected_version = "0.9";
+    }
+    else if (strcmp(state, "post-action-rejected-line") == 0) {
+        /* nginx sets r->http_protocol.data before it rejects the line, but
+         * its length only once the line parsed */
+        request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        request.http_major = 1; request.http_minor = 1;
+        request.http_protocol.data = (u_char *)"HTTP/1.1";
+        expected_version = "0.9";
+    }
     else if (strcmp(state, "rejected-line") == 0) {
         /* the error page pass of a request line nginx did not accept (see
          * the module's ngx_http_modsecurity_request_line_rejected()): no
@@ -1047,7 +1090,9 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
 
     def test_allowed_request_runs_every_phase_once(self):
         for state in ("none", "no-headers", "empty-header-value", "empty-body",
-                      "no-host", "http2"):
+                      "no-host", "http2", "post-action", "post-action-http10",
+                      "post-action-http102", "post-action-http2",
+                      "post-action-http09", "post-action-rejected-line"):
             for satisfy in SATISFY:
                 with self.subTest(state=state, satisfy=satisfy):
                     self.case("allow", 0, 0, satisfy, state)

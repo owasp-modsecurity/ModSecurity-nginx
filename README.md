@@ -133,6 +133,12 @@ http level: if only the location that ends the request has
 location. Turn ModSecurity on there too, for example with
 `modsecurity on` at the server level.
 
+nginx runs a `post_action` pass as HTTP/0.9. For a request that nginx
+accepted, the rules see the HTTP version of the client's request line there
+(`REQUEST_PROTOCOL`, and in `REQUEST_LINE`), as in the first pass, also
+after a location that passed the request to an upstream. After a request
+line that nginx rejected, the `post_action` pass stays HTTP/0.9.
+
 An `error_page` to a URI (`error_page 403 /403.html;`) still serves the
 page, with the method changed to `GET`. If the location of that URI sends
 the request on to a named location (for example the last parameter of

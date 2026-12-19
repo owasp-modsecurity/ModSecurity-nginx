@@ -663,7 +663,42 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         }
 
         const char *http_version;
-        switch (r->http_version) {
+        ngx_uint_t  version = r->http_version;
+
+        if (r->post_action && r->http_protocol.len > 5) {
+            /*
+             * ngx_http_post_action() sets r->http_version to HTTP/0.9 for
+             * the pass it starts, and r->http_major and r->http_minor may
+             * hold the version of an upstream response by then, when the
+             * first location passed the request to one
+             * (ngx_http_parse_status_line()).  Take the version from the
+             * request line, as nginx computed r->http_version from it:
+             * nginx has checked it is "HTTP/", digits, ".", digits and
+             * maybe spaces; once nginx accepted the request, it is
+             * "HTTP/2.0" or "HTTP/3.0" for HTTP/2 and HTTP/3.  An HTTP/0.9
+             * request, or a request that nginx did not accept, has none
+             * and stays HTTP/0.9.
+             */
+            u_char      *p = r->http_protocol.data + 5;
+            u_char      *last = r->http_protocol.data + r->http_protocol.len;
+            ngx_uint_t   major = 0, minor = 0;
+
+            while (p < last && *p >= '0' && *p <= '9') {
+                major = major * 10 + (*p++ - '0');
+            }
+
+            if (p < last && *p == '.') {
+                p++;
+            }
+
+            while (p < last && *p >= '0' && *p <= '9') {
+                minor = minor * 10 + (*p++ - '0');
+            }
+
+            version = major * 1000 + minor;
+        }
+
+        switch (version) {
             case NGX_HTTP_VERSION_9 :
                 http_version = "0.9";
                 break;

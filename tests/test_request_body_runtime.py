@@ -699,11 +699,13 @@ def program(access: str) -> str:
         ("static int", "ngx_http_modsecurity_access_process_intervention"),
         ("static ngx_int_t", "ngx_http_modsecurity_append_request_chunk"),
         ("static ngx_int_t", "ngx_http_modsecurity_check_request_body_file"),
+        ("static ngx_int_t", "ngx_http_modsecurity_read_request_body_chunk"),
         ("static ngx_int_t", "ngx_http_modsecurity_append_request_body_file"),
         ("static ngx_int_t", "ngx_http_modsecurity_internal_error"),
         ("static ngx_int_t", "ngx_http_modsecurity_request_phase_failed"),
         ("static ngx_uint_t", "ngx_http_modsecurity_rules_changed"),
         ("static ngx_int_t", "ngx_http_modsecurity_intervention_rc"),
+        ("static ngx_int_t", "ngx_http_modsecurity_buffer_intervention"),
         ("static ngx_int_t", "ngx_http_modsecurity_request_phases"),
         ("ngx_int_t", "ngx_http_modsecurity_access_handler"),
     ):

@@ -303,6 +303,36 @@ ngx_http_modsecurity_check_request_body_file(ngx_http_request_t *r,
 
 
 /*
+ * Read and inspect one complete chunk. ProcessPartial stops input, while
+ * DetectionOnly and an unset limit action retain the native append behavior.
+ */
+static ngx_int_t
+ngx_http_modsecurity_read_request_body_chunk(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_file_t *file, u_char *data,
+    size_t size, off_t offset)
+{
+    ssize_t    n;
+    ngx_int_t  rc;
+
+    n = ngx_read_file(file, data, size, offset);
+    if (n < 0 || (size_t) n != size) {
+        ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
+                      ngx_read_file_n " read only %z of %uz from \"%V\"",
+                      n, size, &file->name);
+        return NGX_ERROR;
+    }
+
+    rc = ngx_http_modsecurity_append_request_chunk(r, ctx, data, size);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    rc = ngx_http_modsecurity_access_process_intervention(r, ctx, 0);
+    return rc < 0 ? NGX_ERROR : rc;
+}
+
+
+/*
  * Pass the part of the request body that nginx saved to a temporary file to
  * the library.  The file is read through the descriptor nginx holds: opening
  * it again by name can fail (no free descriptors, or the file was already
@@ -322,7 +352,6 @@ ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
     off_t       final_size;
     size_t      size;
     u_char     *data;
-    ssize_t     n;
     ngx_int_t   rc;
 
     if (b == NULL || b->file == NULL) {
@@ -375,35 +404,12 @@ ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
     rc = NGX_OK;
     saved_offset = b->file->offset;
 
-    for (offset = b->file_pos; offset < b->file_last; offset += n) {
+    for (offset = b->file_pos; offset < b->file_last; offset += (off_t) size) {
         size = (size_t) ngx_min(b->file_last - offset,
                                 NGX_HTTP_MODSECURITY_FILE_READ_SIZE);
 
-        n = ngx_read_file(b->file, data, size, offset);
-
-        if (n < 0 || (size_t) n != size) {
-            ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
-                          ngx_read_file_n " read only %z of %uz from \"%V\"",
-                          n, size, &b->file->name);
-            rc = NGX_ERROR;
-
-        } else {
-            /*
-             * ProcessPartial stops input after the retained prefix. Reject
-             * leaves its intervention for the check below. DetectionOnly
-             * and an unset limit action keep their native append behavior.
-             */
-            rc = ngx_http_modsecurity_append_request_chunk(r, ctx, data,
-                                                           (size_t) n);
-            if (rc == NGX_OK) {
-                rc = ngx_http_modsecurity_access_process_intervention(r,
-                                                                     ctx, 0);
-                if (rc < 0) {
-                    rc = NGX_ERROR;
-                }
-            }
-        }
-
+        rc = ngx_http_modsecurity_read_request_body_chunk(r, ctx, b->file,
+                                                         data, size, offset);
         if (rc != NGX_OK) {
             break;
         }
@@ -550,6 +556,22 @@ ngx_http_modsecurity_intervention_rc(ngx_http_request_t *r,
     }
 
     return ngx_http_modsecurity_access_intervention(r, ret);
+}
+
+
+/* Control-only buffers have no append-time intervention to collect. */
+static ngx_int_t
+ngx_http_modsecurity_buffer_intervention(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_buf_t *b)
+{
+    int  ret;
+
+    if (ngx_buf_special(b)) {
+        return NGX_OK;
+    }
+
+    ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 0);
+    return ngx_http_modsecurity_intervention_rc(r, ctx, ret);
 }
 
 
@@ -1380,6 +1402,8 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         {
             ngx_buf_t  *b = chain->buf;
 
+            ret = NGX_OK;
+
             if (b == NULL || (b->in_file && b->file == NULL)
                 || (!b->in_file && !ngx_buf_special(b)
                     && (b->pos == NULL || b->last == NULL || b->last < b->pos)))
@@ -1400,18 +1424,6 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
                 ret = ngx_http_modsecurity_append_request_body_file(r, ctx,
                     chain->buf);
-                if (ret == NGX_ERROR) {
-                    /* the 500 page is not inspected as a response */
-                    ctx->request_body_error = 1;
-                    return ngx_http_modsecurity_internal_error(r, ctx);
-                }
-                if (ret > 0) {
-                    ctx->intervention_triggered = 1;
-                    return ngx_http_modsecurity_access_intervention(r, ret);
-                }
-                if (ret == NGX_DONE) {
-                    break;
-                }
 
             } else if (!ngx_buf_special(b)) {
                 u_char *data = chain->buf->pos;
@@ -1421,13 +1433,19 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
                 /* as for a file: ProcessPartial takes no more of the body */
                 ret = ngx_http_modsecurity_append_request_chunk(r, ctx, data,
                                           (size_t) (chain->buf->last - data));
-                if (ret == NGX_ERROR) {
-                    ctx->request_body_error = 1;
-                    return ngx_http_modsecurity_internal_error(r, ctx);
-                }
-                if (ret == NGX_DONE) {
-                    break;
-                }
+            }
+
+            if (ret == NGX_ERROR) {
+                /* the 500 page is not inspected as a response */
+                ctx->request_body_error = 1;
+                return ngx_http_modsecurity_internal_error(r, ctx);
+            }
+            if (ret > 0) {
+                ctx->intervention_triggered = 1;
+                return ngx_http_modsecurity_access_intervention(r, ret);
+            }
+            if (ret == NGX_DONE) {
+                break;
             }
 
             /*
@@ -1438,13 +1456,9 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
              * it looks at a pending intervention, and that rule could
              * replace or clear it.
              */
-            if (!ngx_buf_special(b)) {
-                ret = ngx_http_modsecurity_access_process_intervention(r,
-                                                                     ctx, 0);
-                rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
-                if (rc != 0) {
-                    return rc;
-                }
+            rc = ngx_http_modsecurity_buffer_intervention(r, ctx, b);
+            if (rc != 0) {
+                return rc;
             }
 
             if (chain->buf->last_buf) {

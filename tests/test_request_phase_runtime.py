@@ -1108,6 +1108,7 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_append_request_chunk", "static ngx_int_t"),
         ("ngx_http_modsecurity_rules_changed", "static ngx_uint_t"),
         ("ngx_http_modsecurity_intervention_rc", "static ngx_int_t"),
+        ("ngx_http_modsecurity_buffer_intervention", "static ngx_int_t"),
         ("ngx_http_modsecurity_drop_unread_body", "static void"),
         ("ngx_http_modsecurity_off_in_location", "static ngx_uint_t"),
         ("ngx_http_modsecurity_served_again", "static ngx_int_t"),

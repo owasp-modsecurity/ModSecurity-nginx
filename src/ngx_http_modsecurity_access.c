@@ -256,6 +256,52 @@ ngx_http_modsecurity_access_process_intervention(ngx_http_request_t *r,
 }
 
 
+/* Only 0 (ProcessPartial) and 1 are defined append results. */
+static ngx_int_t
+ngx_http_modsecurity_append_request_chunk(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, const u_char *data, size_t size)
+{
+    int  ret;
+
+    ret = msc_append_request_body(ctx->modsec_transaction, data, size);
+
+    if (ret != 0 && ret != 1) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ModSecurity: msc_append_request_body() returned %d",
+                      ret);
+        return NGX_ERROR;
+    }
+
+    return ret == 0 ? NGX_DONE : NGX_OK;
+}
+
+
+/* A file buffer may cover only a range of the physical request body file. */
+static ngx_int_t
+ngx_http_modsecurity_check_request_body_file(ngx_http_request_t *r,
+    ngx_file_t *file, off_t end, off_t *size)
+{
+    ngx_file_info_t  fi;
+
+    if (ngx_fd_info(file->fd, &fi) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno,
+                      "ModSecurity: " ngx_fd_info_n " \"%V\" failed",
+                      &file->name);
+        return NGX_ERROR;
+    }
+
+    if (!ngx_is_file(&fi) || ngx_file_size(&fi) < end) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ModSecurity: request body file \"%V\" is not "
+                      "a regular file covering %O bytes", &file->name, end);
+        return NGX_ERROR;
+    }
+
+    *size = ngx_file_size(&fi);
+    return NGX_OK;
+}
+
+
 /*
  * Pass the part of the request body that nginx saved to a temporary file to
  * the library.  The file is read through the descriptor nginx holds: opening
@@ -271,10 +317,19 @@ ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
     ngx_http_modsecurity_ctx_t *ctx, ngx_buf_t *b)
 {
     off_t       offset;
+    off_t       saved_offset;
+    off_t       file_size;
+    off_t       final_size;
     size_t      size;
     u_char     *data;
     ssize_t     n;
     ngx_int_t   rc;
+
+    if (b == NULL || b->file == NULL) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ModSecurity: invalid request body file buffer");
+        return NGX_ERROR;
+    }
 
     if (b->file->fd == NGX_INVALID_FILE) {
         /*
@@ -296,12 +351,29 @@ ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
+    if (b->file_pos < 0 || b->file_last < b->file_pos) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ModSecurity: invalid request body file range");
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_modsecurity_check_request_body_file(r, b->file,
+            b->file_last, &file_size) != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    if (b->file_pos == b->file_last) {
+        return NGX_OK;
+    }
+
     data = ngx_palloc(r->pool, NGX_HTTP_MODSECURITY_FILE_READ_SIZE);
     if (data == NULL) {
         return NGX_ERROR;
     }
 
     rc = NGX_OK;
+    saved_offset = b->file->offset;
 
     for (offset = b->file_pos; offset < b->file_last; offset += n) {
         size = (size_t) ngx_min(b->file_last - offset,
@@ -309,57 +381,51 @@ ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
 
         n = ngx_read_file(b->file, data, size, offset);
 
-        if (n == NGX_ERROR) {
-            rc = NGX_ERROR;
-            break;
-        }
-
-        if ((size_t) n != size) {
+        if (n < 0 || (size_t) n != size) {
             ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
                           ngx_read_file_n " read only %z of %uz from \"%V\"",
                           n, size, &b->file->name);
             rc = NGX_ERROR;
-            break;
-        }
 
-        /*
-         * Over SecRequestBodyLimit, the library keeps the part within the
-         * limit and returns 0 under SecRequestBodyLimitAction ProcessPartial:
-         * stop reading, here and in the caller.  Under Reject it raises the
-         * 403 intervention checked below, but only when the rule engine is
-         * On.  Otherwise (Reject in DetectionOnly, or no action set) it
-         * discards the chunk and returns 1, and the file is read to its end
-         * (as the in-memory buffers are all passed); a later, smaller chunk
-         * that still fits is kept, so the library can see the body with a
-         * gap.  The limit is the library's: it has to handle that.
-         */
-        if (msc_append_request_body(ctx->modsec_transaction, data, n) != 1) {
-            rc = NGX_DONE;
-            break;
-        }
-
-        /*
-         * ModSecurity may perform stream inspection on this buffer,
-         * it may ask for a intervention in consequence of that.
-         */
-        rc = ngx_http_modsecurity_access_process_intervention(r, ctx, 0);
-        if (rc > 0) {
-            break;
-        }
-
-        if (rc < 0) {
+        } else {
             /*
-             * The headers are out and the intervention cannot be applied:
-             * the caller closes the request, as for an in-memory body.
+             * ProcessPartial stops input after the retained prefix. Reject
+             * leaves its intervention for the check below. DetectionOnly
+             * and an unset limit action keep their native append behavior.
              */
-            rc = NGX_ERROR;
-            break;
+            rc = ngx_http_modsecurity_append_request_chunk(r, ctx, data,
+                                                           (size_t) n);
+            if (rc == NGX_OK) {
+                rc = ngx_http_modsecurity_access_process_intervention(r,
+                                                                     ctx, 0);
+                if (rc < 0) {
+                    rc = NGX_ERROR;
+                }
+            }
         }
 
-        rc = NGX_OK;
+        if (rc != NGX_OK) {
+            break;
+        }
     }
 
+    b->file->offset = saved_offset;
     ngx_pfree(r->pool, data);
+
+    if (rc == NGX_OK) {
+        if (ngx_http_modsecurity_check_request_body_file(r, b->file,
+                b->file_last, &final_size) != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+
+        if (final_size != file_size) {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "ModSecurity: request body file \"%V\" "
+                          "changed size while being read", &b->file->name);
+            return NGX_ERROR;
+        }
+    }
 
     return rc;
 }
@@ -1248,6 +1314,13 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
          * function.
          */
 
+        if (chain != NULL && chain->buf == NULL) {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "ModSecurity: invalid request body buffer");
+            ctx->request_body_error = 1;
+            return ngx_http_modsecurity_internal_error(r, ctx);
+        }
+
         if (r->request_body == NULL) {
             /*
              * ngx_http_read_client_request_body() returns NGX_OK without
@@ -1305,6 +1378,18 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
         while (chain)
         {
+            ngx_buf_t  *b = chain->buf;
+
+            if (b == NULL || (b->in_file && b->file == NULL)
+                || (!b->in_file && !ngx_buf_special(b)
+                    && (b->pos == NULL || b->last == NULL || b->last < b->pos)))
+            {
+                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                              "ModSecurity: invalid request body buffer");
+                ctx->request_body_error = 1;
+                return ngx_http_modsecurity_internal_error(r, ctx);
+            }
+
             if (chain->buf->in_file) {
                 /*
                  * This part of the request body was saved to a file: read
@@ -1328,15 +1413,19 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
                     break;
                 }
 
-            } else {
+            } else if (!ngx_buf_special(b)) {
                 u_char *data = chain->buf->pos;
 
                 dd("inspection request body in memory.");
 
                 /* as for a file: ProcessPartial takes no more of the body */
-                if (msc_append_request_body(ctx->modsec_transaction, data,
-                        chain->buf->last - data) != 1)
-                {
+                ret = ngx_http_modsecurity_append_request_chunk(r, ctx, data,
+                                          (size_t) (chain->buf->last - data));
+                if (ret == NGX_ERROR) {
+                    ctx->request_body_error = 1;
+                    return ngx_http_modsecurity_internal_error(r, ctx);
+                }
+                if (ret == NGX_DONE) {
                     break;
                 }
             }
@@ -1349,10 +1438,13 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
              * it looks at a pending intervention, and that rule could
              * replace or clear it.
              */
-            ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 0);
-            rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
-            if (rc != 0) {
-                return rc;
+            if (!ngx_buf_special(b)) {
+                ret = ngx_http_modsecurity_access_process_intervention(r,
+                                                                     ctx, 0);
+                rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
+                if (rc != 0) {
+                    return rc;
+                }
             }
 
             if (chain->buf->last_buf) {

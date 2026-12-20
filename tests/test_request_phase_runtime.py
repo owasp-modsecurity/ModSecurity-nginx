@@ -57,7 +57,8 @@ typedef struct { ngx_str_t key, value; } ngx_table_elt_t;
 typedef struct { int fd; ngx_str_t name; off_t offset; } ngx_file_t;
 typedef struct {
     u_char *pos, *last; off_t file_pos, file_last;
-    int last_buf, in_file; ngx_file_t *file;
+    int last_buf, in_file, flush, sync, temporary, memory, mmap;
+    ngx_file_t *file;
 } ngx_buf_t;
 typedef struct ngx_chain_s { ngx_buf_t *buf; struct ngx_chain_s *next; } ngx_chain_t;
 typedef struct { ngx_file_t file; } ngx_temp_file_t;
@@ -152,6 +153,10 @@ struct ngx_http_request_s {
 #define NGX_HTTP_CONNECT 0x00010000
 #define NGX_SOCKADDR_STRLEN 64
 #define NGX_INVALID_FILE (-1)
+#define ngx_buf_in_memory(b) ((b)->temporary || (b)->memory || (b)->mmap)
+#define ngx_buf_special(b) \
+    (((b)->flush || (b)->last_buf || (b)->sync) \
+     && !ngx_buf_in_memory(b) && !(b)->in_file)
 #define ngx_memzero(buf, n) (void) memset(buf, 0, n)
 #define NGX_HTTP_UNKNOWN 0x00000001
 #define NGX_HTTP_GET 0x00000002
@@ -717,7 +722,8 @@ int main(int argc, char **argv)
     CHECK(argc == 6 || argc == 2);
     scenario = argv[1];
 
-    buffer.pos = bytes; buffer.last = bytes + sizeof(REQUEST_BODY) - 1; buffer.last_buf = 1;
+    buffer.pos = bytes; buffer.last = bytes + sizeof(REQUEST_BODY) - 1;
+    buffer.last_buf = 1; buffer.temporary = 1;
     chain.buf = &buffer; body.bufs = &chain;
     request.pool = &pool; request.connection = &connection; request.main = &request;
     request.modsecurity_conf = &modsecurity_conf; request.core_conf = &core_conf;
@@ -1099,6 +1105,7 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_body_refused", "static ngx_uint_t"),
         ("ngx_http_modsecurity_access_process_intervention", "static int"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
+        ("ngx_http_modsecurity_append_request_chunk", "static ngx_int_t"),
         ("ngx_http_modsecurity_rules_changed", "static ngx_uint_t"),
         ("ngx_http_modsecurity_intervention_rc", "static ngx_int_t"),
         ("ngx_http_modsecurity_drop_unread_body", "static void"),

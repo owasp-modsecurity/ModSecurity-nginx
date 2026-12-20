@@ -60,9 +60,13 @@ typedef intptr_t ngx_int_t;
 typedef uintptr_t ngx_uint_t;
 typedef int ngx_fd_t;
 typedef struct { size_t len; u_char *data; } ngx_str_t;
-typedef struct { int unused; } ngx_pool_t;
+typedef struct ngx_pool_cleanup_s {
+    void (*handler)(void *data); void *data; struct ngx_pool_cleanup_s *next;
+} ngx_pool_cleanup_t;
+typedef struct { ngx_pool_cleanup_t *cleanup; } ngx_pool_t;
 typedef struct { int unused; } Transaction;
 typedef struct ngx_http_request_s ngx_http_request_t;
+typedef struct ngx_file_s ngx_file_t;
 
 typedef struct ngx_list_part_s {
     void *elts; ngx_uint_t nelts; struct ngx_list_part_s *next;
@@ -72,11 +76,13 @@ typedef struct { ngx_str_t key, value; } ngx_table_elt_t;
 
 typedef struct {
     u_char *pos, *last;
+    off_t file_pos, file_last;
+    ngx_file_t *file;
     unsigned temporary:1, memory:1, mmap:1, in_file:1;
     unsigned flush:1, sync:1, last_buf:1;
 } ngx_buf_t;
 typedef struct ngx_chain_s { ngx_buf_t *buf; struct ngx_chain_s *next; } ngx_chain_t;
-typedef struct { ngx_fd_t fd; ngx_str_t name; off_t offset; } ngx_file_t;
+struct ngx_file_s { ngx_fd_t fd; ngx_str_t name; off_t offset; };
 typedef struct { off_t size; int regular; } ngx_file_info_t;
 typedef struct { ngx_file_t file; off_t offset; } ngx_temp_file_t;
 typedef struct { ngx_temp_file_t *temp_file; ngx_chain_t *bufs; } ngx_http_request_body_t;
@@ -86,22 +92,35 @@ typedef struct {
 } ngx_connection_t;
 
 typedef struct {
+    ngx_http_request_t *r;
     Transaction *modsec_transaction;
     unsigned waiting_more_body:1;
     unsigned body_requested:1;
-    unsigned request_body_failed:1;
+    unsigned request_body_error:1;
     unsigned intervention_triggered:1;
     unsigned request_body_processed:1;
+    unsigned logged:1, intervention_redirect:1, request_headers_processed:1;
+    unsigned log_interventions_only:1, access_fallback:1;
+    void *rules_origin;
 } ngx_http_modsecurity_ctx_t;
 
-typedef struct { int enable; } ngx_http_modsecurity_conf_t;
+typedef struct { int enable; void *rules_origin; } ngx_http_modsecurity_conf_t;
 typedef struct { int satisfy; } ngx_http_core_loc_conf_t;
 
 struct ngx_http_request_s {
     ngx_pool_t *pool; ngx_connection_t *connection; ngx_http_request_t *main;
     int count, http_version, header_sent, error_page;
+    int post_action, internal, discard_body, expect_tested, keepalive;
+    int lingering_close, filter_finalize;
+    ngx_uint_t method;
+    u_char *request_start, *request_end, *method_end;
+    ngx_str_t request_line;
     ngx_str_t http_protocol, unparsed_uri, method_name;
-    struct { ngx_list_t headers; } headers_in;
+    struct {
+        ngx_list_t headers;
+        ngx_table_elt_t *transfer_encoding, *content_length, *range, *if_range;
+        off_t content_length_n; int chunked;
+    } headers_in;
     ngx_http_request_body_t *request_body;
     unsigned request_body_in_single_buf:1, request_body_in_persistent_file:1;
     unsigned request_body_in_file_only:1, request_body_in_clean_file:1;
@@ -129,6 +148,29 @@ enum { ngx_http_modsecurity_module = 1, ngx_http_core_module = 2 };
 #define NGX_SOCKADDR_STRLEN 64
 #define NGX_LOG_ERR 4
 #define NGX_LOG_WARN 5
+#define NGX_LOG_ALERT 2
+#define NGX_LOG_INFO 7
+#define ngx_read_file_n "pread()"
+#define ngx_min(a, b) ((a) < (b) ? (a) : (b))
+#define ngx_memzero(buf, n) (void) memset(buf, 0, n)
+#define ngx_string(str) { sizeof(str) - 1, (u_char *) str }
+#define ngx_strncmp(s1, s2, n) strncmp((const char *) (s1), (const char *) (s2), n)
+#define NGX_HTTP_GET 0x00000002
+#define NGX_HTTP_HEAD 0x00000004
+#define NGX_HTTP_POST 0x00000008
+#define NGX_HTTP_PUT 0x00000010
+#define NGX_HTTP_DELETE 0x00000020
+#define NGX_HTTP_MKCOL 0x00000040
+#define NGX_HTTP_COPY 0x00000080
+#define NGX_HTTP_MOVE 0x00000100
+#define NGX_HTTP_OPTIONS 0x00000200
+#define NGX_HTTP_PROPFIND 0x00000400
+#define NGX_HTTP_PROPPATCH 0x00000800
+#define NGX_HTTP_LOCK 0x00001000
+#define NGX_HTTP_UNLOCK 0x00002000
+#define NGX_HTTP_PATCH 0x00004000
+#define NGX_HTTP_TRACE 0x00008000
+#define NGX_HTTP_CONNECT 0x00010000
 #define NGX_INVALID_FILE (-1)
 #define NGX_FILE_ERROR (-1)
 #define ngx_errno 0
@@ -147,7 +189,7 @@ enum { ngx_http_modsecurity_module = 1, ngx_http_core_module = 2 };
 } } while (0)
 
 #define FILE_FD 7
-#define CHUNK 32768
+#define CHUNK 65536
 
 /* libModSecurity: the body it keeps, its limit and the intervention it holds */
 static u_char kept[3 * CHUNK + 16];
@@ -174,6 +216,15 @@ static void ngx_log_error(int level, void *log, int err, const char *fmt, ...)
 }
 
 static void ngx_http_core_run_phases(ngx_http_request_t *r) { (void) r; }
+static ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
+{
+    (void) r; return NGX_OK;
+}
+static u_char *ngx_strlchr(u_char *p, u_char *last, u_char c)
+{
+    for (; p < last; p++) if (*p == c) return p;
+    return NULL;
+}
 static void ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 {
     (void) r; finalized_status = (int) rc;
@@ -188,6 +239,8 @@ static ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_create_ctx(ngx_http_requ
 {
     memset(&context, 0, sizeof(context));
     context.modsec_transaction = &transaction;
+    context.r = r;
+    context.rules_origin = r->conf->rules_origin;
     r->ctx = &context;
     return &context;
 }
@@ -312,7 +365,7 @@ static ssize_t ngx_read_file(ngx_file_t *file, u_char *buf, size_t size, off_t o
 }
 
 /* a failed allocation is logged by ngx_alloc() */
-static void *ngx_pnalloc(ngx_pool_t *pool, size_t size)
+static void *ngx_palloc(ngx_pool_t *pool, size_t size)
 {
     (void) pool;
     ++alloc_calls;
@@ -335,7 +388,7 @@ enum { MEMORY, FILE_BODY, NO_BODY };
 
 static ngx_pool_t pool;
 static ngx_connection_t connection;
-static ngx_http_modsecurity_conf_t conf = {1};
+static ngx_http_modsecurity_conf_t conf = {1, NULL};
 static ngx_http_core_loc_conf_t core = {NGX_HTTP_SATISFY_ALL};
 static ngx_http_request_body_t body;
 static ngx_temp_file_t temp_file;
@@ -368,6 +421,11 @@ static void setup(int kind, off_t size)
         temp_file.file.offset = size;
         temp_file.offset = size;
         body.temp_file = &temp_file;
+        buffers[0].in_file = 1;
+        buffers[0].file = &temp_file.file;
+        buffers[0].file_last = size;
+        chain[0].buf = &buffers[0];
+        body.bufs = &chain[0];
     }
 }
 
@@ -399,7 +457,7 @@ static void inspected(ngx_int_t rc, ngx_int_t expected)
 {
     CHECK(rc == expected);
     CHECK(p2_calls == 1 && context.request_body_processed);
-    CHECK(!context.request_body_failed);
+    CHECK(!context.request_body_error);
     CHECK(interventions_before_p2 == 0 && interventions_after_p2 == 1);
     CHECK(run() == NGX_DECLINED && p2_calls == 1);
 }
@@ -410,7 +468,7 @@ static void rejected(ngx_int_t rc, ngx_int_t expected)
     int appends = append_calls, reads = read_calls;
     CHECK(rc == expected);
     CHECK(context.intervention_triggered && !context.request_body_processed);
-    CHECK(!context.request_body_failed && p2_calls == 0);
+    CHECK(!context.request_body_error && p2_calls == 0);
     CHECK(interventions_before_p2 == 1 && interventions_after_p2 == 0);
     CHECK(pending_status == 0);
     CHECK(run() == NGX_DECLINED);
@@ -422,7 +480,7 @@ static void failed(ngx_int_t rc)
 {
     int appends = append_calls, reads = read_calls;
     CHECK(rc == NGX_HTTP_INTERNAL_SERVER_ERROR);
-    CHECK(context.request_body_failed && !context.request_body_processed);
+    CHECK(context.request_body_error && !context.request_body_processed);
     CHECK(p2_calls == 0 && interventions_before_p2 == 0 && error_logs > 0);
     CHECK(run() == NGX_HTTP_INTERNAL_SERVER_ERROR);
     CHECK(append_calls == appends && read_calls == reads && p2_calls == 0);
@@ -431,7 +489,9 @@ static void failed(ngx_int_t rc)
 /* NGINX's view of the file is unchanged, and the scratch buffer is freed */
 static void file_untouched(off_t size)
 {
-    CHECK(body.temp_file == &temp_file && body.bufs == NULL);
+    CHECK(body.temp_file == &temp_file && body.bufs == &chain[0]);
+    CHECK(buffers[0].file == &temp_file.file && buffers[0].file_pos == 0);
+    CHECK(buffers[0].file_last == size);
     CHECK(temp_file.offset == size && temp_file.file.offset == size);
     CHECK(freed == alloc_calls);
 }
@@ -499,7 +559,7 @@ int main(int argc, char **argv)
         ngx_int_t rc;
         setup(parameter ? FILE_BODY : MEMORY, 3 * CHUNK + 1);
         if (!parameter) memory_body("0123456789", "abcdef", "Z");
-        limit = parameter ? 40000 : 12; reject_limit = 1;
+        limit = parameter ? CHUNK + 7232 : 12; reject_limit = 1;
         disk[3 * CHUNK] = 'Z';
         rc = run();
         CHECK(kept_len == (parameter ? CHUNK : 10));
@@ -517,7 +577,7 @@ int main(int argc, char **argv)
         setup(in_file ? FILE_BODY : MEMORY, 3 * CHUNK + 1);
         if (!in_file) memory_body("BAD BODY", "overflow", "Z");
         else memcpy(disk, "BAD", 3);
-        limit = in_file ? 40000 : 10; reject_limit = 1; p2_status = 302;
+        limit = in_file ? CHUNK + 7232 : 10; reject_limit = 1; p2_status = 302;
         core.satisfy = satisfy_any ? NGX_HTTP_SATISFY_ANY : NGX_HTTP_SATISFY_ALL;
         rc = run();
         CHECK(finalized_status == (satisfy_any ? 403 : 0));
@@ -544,7 +604,7 @@ int main(int argc, char **argv)
         setup(in_file ? FILE_BODY : MEMORY, CHUNK + 10);
         if (!in_file) memory_body("BAD ", "BODY", NULL);
         else memcpy(disk, "BAD", 3);
-        limit = in_file ? 40000 : 10; reject_limit = 1; p2_status = 302;
+        limit = in_file ? CHUNK + 7232 : 10; reject_limit = 1; p2_status = 302;
         core.satisfy = satisfy_any ? NGX_HTTP_SATISFY_ANY : NGX_HTTP_SATISFY_ALL;
         inspected(run(), satisfy_any ? NGX_DONE : 302);
         CHECK(finalized_status == (satisfy_any ? 302 : 0));
@@ -562,6 +622,30 @@ int main(int argc, char **argv)
         CHECK(alloc_calls == (size > 0 ? 1 : 0));
         file_untouched(size);
 
+    } else if (strcmp(name, "file-range") == 0) {
+        off_t first = parameter ? CHUNK + 3 : 0;
+        off_t last = 2 * CHUNK + 7;
+        setup(FILE_BODY, 3 * CHUNK);
+        buffers[0].file_pos = first;
+        buffers[0].file_last = last;
+        inspected(run(), NGX_DECLINED);
+        CHECK(kept_len == (size_t) (last - first));
+        CHECK(memcmp(kept, disk + first, kept_len) == 0);
+        CHECK(buffers[0].file_pos == first && buffers[0].file_last == last);
+        CHECK(temp_file.file.offset == 3 * CHUNK && freed == 1);
+        CHECK(fd_info_calls == 2 && largest_read <= CHUNK);
+
+    } else if (strcmp(name, "file-tail") == 0) {
+        setup(FILE_BODY, CHUNK);
+        memset(buffers, 0, sizeof(buffers));
+        memory_body("TAIL", NULL, NULL);
+        inspected(run(), NGX_DECLINED);
+        CHECK(kept_len == CHUNK + 4);
+        CHECK(memcmp(kept, disk, CHUNK) == 0);
+        CHECK(memcmp(kept + CHUNK, "TAIL", 4) == 0);
+        CHECK(temp_file.file.offset == CHUNK && temp_file.offset == CHUNK);
+        CHECK(append_calls == 2 && read_calls == 1 && freed == 1);
+
     } else if (strcmp(name, "no-body") == 0) {
         setup(parameter ? MEMORY : NO_BODY, 0);
         inspected(run(), NGX_DECLINED);
@@ -571,7 +655,7 @@ int main(int argc, char **argv)
         setup(FILE_BODY, 3 * CHUNK);
         switch (parameter) {
         case 0: temp_file.file.fd = NGX_INVALID_FILE; break;
-        case 1: temp_file.offset = -1; break;
+        case 1: buffers[0].file_last = -1; break;
         case 2: fd_info_fails = 1; break;
         case 3: not_regular = 1; break;
         case 4: disk_size = 3 * CHUNK - 1; break;
@@ -602,18 +686,25 @@ int main(int argc, char **argv)
 
 def program(access: str) -> str:
     # the production chunk size: the doubles fail on reads above CHUNK
-    chunk = re.search(r"^#define NGX_HTTP_MODSECURITY_BODY_CHUNK_SIZE .*$",
+    chunk = re.search(r"^#define NGX_HTTP_MODSECURITY_FILE_READ_SIZE .*$",
                       access, re.MULTILINE)
     if chunk is None:
-        raise AssertionError("NGX_HTTP_MODSECURITY_BODY_CHUNK_SIZE not found")
+        raise AssertionError("NGX_HTTP_MODSECURITY_FILE_READ_SIZE not found")
     helpers = "\n" + chunk.group(0) + "\n"
     for result, name in (
-        ("static ngx_int_t", "ngx_http_modsecurity_append_request_chunk"),
-        ("static ngx_int_t", "ngx_http_modsecurity_append_request_body"),
-        ("static ngx_int_t", "ngx_http_modsecurity_check_request_body_file"),
-        ("static ngx_int_t", "ngx_http_modsecurity_inspect_request_body_file"),
+        ("static ngx_str_t", "ngx_http_modsecurity_method_name"),
         ("static ngx_int_t", "ngx_http_modsecurity_access_intervention"),
+        ("static ngx_uint_t", "ngx_http_modsecurity_request_line_rejected"),
+        ("static ngx_uint_t", "ngx_http_modsecurity_body_refused"),
+        ("static int", "ngx_http_modsecurity_access_process_intervention"),
+        ("static ngx_int_t", "ngx_http_modsecurity_append_request_chunk"),
+        ("static ngx_int_t", "ngx_http_modsecurity_check_request_body_file"),
+        ("static ngx_int_t", "ngx_http_modsecurity_append_request_body_file"),
+        ("static ngx_int_t", "ngx_http_modsecurity_internal_error"),
         ("static ngx_int_t", "ngx_http_modsecurity_request_phase_failed"),
+        ("static ngx_uint_t", "ngx_http_modsecurity_rules_changed"),
+        ("static ngx_int_t", "ngx_http_modsecurity_intervention_rc"),
+        ("static ngx_int_t", "ngx_http_modsecurity_request_phases"),
         ("ngx_int_t", "ngx_http_modsecurity_access_handler"),
     ):
         helpers += "\n" + result + "\n" + function_definition(access, name) + "\n"
@@ -678,7 +769,7 @@ class RequestBodyRuntimeTests(unittest.TestCase):
                 self.case("redirect", parameter)
 
     def test_file_is_read_in_bounded_chunks(self):
-        for size in (0, 1, 32767, 32768, 32769, 65536, 3 * 32768 + 1):
+        for size in (0, 1, 65535, 65536, 65537, 131072, 3 * 65536 + 1):
             with self.subTest(size=size):
                 self.case("file", size)
 
@@ -686,6 +777,14 @@ class RequestBodyRuntimeTests(unittest.TestCase):
         for in_memory in (0, 1):
             with self.subTest(in_memory=in_memory):
                 self.case("no-body", in_memory)
+
+    def test_file_buffer_ranges_preserve_the_file_and_inspect_only_the_range(self):
+        for start_after_zero in (0, 1):
+            with self.subTest(start_after_zero=start_after_zero):
+                self.case("file-range", start_after_zero)
+
+    def test_spilled_file_prefix_precedes_the_remaining_memory_body(self):
+        self.case("file-tail")
 
     def test_file_errors_fail_closed(self):
         for failure in range(9):

@@ -38,7 +38,6 @@ static ngx_int_t ngx_http_modsecurity_resolv_header_last_modified(ngx_http_reque
 static ngx_int_t ngx_http_modsecurity_resolv_header_connection(ngx_http_request_t *r, ngx_str_t name, off_t offset);
 static ngx_int_t ngx_http_modsecurity_resolv_header_transfer_encoding(ngx_http_request_t *r, ngx_str_t name, off_t offset);
 static ngx_int_t ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, off_t offset);
-static ngx_uint_t ngx_http_modsecurity_cache_hit(ngx_http_request_t *r);
 
 ngx_http_modsecurity_header_out_t ngx_http_modsecurity_headers_out[] = {
 
@@ -729,7 +728,7 @@ ngx_http_modsecurity_location(ngx_http_request_t *r, ngx_str_t *value)
  * new upstream and BYPASS on a bypass.
  */
 
-static ngx_uint_t
+ngx_uint_t
 ngx_http_modsecurity_cache_hit(ngx_http_request_t *r)
 {
 #if (NGX_HTTP_CACHE)

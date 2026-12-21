@@ -139,10 +139,22 @@ typedef struct {
     /*
      * msc_process_response_body() ran: the response-body phase is a one-shot
      * finalize, so later body filter invocations for the same transaction
-     * (a subrequest sharing the pool, or nginx re-entering the filter chain
-     * after a finalize) must not append to or re-process it.
+     * must not append to or re-process it.  They come when a page sent by
+     * ngx_http_filter_finalize_request() could not be written at once, and
+     * the content handler goes on with the body of the response the page
+     * replaced.  The body filter drops that data (after an intervention,
+     * see intervention_page_sent): it comes after the end of the response,
+     * and no rule can see it.
      */
     unsigned response_body_processed:1;
+    /*
+     * After an intervention: the page that answers it (or a page that
+     * replaced it, such as a 412 for a failed If-Match) has gone to the
+     * next body filter with last_buf.  nginx sends no second response
+     * header for a request, so data that comes after it is past the end of
+     * the response, and the body filter drops it.
+     */
+    unsigned intervention_page_sent:1;
     /*
      * The transaction was started by ngx_http_modsecurity_precontent_handler()
      * because the access phase ended before the access phase handler ran
@@ -254,6 +266,7 @@ ngx_int_t ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *i
 ngx_int_t ngx_http_modsecurity_header_filter_init(void);
 ngx_int_t ngx_http_modsecurity_header_filter(ngx_http_request_t *r);
 ngx_int_t ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status);
+ngx_uint_t ngx_http_modsecurity_cache_hit(ngx_http_request_t *r);
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
 int ngx_http_modsecurity_store_ctx_header(ngx_http_request_t *r, ngx_str_t *name, ngx_str_t *value);
 #endif

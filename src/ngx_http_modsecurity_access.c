@@ -380,6 +380,7 @@ ngx_http_modsecurity_internal_error(ngx_http_request_t *r,
     ngx_http_modsecurity_ctx_t *ctx)
 {
     ctx->intervention_triggered = 1;
+    ctx->intervention_status = NGX_HTTP_INTERNAL_SERVER_ERROR;
 
     if (r->header_sent) {
         return NGX_ERROR;
@@ -487,6 +488,154 @@ ngx_http_modsecurity_intervention_rc(ngx_http_request_t *r,
 
 
 /*
+ * Drop the body of the request that nobody has read: nginx refused it
+ * (ngx_http_modsecurity_body_refused()), or this module ended the request
+ * before it read it.  See ngx_http_modsecurity_request_phases() and
+ * ngx_http_modsecurity_served_again().  Only while nobody has read the body
+ * or discards it: nginx discards it by content_length_n (the 413 of
+ * client_max_body_size on a recursive error_page pass), and a body already
+ * read keeps the length it was read with.
+ *
+ * As nginx does when it serves no error_page, no "100 Continue" is sent.
+ * The connection is not kept alive, and the lingering close reads and
+ * drops what the client still sends, instead of a reset over the unread
+ * body: this overrides nginx, which does not linger after a 400
+ * (ngx_http_special_response_handler()).  Over HTTP/2 its DATA frames are
+ * skipped, as ngx_http_discard_request_body() does.
+ */
+static void
+ngx_http_modsecurity_drop_unread_body(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx)
+{
+#if (NGX_HTTP_V2)
+    if (r->stream) {
+        r->stream->skip_data = 1;
+    }
+#endif
+
+    ctx->body_requested = 1;
+    r->expect_tested = 1;
+    r->keepalive = 0;
+    r->headers_in.content_length = NULL;
+    r->headers_in.content_length_n = -1;
+    r->headers_in.chunked = 0;
+    r->lingering_close = 1;
+}
+
+
+/*
+ * "modsecurity off" in this location itself, or in a location that
+ * encloses it, not only at the server or http level
+ */
+static ngx_uint_t
+ngx_http_modsecurity_off_in_location(ngx_http_modsecurity_conf_t *mcf)
+{
+    return mcf->enable == 0 && mcf->enable_in_location == 1;
+}
+
+
+/*
+ * nginx runs the phases again for a request that this module has ended
+ * (ctx->intervention_status > 0): through an error_page for the status, to
+ * a named location or a URI, or through a post_action, to a named location
+ * or a URI.  The request is then the one the module ended, and a content
+ * handler there (proxy_pass, fastcgi_pass, ...) would send it on.  This
+ * runs in every location the request gets to, with ModSecurity on or off
+ * there, from the access phase handler or its precontent phase fallback.
+ *
+ * Once the request has entered a named location (ctx->intervention_named,
+ * set in its rewrite phase, also when "rewrite ... last", "if" or try_files
+ * takes it on into another location), or in a post_action pass, it keeps
+ * its method, URI, headers and body: it is ended again with the same
+ * status, in every location but one that sets "modsecurity off" itself (or
+ * in a location that encloses it).  "modsecurity off" at the server or
+ * http level does not count: it is often the default, with "modsecurity
+ * on" only in the locations to protect, and the named location would then
+ * pass on what such a location ended.  A "return" in the named location
+ * still answers: it runs before the access phase.
+ *
+ * An error_page to a URI is how a custom error page is served, and nginx
+ * changes the method to GET and the URI to the page's there, but keeps the
+ * body: it is dropped in every location, whether read and inspected (a
+ * deny in phase 2 or 3) or not (phase 1).  A location that sends the
+ * request on to a named location from there (try_files) marks it as above.
+ *
+ * Returns NGX_DECLINED to go on, or the result of the access phase
+ * handler that ends the request.
+ */
+static ngx_int_t
+ngx_http_modsecurity_served_again(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_http_modsecurity_conf_t *mcf)
+{
+    ngx_uint_t  unread;
+
+    unread = !ctx->body_requested && r->request_body == NULL
+             && !r->discard_body
+             && (r->headers_in.content_length_n > 0
+                 || r->headers_in.chunked);
+
+    if (ctx->intervention_named || r->post_action) {
+
+        if (ngx_http_modsecurity_off_in_location(mcf)) {
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "ModSecurity: the request was ended before, "
+                           "\"modsecurity off\" in this location serves it");
+            return NGX_DECLINED;
+        }
+
+        if (unread) {
+            ngx_http_modsecurity_drop_unread_body(r, ctx);
+        }
+
+        /*
+         * nginx answers with its own page for the status, not an
+         * error_page: with recursive_error_pages, that would bring the
+         * request here again until nginx gave up with a 500.
+         */
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "ModSecurity: the request was ended with %i before, "
+                       "ending it again", ctx->intervention_status);
+
+        r->error_page = 1;
+
+        return ngx_http_modsecurity_access_intervention(r,
+                                                    ctx->intervention_status);
+    }
+
+    if (unread) {
+        ngx_http_modsecurity_drop_unread_body(r, ctx);
+
+    } else if (r->request_body != NULL && !r->reading_body
+               && (r->request_body->bufs != NULL
+                   || r->request_body->temp_file != NULL))
+    {
+        /*
+         * The body was read (and inspected, if the module is on in the
+         * location that ended the request).  It stays in the audit log;
+         * the error page does not get it, nor its length.  The temporary
+         * file, if any, is removed by the cleanup nginx registered for it.
+         * The Content-Length or Transfer-Encoding header line itself stays
+         * in r->headers_in.headers: fastcgi_pass, uwsgi_pass and scgi_pass
+         * pass it on as HTTP_CONTENT_LENGTH or HTTP_TRANSFER_ENCODING.
+         */
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "ModSecurity: the request was ended before, "
+                       "dropping its body for the error page");
+
+        r->request_body->bufs = NULL;
+        r->request_body->temp_file = NULL;
+        r->headers_in.content_length = NULL;
+        r->headers_in.content_length_n = 0;
+        r->headers_in.chunked = 0;
+    }
+
+    ngx_http_modsecurity_flush_body_variables(r);
+
+    return NGX_DECLINED;
+}
+
+
+/*
  * Runs the request phases, 1 and 2, of the transaction.  It is entered
  * again after an NGX_DONE, from the phase it returned it in: when the
  * request body arrives, ngx_http_modsecurity_request_read() resumes the
@@ -506,9 +655,24 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
     ngx_http_modsecurity_conf_t  *mcf;
 
     mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
-    if (mcf == NULL || mcf->enable != 1) {
-        dd("ModSecurity not enabled... returning");
+    if (mcf == NULL) {
         return NGX_DECLINED;
+    }
+
+    if (mcf->enable != 1) {
+        dd("ModSecurity not enabled... returning");
+
+        /* only an internal redirect brings a request ended before here */
+        if (!r->internal) {
+            return NGX_DECLINED;
+        }
+
+        ctx = ngx_http_modsecurity_get_module_ctx(r);
+        if (ctx == NULL || ctx->intervention_status <= 0) {
+            return NGX_DECLINED;
+        }
+
+        return ngx_http_modsecurity_served_again(r, ctx, mcf);
     }
 
     /*
@@ -938,20 +1102,16 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
          * it: nginx discards it by content_length_n (the 413 of
          * client_max_body_size on a recursive error_page pass), and a body
          * already read keeps the length it was read with.
-         *
-         * As nginx does when it serves no error_page, no "100 Continue" is
-         * sent.  The connection is not kept alive, and the lingering close
-         * reads and drops what the client still sends, instead of a reset
-         * over the unread body: this overrides nginx, which does not linger
-         * after a 400 (ngx_http_special_response_handler()).
          */
-        ctx->body_requested = 1;
-        r->expect_tested = 1;
-        r->keepalive = 0;
-        r->headers_in.content_length = NULL;
-        r->headers_in.content_length_n = -1;
-        r->headers_in.chunked = 0;
-        r->lingering_close = 1;
+        ngx_http_modsecurity_drop_unread_body(r, ctx);
+    }
+
+    if (ctx->intervention_status > 0) {
+        /* see ngx_http_modsecurity_served_again() */
+        rc = ngx_http_modsecurity_served_again(r, ctx, mcf);
+        if (rc != NGX_DECLINED) {
+            return rc;
+        }
     }
 
     if (ctx->request_body_error) {
@@ -972,8 +1132,9 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
     }
 
     /*
-     * The request is served again (error_page) after an intervention this
-     * module has raised: nothing more to inspect.
+     * The request is served again after an intervention this module has
+     * raised, and is not ended again (see above): an error_page to a URI.
+     * Nothing more to inspect.
      */
     if (ctx->intervention_triggered) {
         return NGX_DECLINED;
@@ -1245,6 +1406,40 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 }
 
 
+/*
+ * A named location starts with its rewrite phase, and its "rewrite ...
+ * last" or "if" can take the request into another location before the
+ * access phase, as try_files can after it: mark a request that this module
+ * has ended (ctx->intervention_status) when it enters a named location,
+ * with ModSecurity on or off there, so that it is ended again in every
+ * location it gets to but one with "modsecurity off" of its own.  See
+ * ngx_http_modsecurity_served_again().
+ */
+ngx_int_t
+ngx_http_modsecurity_rewrite_handler(ngx_http_request_t *r)
+{
+    ngx_http_core_loc_conf_t     *clcf;
+    ngx_http_modsecurity_ctx_t   *ctx;
+
+    if (r != r->main) {
+        return NGX_DECLINED;
+    }
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    if (!clcf->named) {
+        return NGX_DECLINED;
+    }
+
+    ctx = ngx_http_modsecurity_get_module_ctx(r);
+
+    if (ctx != NULL && ctx->intervention_status > 0) {
+        ctx->intervention_named = 1;
+    }
+
+    return NGX_DECLINED;
+}
+
+
 #if defined(nginx_version) && nginx_version >= 1013004
 
 /*
@@ -1283,17 +1478,30 @@ ngx_http_modsecurity_precontent_handler(ngx_http_request_t *r)
     if (ctx != NULL && !ctx->access_fallback) {
         mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
 
-        if (mcf == NULL || mcf->enable != 1
-            || !ngx_http_modsecurity_rules_changed(r, ctx, mcf))
+        if (ctx->intervention_status > 0) {
+            /*
+             * nginx runs the phases again for a request this module has
+             * ended, and the access phase may have ended before its
+             * handler ran: end the request again, or drop its body, as
+             * that handler would have, also where ModSecurity is off.
+             * When it did run, this does nothing more.
+             */
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "ModSecurity: the request was ended before, "
+                           "checking it in the precontent phase");
+
+        } else if (mcf == NULL || mcf->enable != 1
+                   || !ngx_http_modsecurity_rules_changed(r, ctx, mcf))
         {
             return NGX_DECLINED;
-        }
 
-        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                       "ModSecurity: the access phase ended before "
-                       "its handler ran after an internal redirect, "
-                       "inspecting the request with the rules of this "
-                       "location in the precontent phase");
+        } else {
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "ModSecurity: the access phase ended before "
+                           "its handler ran after an internal redirect, "
+                           "inspecting the request with the rules of this "
+                           "location in the precontent phase");
+        }
 
     } else if (ctx == NULL) {
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,

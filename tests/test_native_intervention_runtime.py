@@ -108,6 +108,7 @@ typedef struct {
     unsigned request_headers_processed:1;
     unsigned log_interventions_only:1;
     unsigned response_body_processed:1;
+    ngx_int_t intervention_status;
 } ngx_http_modsecurity_ctx_t;
 typedef struct { ngx_int_t use_error_log; } ngx_http_modsecurity_conf_t;
 struct ngx_http_request_s {
@@ -118,6 +119,7 @@ struct ngx_http_request_s {
     ngx_http_modsecurity_conf_t *conf;
     unsigned header_sent:1;
     unsigned error_page:1;
+    unsigned post_action:1;
     struct { ngx_list_t headers; ngx_table_elt_t *location; } headers_out;
 };
 
@@ -354,6 +356,8 @@ int main(int argc, char **argv)
         CHECK(free_calls == 1);
         /* an enforced status: nothing more to inspect on an error_page pass */
         CHECK(ctx.intervention_triggered && !request.error_page);
+        /* and the status to end the request with again */
+        CHECK(ctx.intervention_status == 403);
         UNCHANGED_RESPONSE();
     } else if (strcmp(name, "log-only") == 0) {
         /* a request line nginx rejected: logged, not enforced */
@@ -374,7 +378,25 @@ int main(int argc, char **argv)
         CHECK(status_calls == 1 && updated_status == 403 && early_log_calls == 0);
         CHECK(log_calls == 1 && error_calls == 0 && free_calls == 1);
         CHECK(!ctx.intervention_triggered && !request.error_page);
+        CHECK(ctx.intervention_status == 0);
         UNCHANGED_RESPONSE();
+    } else if (strcmp(name, "deny-post-action") == 0) {
+        /* the header sent is the one of the response before post_action */
+        request.header_sent = 1;
+        request.post_action = 1;
+        arm(403, NULL, message);
+        result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
+        CHECK(result == 403);
+        CHECK(status_calls == 1 && updated_status == 403);
+        CHECK(ctx.intervention_triggered && ctx.intervention_status == 403);
+        UNCHANGED_RESPONSE();
+    } else if (strcmp(name, "redirect-post-action") == 0) {
+        request.header_sent = 1;
+        request.post_action = 1;
+        arm(302, target, message);
+        result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
+        CHECK(result == 302 && ctx.intervention_redirect);
+        CHECK(ctx.intervention_triggered && ctx.intervention_status == 302);
     } else if (strcmp(name, "status-200") == 0) {
         arm(200, NULL, message);
         result = ngx_http_modsecurity_process_intervention(&transaction, &request, 1);
@@ -403,7 +425,10 @@ int main(int argc, char **argv)
             for (committed = 0; committed <= 1; ++committed) {
                 for (outputs = 0; outputs <= 1; ++outputs) {
                     reset_counters();
+                    ctx.intervention_triggered = 0;
+                    ctx.intervention_status = 0;
                     request.header_sent = committed;
+                    request.error_page = 0;
                     lib_return = invalid[i];
                     if (outputs) arm(302, target, message);
                     result = ngx_http_modsecurity_process_intervention(&transaction, &request, 1);
@@ -413,7 +438,19 @@ int main(int argc, char **argv)
                              "ModSecurity: invalid intervention result %d", invalid[i]);
                     CHECK(error_calls == 1 && strcmp(last_error, expected) == 0);
                     CHECK(log_calls == 0 && free_calls == 2 * outputs);
-                    NO_ACTION();
+                    /* a 500 is kept, and ends the transaction, as any status */
+                    UNCHANGED_RESPONSE();
+                    CHECK(early_log_calls == 0 && !ctx.logged);
+                    if (committed) {
+                        CHECK(status_calls == 0 && !request.error_page);
+                    } else {
+                        CHECK(status_calls == 1 && updated_status == 500);
+                        CHECK(ctx.intervention_triggered
+                              && ctx.intervention_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
+                        /* nginx's own 500, not an error_page, as for
+                         * ngx_http_modsecurity_redirect_failed() */
+                        CHECK(request.error_page);
+                    }
                 }
             }
         }
@@ -681,7 +718,8 @@ def case_test(name: str):
 
 
 for case in (
-    "no-intervention", "deny-precommit", "log-only", "deny-committed", "status-200",
+    "no-intervention", "deny-precommit", "log-only", "deny-committed",
+    "deny-post-action", "redirect-post-action", "status-200",
     "nondisruptive-result", "no-result-owned-outputs", "invalid-native-results",
     "redirect-owned", "redirect-status", "redirect-encoded-crlf",
     "redirect-actual-crlf", "redirect-actual-crlf-committed", "redirect-committed",

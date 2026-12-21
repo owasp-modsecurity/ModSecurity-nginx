@@ -117,6 +117,9 @@ static ngx_int_t
 ngx_http_modsecurity_body_internal_error(ngx_http_request_t *r,
     ngx_http_modsecurity_ctx_t *ctx)
 {
+    /* a post_action pass is ended again, see the header filter */
+    ctx->intervention_status = NGX_HTTP_INTERNAL_SERVER_ERROR;
+
     if (!r->header_sent) {
         r->error_page = 1;
         msc_update_status_code(ctx->modsec_transaction,
@@ -128,10 +131,69 @@ ngx_http_modsecurity_body_internal_error(ngx_http_request_t *r,
 }
 
 
+/*
+ * Drop the data of the buffers in a chain that must not reach the client,
+ * and let the pending part of the page sent before them go out.
+ */
+static ngx_int_t
+ngx_http_modsecurity_drop_body(ngx_http_request_t *r, ngx_chain_t *in)
+{
+    ngx_chain_t  *cl;
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "ModSecurity: dropping response body data");
+
+    for (cl = in; cl; cl = cl->next) {
+        cl->buf->pos = cl->buf->last;
+        cl->buf->file_pos = cl->buf->file_last;
+    }
+
+    /*
+     * Once the page has been sent, there is nothing to flush: a NULL
+     * chain would then reach the write filter with nothing in it, as
+     * the postpone filter, which would swallow it, runs before this one.
+     */
+    if (r->connection->buffered) {
+        return ngx_http_next_body_filter(r, NULL);
+    }
+
+    return NGX_OK;
+}
+
+/*
+ * This was the end of a 412 page that the not_modified filter sent in place
+ * of the response, through ngx_http_filter_finalize_request(), while the
+ * content handler still waits in ngx_http_send_header().  If the page could
+ * not be written at once, that call returns NGX_AGAIN, and the handler goes
+ * on with the body of the replaced response, which the body filter drops.
+ * Set r->header_only, as for HEAD, so that the handler stops there instead,
+ * without reading the file or the cached response.
+ *
+ * Only for the handlers that the header filter trusts to stop on
+ * r->header_only after a phase 3 intervention: the content phase handlers
+ * of nginx (no r->content_handler) and a cache hit.  Only once the next
+ * filters have taken the whole page: the gzip filter would skip the rest of
+ * it, but it does not compress a 412.
+ */
+static void
+ngx_http_modsecurity_header_only_after_page(ngx_http_request_t *r)
+{
+    if (r->filter_finalize
+        && r->headers_out.status == NGX_HTTP_PRECONDITION_FAILED
+        && (r->content_handler == NULL || ngx_http_modsecurity_cache_hit(r)))
+    {
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "ModSecurity: replaced response ended, header only");
+
+        r->header_only = 1;
+    }
+}
+
 ngx_int_t
 ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 {
-    ngx_chain_t *chain = in;
+    ngx_int_t rc;
+    ngx_chain_t *cl, *chain = in;
     ngx_http_modsecurity_ctx_t *ctx = NULL;
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     ngx_http_modsecurity_conf_t *mcf;
@@ -158,25 +220,53 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
          * or a redirect page: drop its body, and let the pending part of
          * the page be sent.
          */
-        for (chain = in; chain; chain = chain->next) {
-            chain->buf->pos = chain->buf->last;
-            chain->buf->file_pos = chain->buf->file_last;
+        return ngx_http_modsecurity_drop_body(r, in);
+    }
+
+    if (ctx->intervention_triggered) {
+        /*
+         * The page that answers the intervention is not inspected.  Once
+         * it has ended, the data that comes after it is past the end of the
+         * response: an error page with "=200", served by the static handler,
+         * can be replaced with a 412 page in the same way as the response
+         * below (response_body_processed).  Drop it.
+         */
+        if (ctx->intervention_page_sent) {
+            return ngx_http_modsecurity_drop_body(r, in);
         }
 
         /*
-         * Once the page has been sent, there is nothing to flush: a NULL
-         * chain would then reach the write filter with nothing in it, as
-         * the postpone filter, which would swallow it, runs before this one.
+         * In nginx only the main request sets last_buf (image_filter aside),
+         * at the end of the response; a subrequest ends with last_in_chain.
          */
-        if (r->connection->buffered) {
-            return ngx_http_next_body_filter(r, NULL);
+        for (cl = in; cl; cl = cl->next) {
+            if (cl->buf->last_buf) {
+                ctx->intervention_page_sent = 1;
+                break;
+            }
         }
 
-        return NGX_OK;
+        rc = ngx_http_next_body_filter(r, in);
+
+        if (ctx->intervention_page_sent) {
+            ngx_http_modsecurity_header_only_after_page(r);
+        }
+
+        return rc;
     }
 
-    if (ctx->intervention_triggered || ctx->response_body_processed) {
-        return ngx_http_next_body_filter(r, in);
+    if (ctx->response_body_processed) {
+        /*
+         * The response body phase has run: the response has ended, and
+         * data that comes after it cannot be inspected any more.
+         * nginx sends such data when a header filter that runs before this
+         * one has replaced the response with a page of its own (the
+         * not_modified filter answers a failed If-Match or
+         * If-Unmodified-Since with a 412), the page could not be written at
+         * once, and the content handler goes on with the body of the
+         * replaced response.  Drop it, as for response_replaced.
+         */
+        return ngx_http_modsecurity_drop_body(r, in);
     }
 
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
@@ -334,5 +424,11 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     }
 
 /* XXX: xflt_filter() -- return NGX_OK here */
-    return ngx_http_next_body_filter(r, in);
+    rc = ngx_http_next_body_filter(r, in);
+
+    if (is_request_processed) {
+        ngx_http_modsecurity_header_only_after_page(r);
+    }
+
+    return rc;
 }

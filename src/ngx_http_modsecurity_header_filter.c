@@ -38,7 +38,6 @@ static ngx_int_t ngx_http_modsecurity_resolv_header_last_modified(ngx_http_reque
 static ngx_int_t ngx_http_modsecurity_resolv_header_connection(ngx_http_request_t *r, ngx_str_t name, off_t offset);
 static ngx_int_t ngx_http_modsecurity_resolv_header_transfer_encoding(ngx_http_request_t *r, ngx_str_t name, off_t offset);
 static ngx_int_t ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, off_t offset);
-static ngx_uint_t ngx_http_modsecurity_cache_hit(ngx_http_request_t *r);
 
 ngx_http_modsecurity_header_out_t ngx_http_modsecurity_headers_out[] = {
 
@@ -729,7 +728,7 @@ ngx_http_modsecurity_location(ngx_http_request_t *r, ngx_str_t *value)
  * new upstream and BYPASS on a bypass.
  */
 
-static ngx_uint_t
+ngx_uint_t
 ngx_http_modsecurity_cache_hit(ngx_http_request_t *r)
 {
 #if (NGX_HTTP_CACHE)
@@ -1124,6 +1123,12 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         r->error_page = 1;
         msc_update_status_code(ctx->modsec_transaction,
                                NGX_HTTP_INTERNAL_SERVER_ERROR);
+        /*
+         * as ngx_http_modsecurity_internal_error() does on the access side:
+         * a post_action pass of this request is then ended again with the
+         * 500 (ngx_http_modsecurity_served_again())
+         */
+        ctx->intervention_status = NGX_HTTP_INTERNAL_SERVER_ERROR;
         ret = NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
     if (ret > 0) {

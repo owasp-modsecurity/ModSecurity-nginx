@@ -1107,8 +1107,6 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
     }
 
     if (ctx->intervention_status > 0) {
-        ngx_int_t  rc;
-
         /* see ngx_http_modsecurity_served_again() */
         rc = ngx_http_modsecurity_served_again(r, ctx, mcf);
         if (rc != NGX_DECLINED) {

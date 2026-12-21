@@ -17,9 +17,9 @@
 # Tests for ModSecurity-nginx connector (response data after the last
 # buffer): without If-Match, the phase 4 rule denies the responses that
 # modsecurity-response-body-after-last-buf.t replaces with a 412 page.  Each
-# denial comes after the response header has been sent, and nginx logs
-# "header already sent" at alert level, so the alerts check of this file is
-# a TODO; the other file keeps it.
+# denial comes after the response header has been sent; the module then stops
+# the response without a second status line, so nginx logs no "header already
+# sent" alert, and the alerts check of this file is on.
 
 ###############################################################################
 
@@ -102,10 +102,6 @@ mkdir($t->testdir() . '/files');
 $t->write_file('files/SECRET.sql', '');
 
 $t->run()->plan(4);
-
-# every phase 4 denial after the header leaves a "header already sent" alert
-
-$t->todo_alerts();
 
 ###############################################################################
 

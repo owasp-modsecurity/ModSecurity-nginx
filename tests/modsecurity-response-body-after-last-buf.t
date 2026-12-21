@@ -19,8 +19,7 @@
 # the page cannot be written at once, and the content handler goes on with
 # the body of the replaced response; the rules never see that body, and it
 # must not follow the page).  The phase 4 denials of these responses are in
-# modsecurity-response-body-after-last-buf-deny.t: they leave a "header
-# already sent" alert, and this file checks that there is none.
+# modsecurity-response-body-after-last-buf-deny.t.
 
 ###############################################################################
 

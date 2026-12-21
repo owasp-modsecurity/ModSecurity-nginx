@@ -1,0 +1,61 @@
+# Valgrind memcheck/helgrind soak image for the ModSecurity-nginx connector.
+#
+# Kept separate from the main Dockerfile so the production-shaped build image
+# stays untouched; this just layers valgrind + curl + tools/soak.sh on top.
+#
+# Build (base image first, then this one):
+#   docker build -t modsec-nginx-test .
+#   docker build -f Dockerfile.fuzz -t modsec-nginx-soak .
+#
+# Run:
+#   docker run --rm --cap-add=SYS_PTRACE modsec-nginx-soak /usr/local/nginx/sbin/nginx 60 4
+#   docker run --rm -e USE_VALGRIND=1 --cap-add=SYS_PTRACE modsec-nginx-soak \
+#       /usr/local/nginx/sbin/nginx 120 8
+#   docker run --rm -e USE_HELGRIND=1 --cap-add=SYS_PTRACE modsec-nginx-soak \
+#       /usr/local/nginx/sbin/nginx 120 8
+#
+# See tools/soak.sh for what the soak actually does.
+
+ARG BASE_IMAGE=modsec-nginx-test
+
+# libmodsecurity JIT-compiles every regex with pcre2, and pcre2's JIT uses
+# vectorised loads that run up to 15 bytes past the end of the subject
+# buffer. That is safe by design, but memcheck reports every one as an
+# invalid read / uninitialised conditional in anonymous JIT code, which no
+# suppression can match (JIT frames carry neither a symbol nor an object):
+# ~200 bogus errors per worker that drown out anything real. The soak
+# image therefore shadows the system libpcre2-8 with a JIT-less build.
+FROM debian:bookworm-slim AS pcre2-nojit
+ARG PCRE2_VERSION=10.42
+ARG PCRE2_SHA256=c33b418e3b936ee3153de2c61cc638e7e4fe3156022a5c77d0711bcbb9d64f1f
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+RUN curl -fsSL --proto '=https' --proto-redir '=https' -o pcre2.tar.gz "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-${PCRE2_VERSION}/pcre2-${PCRE2_VERSION}.tar.gz" && \
+    echo "${PCRE2_SHA256}  pcre2.tar.gz" | sha256sum -c - && \
+    tar -xzf pcre2.tar.gz && \
+    cd "pcre2-${PCRE2_VERSION}" && \
+    ./configure --disable-jit --prefix=/usr/local >/dev/null && \
+    make -j"$(nproc)" >/dev/null && \
+    make install >/dev/null
+
+FROM ${BASE_IMAGE}
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends valgrind curl && \
+    rm -rf /var/lib/apt/lists/*
+
+# /usr/local/lib precedes the distro library dir in ld.so.conf, so this
+# build is the one nginx + libmodsecurity pick up at run time.
+COPY --from=pcre2-nojit /usr/local/lib/libpcre2-8.so.0* /usr/local/lib/
+RUN ldconfig
+
+COPY tools/soak.sh tools/valgrind.suppress /opt/soak/
+
+# soak.sh runs nginx under its own prefix on an unprivileged port
+RUN useradd --system --create-home --shell /usr/sbin/nologin soak
+USER soak
+
+ENTRYPOINT ["/opt/soak/soak.sh"]
+CMD ["/usr/local/nginx/sbin/nginx"]

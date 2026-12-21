@@ -472,6 +472,84 @@ ngx_http_modsecurity_cleanup(void *data)
 }
 
 
+/*
+ * Evaluates modsecurity_transaction_id.  A request has one set of numbered
+ * regex captures ($1, $2, ...), left by the regexes run before ModSecurity
+ * starts the transaction (location, server_name, "if" or "rewrite"); that
+ * happens in the access phase, or in the precontent fallback.  A variable
+ * in the id that runs a regex of its own (a "map" with regex keys, for
+ * instance) stores its match in the same set, so a $1 read later by
+ * proxy_pass, alias, proxy_set_header and others would return the map's
+ * capture.  The captures are saved before the id is evaluated and
+ * restored afterwards.  Named captures of the map are variables and are not
+ * affected.
+ */
+static ngx_int_t
+ngx_http_modsecurity_transaction_id(ngx_http_request_t *r,
+    ngx_http_complex_value_t *id, ngx_str_t *value)
+{
+#if (NGX_PCRE)
+    int                        *captures;
+    u_char                     *captures_data;
+    ngx_int_t                   rc;
+    ngx_uint_t                  ncaptures;
+#if defined(nginx_version) && nginx_version >= 1015008
+    ngx_uint_t                  realloc_captures;
+#endif
+    ngx_http_core_main_conf_t  *cmcf;
+
+    captures = r->captures;
+    captures_data = r->captures_data;
+    ncaptures = r->ncaptures;
+#if defined(nginx_version) && nginx_version >= 1015008
+    realloc_captures = r->realloc_captures;
+#endif
+
+    /*
+     * A regex writes its offsets into the vector r->captures points to, in
+     * place, so the vector is copied, not only the pointer.  Without
+     * captures (ncaptures 0, for instance on a new request after a regex
+     * location with groups that did not match) there is nothing in it to
+     * keep, and nothing is copied.  The copy has the full size nginx
+     * allocates (cmcf->ncaptures, see ngx_http_regex_exec()), as it becomes
+     * the request's vector and later regexes write into it.
+     *
+     * Setting r->realloc_captures, as nginx does for cloned subrequests,
+     * would avoid the copy, but a regex that then does not match leaves no
+     * captures for a $1 later in the id (and before nginx 1.31.3, 0cca8e055,
+     * backported to 1.30.4, a stale r->ncaptures over an uninitialized
+     * vector), while nginx itself keeps the request's.  The flag (nginx
+     * 1.15.8 and later) is restored all the same: a cloned subrequest may
+     * share the vector and have set it, and a regex in the id clears it when
+     * it allocates a vector of its own.
+     */
+    if (captures != NULL && ncaptures > 0) {
+        cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+
+        captures = ngx_palloc(r->pool, cmcf->ncaptures * sizeof(int));
+        if (captures == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_memcpy(captures, r->captures, ncaptures * sizeof(int));
+    }
+
+    rc = ngx_http_complex_value(r, id, value);
+
+    r->captures = captures;
+    r->captures_data = captures_data;
+    r->ncaptures = ncaptures;
+#if defined(nginx_version) && nginx_version >= 1015008
+    r->realloc_captures = realloc_captures ? 1 : 0;
+#endif
+
+    return rc;
+#else
+    return ngx_http_complex_value(r, id, value);
+#endif
+}
+
+
 ngx_http_modsecurity_ctx_t *
 ngx_http_modsecurity_create_ctx(ngx_http_request_t *r)
 {
@@ -514,7 +592,9 @@ ngx_http_modsecurity_create_ctx(ngx_http_request_t *r)
     dd("creating transaction with the following rules: '%p' -- ms: '%p'", mcf->rules_set, mmcf->modsec);
 
     if (mcf->transaction_id) {
-        if (ngx_http_complex_value(r, mcf->transaction_id, &s) != NGX_OK) {
+        if (ngx_http_modsecurity_transaction_id(r, mcf->transaction_id, &s)
+            != NGX_OK)
+        {
             return NULL;
         }
 

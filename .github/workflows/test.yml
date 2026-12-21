@@ -390,7 +390,7 @@ jobs:
       # the module is built and tested against, instead of building
       # libModSecurity from source in every job. Raise it after each
       # libModSecurity v3 release; the Linux jobs build v3/master.
-      LIBMODSECURITY_VERSION: v3.0.19
+      LIBMODSECURITY_VERSION: v3.0.18
       # Options for the OpenSSL that nginx builds (--with-openssl-opt); part of
       # the OpenSSL build cache key. no-tests skips OpenSSL's own test programs
       # and no-makedepend its dependency scan, as nginx's misc/GNUmakefile does.

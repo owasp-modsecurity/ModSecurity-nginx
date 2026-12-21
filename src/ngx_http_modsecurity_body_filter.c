@@ -117,6 +117,9 @@ static ngx_int_t
 ngx_http_modsecurity_body_internal_error(ngx_http_request_t *r,
     ngx_http_modsecurity_ctx_t *ctx)
 {
+    /* a post_action pass is ended again, see the header filter */
+    ctx->intervention_status = NGX_HTTP_INTERNAL_SERVER_ERROR;
+
     if (!r->header_sent) {
         r->error_page = 1;
         msc_update_status_code(ctx->modsec_transaction,

@@ -1123,6 +1123,12 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         r->error_page = 1;
         msc_update_status_code(ctx->modsec_transaction,
                                NGX_HTTP_INTERNAL_SERVER_ERROR);
+        /*
+         * as ngx_http_modsecurity_internal_error() does on the access side:
+         * a post_action pass of this request is then ended again with the
+         * 500 (ngx_http_modsecurity_served_again())
+         */
+        ctx->intervention_status = NGX_HTTP_INTERNAL_SERVER_ERROR;
         ret = NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
     if (ret > 0) {

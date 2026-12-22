@@ -53,6 +53,7 @@ typedef intptr_t ngx_int_t;
 typedef uintptr_t ngx_uint_t;
 typedef struct { size_t len; u_char *data; } ngx_str_t;
 typedef struct { int unused; } ngx_log_t;
+typedef struct { int unused; } ngx_open_file_t;
 typedef struct { int unused; } ngx_pool_t;
 typedef struct { int unused; } Transaction;
 typedef struct {
@@ -109,6 +110,7 @@ static ngx_http_request_t *active_request;
 static int log_result = 1, log_calls, log_reenter, error_calls, failure_messages;
 static int body_calls, body_reenter, body_log_calls, rule_messages, not_applied_messages;
 static int intervention_status, update_calls, updated_status;
+static int event_calls, event_valid;
 static const char *intervention_url;
 static ngx_int_t nested_log_result = 12345;
 
@@ -141,6 +143,18 @@ ngx_log_error(ngx_uint_t level, ngx_log_t *log, int err, const char *fmt, ...)
     {
         ++failure_messages;
     }
+}
+
+static void
+ngx_http_modsecurity_phase4_event(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, const ModSecurityIntervention *intervention,
+    ngx_int_t status)
+{
+    (void) r; (void) ctx;
+    ++event_calls;
+    event_valid = status == 0 && intervention->status == intervention_status
+        && (intervention->url != NULL) == (intervention_url != NULL)
+        && intervention->log != NULL;
 }
 
 static void *ngx_list_push(ngx_list_t *list) { (void) list; return &pushed_header; }
@@ -360,6 +374,8 @@ run_late_body(const char *scenario, int parameter)
     CHECK(update_calls == 0 && request.headers_out.location == NULL);
     CHECK(rule_messages == (intervention_status != 0 && ctx.use_error_log));
     CHECK(not_applied_messages == (intervention_status != 0));
+    /* the phase 4 event does not depend on modsecurity_use_error_log */
+    CHECK(event_calls == (intervention_status != 0) && event_valid == event_calls);
     CHECK(pcre_restored() == 0);
     /* a repeated call runs neither phase again */
     CHECK(ngx_http_modsecurity_log_handler(&request) == result);
@@ -439,6 +455,8 @@ run_intervention(const char *scenario, int parameter)
     CHECK(result == (parameter == 1 ? NGX_OK : NGX_ERROR));
     CHECK(log_calls == 1 && ctx.logged && (ctx.native_logging_failed != 0) == (parameter != 1));
     CHECK(failure_messages == (parameter != 1));
+    /* the response body phase has not run: these are not phase 4 rules */
+    CHECK(event_calls == 0);
     return pcre_restored();
 }
 

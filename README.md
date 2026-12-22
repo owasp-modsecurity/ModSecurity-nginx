@@ -59,7 +59,7 @@ Further information about building nginx third-party modules is available [here]
 # Usage
 
 ModSecurity for nginx extends your nginx configuration directives.
-It adds eight new directives and they are:
+It adds nine new directives and they are:
 
 modsecurity
 -----------
@@ -497,6 +497,42 @@ response. All modes have in common:
 - If the response was cut short, because the client or the proxied server
   closed the connection, phase 4 runs when the request is logged, and its
   interventions are only logged.
+
+modsecurity_phase4_log
+----------------------
+**syntax:** *modsecurity_phase4_log file | off*
+
+**context:** *http, server, location*
+
+**default:** *off*
+
+Writes a line of JSON to the file for every phase 4 (`RESPONSE_BODY`) rule
+that denies or redirects a response, with what became of the response:
+
+```json
+{"time":"2026-12-22T08:32:30+00:00","client":"192.0.2.1","method":"GET","uri":"/report","status":200,"result":"logged","action":"deny","rule_status":403,"rule_id":"1234"}
+```
+
+- `uri`: the path of the request as the client sent it, without the
+  arguments. Bytes that are not ASCII are percent-encoded.
+- `status`: the status the client got.
+- `result`: `aborted` if the response was ended where it was, `logged` if the
+  client got the rest of it or it had already ended (see
+  `modsecurity_phase4_mode`), and `replaced` if the client got the status or
+  the redirect of the rule instead of the response.
+- `action`, `rule_status`: what the rule asked for, `deny` or `redirect`, and
+  its status.
+- `rule_id`: the ID of the rule. It is empty if it cannot be told for sure,
+  because the part of the response that the rule matched looks like an ID.
+
+The line has no part of the response body; the audit log has the details. It
+does not depend on `modsecurity_use_error_log`. `SecResponseBodyLimitAction
+Reject` is not a rule and has no line.
+
+As with nginx's own logs, a relative name starts at the prefix of nginx, and
+nginx opens the file again on the `USR1` signal, for log rotation. The name
+cannot contain variables. If a line cannot be written, the error log says so,
+and the response is not affected.
 
 ## Compressed responses
 

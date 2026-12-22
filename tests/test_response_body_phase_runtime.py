@@ -49,6 +49,7 @@ typedef struct { int unused; } Transaction;
 typedef struct { int unused; } ModSecurityIntervention;
 typedef struct { ngx_log_t *log; unsigned buffered; } ngx_connection_t;
 typedef struct { unsigned cacheable:1; } ngx_http_upstream_t;
+typedef struct { int unused; } ngx_open_file_t;
 typedef struct ngx_http_request_s ngx_http_request_t;
 typedef struct {
     u_char *pos, *last;

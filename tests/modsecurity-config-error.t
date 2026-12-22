@@ -27,7 +27,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(13);
+my $t = Test::Nginx->new()->has(qw/http/)->plan(17);
 
 $t->write_file('error.log', '');
 
@@ -162,6 +162,53 @@ http {
 
 EOF
 
+$t->write_file_expand('bad-phase4-log.conf', <<'EOF');
+
+%%TEST_GLOBALS%%
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen       127.0.0.1:%%PORT_8080%%;
+        server_name  localhost;
+
+        location / {
+            modsecurity on;
+            modsecurity_phase4_log %%TESTDIR%%/missing/events.json;
+        }
+    }
+}
+
+EOF
+
+$t->write_file_expand('dup-phase4-log.conf', <<'EOF');
+
+%%TEST_GLOBALS%%
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen       127.0.0.1:%%PORT_8080%%;
+        server_name  localhost;
+
+        location / {
+            modsecurity on;
+            modsecurity_phase4_log off;
+            modsecurity_phase4_log %%TESTDIR%%/events.json;
+        }
+    }
+}
+
+EOF
+
 ###############################################################################
 
 # Run "nginx -t" on one of the configurations above, the way Test::Nginx's own
@@ -222,5 +269,15 @@ like($out, qr/invalid value "on" in \S*bad-phase4-mode\.conf:\d+$/m,
 isnt($rc, 0, 'duplicate modsecurity_phase4_mode rejected');
 like($out, qr/"modsecurity_phase4_mode" directive is duplicate in \S*dup-phase4-mode\.conf:\d+$/m,
 	'duplicate modsecurity_phase4_mode error message');
+
+($rc, $out) = nginx_t($t, 'bad-phase4-log.conf');
+isnt($rc, 0, 'modsecurity_phase4_log that cannot be opened rejected');
+like($out, qr/open\(\) "\S*missing\/events\.json" failed|CreateFile\(\) "\S*missing\/events\.json" failed/,
+	'modsecurity_phase4_log that cannot be opened error message');
+
+($rc, $out) = nginx_t($t, 'dup-phase4-log.conf');
+isnt($rc, 0, 'duplicate modsecurity_phase4_log rejected');
+like($out, qr/"modsecurity_phase4_log" directive is duplicate in \S*dup-phase4-log\.conf:\d+$/m,
+	'duplicate modsecurity_phase4_log error message');
 
 ###############################################################################

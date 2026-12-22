@@ -263,6 +263,18 @@ static ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
     }
     return NGX_OK;
 }
+static int event_calls;
+static ngx_int_t event_status;
+/* it gets the intervention before its strings are freed */
+static void ngx_http_modsecurity_phase4_event(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, const ModSecurityIntervention *intervention,
+    ngx_int_t status)
+{
+    if (ctx != r->ctx || !ctx->response_body_processed) abort();
+    if (!intervention->disruptive || free_calls != 0) abort();
+    ++event_calls;
+    event_status = status;
+}
 static void ngx_http_modsecurity_cleanup(void *data) { (void) data; }
 #if MODSECURITY_SANITY_CHECKS
 static int sanity_calls;
@@ -287,7 +299,7 @@ static void reset_counters(void)
 {
     native_calls = 0; native_initialized = 0; status_calls = 0; updated_status = 0;
     alloc_calls = 0; push_calls = 0; clear_calls = 0; log_calls = 0; error_calls = 0;
-    early_log_calls = 0; free_calls = 0;
+    early_log_calls = 0; free_calls = 0; event_calls = 0;
     last_log[0] = '\0'; last_error[0] = '\0';
 }
 
@@ -389,6 +401,7 @@ int main(int argc, char **argv)
             CHECK(strstr(last_error, "(not enforced: the response header has already been sent)") != NULL);
             CHECK(!ctx.intervention_triggered && ctx.intervention_status == 0);
             CHECK(!ctx.intervention_redirect && !request.error_page);
+            CHECK(event_calls == 1 && event_status == 0);
             NO_ACTION();
         }
         reset_counters();
@@ -396,7 +409,16 @@ int main(int argc, char **argv)
         arm(403, NULL, message);
         result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
         CHECK(result == 0 && log_calls == 0 && error_calls == 0 && free_calls == 1);
+        CHECK(event_calls == 1);
         NO_ACTION();
+        /* no intervention, or one that is not disruptive: no event */
+        reset_counters();
+        result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
+        CHECK(result == 0 && event_calls == 0);
+        arm(403, NULL, message);
+        lib_disruptive = 0;
+        result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
+        CHECK(result == 0 && event_calls == 0);
     } else if (strcmp(name, "phase4-safe-enforced") == 0) {
         /* everything else is enforced in "safe" as well */
         conf.phase4_mode = NGX_HTTP_MODSECURITY_PHASE4_SAFE;
@@ -405,24 +427,29 @@ int main(int argc, char **argv)
         arm(403, NULL, message);
         result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
         CHECK(result == NGX_ERROR && log_calls == 1 && error_calls == 0);
+        CHECK(event_calls == 0);
         /* no valid result */
         ctx.response_body_processed = 1;
         lib_return = -1;
         result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
-        CHECK(result == NGX_ERROR && error_calls == 1);
+        CHECK(result == NGX_ERROR && error_calls == 1 && event_calls == 0);
         lib_return = NO_OVERRIDE;
         /* the pass of a post_action */
+        reset_counters();
         request.post_action = 1;
         arm(403, NULL, message);
         result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
         CHECK(result == 403 && ctx.intervention_triggered);
+        CHECK(event_calls == 1 && event_status == 403);
         /* the header has not been sent yet */
+        reset_counters();
         ctx.intervention_triggered = 0;
         request.post_action = 0;
         request.header_sent = 0;
         arm(403, NULL, message);
         result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
         CHECK(result == 403 && ctx.intervention_triggered && ctx.intervention_status == 403);
+        CHECK(event_calls == 1 && event_status == 403);
     } else if (strcmp(name, "phase4-off-strict") == 0) {
         const ngx_uint_t modes[] = {NGX_HTTP_MODSECURITY_PHASE4_OFF, NGX_HTTP_MODSECURITY_PHASE4_STRICT};
         size_t i;
@@ -435,6 +462,7 @@ int main(int argc, char **argv)
             result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
             CHECK(result == NGX_ERROR && log_calls == 1 && error_calls == 0);
             CHECK(status_calls == 1 && updated_status == 403);
+            CHECK(event_calls == 1 && event_status == NGX_ERROR);
         }
     } else if (strcmp(name, "deny-committed") == 0) {
         request.header_sent = 1;

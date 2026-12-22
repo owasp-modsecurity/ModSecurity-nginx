@@ -483,6 +483,10 @@ done:
         ctx->intervention_status = status;
     }
 
+    if (rc == 1 && intervention.disruptive && ctx->response_body_processed) {
+        ngx_http_modsecurity_phase4_event(r, ctx, &intervention, status);
+    }
+
     /*
      * libModSecurity hands out strdup() copies of "url" and "log": the
      * caller frees them, whatever the result.  Nothing above keeps a
@@ -874,6 +878,33 @@ static ngx_conf_enum_t ngx_http_modsecurity_phase4_mode[] = {
 };
 
 
+static char *
+ngx_http_modsecurity_set_phase4_log(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_str_t                    *value;
+    ngx_http_modsecurity_conf_t  *mcf = conf;
+
+    if (mcf->phase4_log != NGX_CONF_UNSET_PTR) {
+        return "is duplicate";
+    }
+
+    value = cf->args->elts;
+
+    if (ngx_strcmp(value[1].data, "off") == 0) {
+        mcf->phase4_log = NULL;
+        return NGX_CONF_OK;
+    }
+
+    mcf->phase4_log = ngx_conf_open_file(cf->cycle, &value[1]);
+    if (mcf->phase4_log == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    return NGX_CONF_OK;
+}
+
+
 static ngx_command_t ngx_http_modsecurity_commands[] =  {
   {
     ngx_string("modsecurity"),
@@ -938,6 +969,14 @@ static ngx_command_t ngx_http_modsecurity_commands[] =  {
     NGX_HTTP_LOC_CONF_OFFSET,
     offsetof(ngx_http_modsecurity_conf_t, phase4_mode),
     &ngx_http_modsecurity_phase4_mode
+  },
+  {
+    ngx_string("modsecurity_phase4_log"),
+    NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
+    ngx_http_modsecurity_set_phase4_log,
+    NGX_HTTP_LOC_CONF_OFFSET,
+    0,
+    NULL
   },
   ngx_null_command
 };
@@ -1256,6 +1295,7 @@ ngx_http_modsecurity_create_conf(ngx_conf_t *cf)
     conf->use_error_log = NGX_CONF_UNSET;
     conf->early_hints = NGX_CONF_UNSET_UINT;
     conf->phase4_mode = NGX_CONF_UNSET_UINT;
+    conf->phase4_log = NGX_CONF_UNSET_PTR;
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     conf->sanity_checks_enabled = NGX_CONF_UNSET;
 #endif
@@ -1357,6 +1397,7 @@ ngx_http_modsecurity_merge_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(c->use_error_log, p->use_error_log, 1);
     ngx_conf_merge_uint_value(c->phase4_mode, p->phase4_mode,
                               NGX_HTTP_MODSECURITY_PHASE4_OFF);
+    ngx_conf_merge_ptr_value(c->phase4_log, p->phase4_log, NULL);
 
     /*
      * the http{} level is never merged itself: an unset value there is the

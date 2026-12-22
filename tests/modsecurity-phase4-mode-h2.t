@@ -70,6 +70,7 @@ http {
 
         modsecurity on;
         modsecurity_rules_file %%TESTDIR%%/rules.conf;
+        modsecurity_phase4_log events.json;
 
         location / {
             proxy_pass http://127.0.0.1:8081/;
@@ -119,7 +120,7 @@ $t->write_file('deny.txt', ('x' x $size) . 'LEAK');
 $t->write_file('redirect.txt', ('x' x $size) . 'MOVE');
 $t->write_file('small.txt', 'SEE-THIS');
 
-$t->run()->plan(19);
+$t->run()->plan(20);
 
 ###############################################################################
 
@@ -164,6 +165,13 @@ like($t->read_file('error.log'),
 	'safe - logged');
 unlike($t->read_file('error.log'),
 	qr/header already sent|not enforced.*GET \/(?!safe)/, 'error log');
+
+# modsecurity_phase4_log: a line for each rule, none for the limit
+
+is(join(' ', sort $t->read_file('events.json')
+	=~ /"uri":"([^"]+)","status":(\d+),"result":"(\w+)"/g),
+	'/deny.txt /redirect.txt /safe/deny.txt 200 200 200 aborted aborted logged',
+	'phase 4 log');
 
 ###############################################################################
 

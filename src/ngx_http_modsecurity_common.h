@@ -97,6 +97,14 @@ typedef struct {
      */
     ngx_int_t intervention_status;
 
+    /*
+     * For the phase 4 event log, recorded by the header filter, as a later
+     * post_action can change both: modsecurity_phase4_log of the location
+     * that sent the response, and the status the client got.
+     */
+    ngx_open_file_t *phase4_log;
+    ngx_uint_t response_status;
+
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     /*
      * Should be filled with the headers that were sent to ModSecurity.
@@ -254,6 +262,8 @@ typedef struct {
 
     /* modsecurity_phase4_mode: NGX_HTTP_MODSECURITY_PHASE4_* */
     ngx_uint_t                 phase4_mode;
+    /* modsecurity_phase4_log: NULL for "off" */
+    ngx_open_file_t           *phase4_log;
 } ngx_http_modsecurity_conf_t;
 
 
@@ -305,6 +315,9 @@ int ngx_http_modsecurity_store_ctx_header(ngx_http_request_t *r, ngx_str_t *name
 
 /* ngx_http_modsecurity_log.c */
 void ngx_http_modsecurity_log(void *log, const void* data);
+void ngx_http_modsecurity_phase4_event(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, const ModSecurityIntervention *intervention,
+    ngx_int_t status);
 ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r);
 
 /* ngx_http_modsecurity_access.c */

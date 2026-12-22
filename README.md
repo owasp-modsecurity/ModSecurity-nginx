@@ -94,24 +94,19 @@ While ModSecurity is on for a request, the connector reads the request body in
 the access phase, also with `SecRequestBodyAccess Off`. nginx hands a body that
 has been read on to the subrequests. When nginx serves a page itself and the
 request for it has a body, the backend of an SSI include, `add_before_body` or
-`add_after_body` therefore gets that body too, which it does not get with
-`modsecurity off`. (For a page from `proxy_pass`, nginx passes the body on
-either way.) To keep the body from the backend, use this in the location of the
-included content:
+`add_after_body` therefore gets that body too. With `modsecurity off`, it gets
+the body only if something else has read it, such as `mirror`, or `proxy_pass`
+for the page. To keep the body from that backend, set an empty one in the
+location of the included content:
 
 ```nginx
 location /include/ {
-    proxy_pass_request_body off;
-    proxy_set_header Content-Length "";
+    proxy_set_body "";
     proxy_pass http://backend;
 }
 ```
 
-Both directives are needed: without the second one, the backend waits for a
-body that never comes. As always in nginx, a `proxy_set_header` in the location
-replaces all those inherited from the server and http levels, so repeat the ones
-you need. A request that a client sends to this location directly loses its body
-as well.
+A request that a client sends to this location directly loses its body as well.
 
 ModSecurity inspects the request (phases 1 and 2) in the access phase of nginx, after `limit_req` and `limit_conn`.
 With `satisfy any`, an access module whose handler runs before the connector's can admit the client and end the access phase first; an access module loaded with `load_module` usually does, whatever the order of the `load_module` lines.

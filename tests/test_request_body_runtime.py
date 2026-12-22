@@ -101,17 +101,22 @@ typedef struct {
     unsigned request_body_processed:1;
     unsigned logged:1, intervention_redirect:1, request_headers_processed:1;
     unsigned log_interventions_only:1, access_fallback:1;
+    unsigned intervention_named:1;
     void *rules_origin;
+    ngx_int_t intervention_status;
 } ngx_http_modsecurity_ctx_t;
 
-typedef struct { int enable; void *rules_origin; } ngx_http_modsecurity_conf_t;
+typedef struct {
+    int enable, enable_in_location; void *rules_origin;
+} ngx_http_modsecurity_conf_t;
 typedef struct { int satisfy; } ngx_http_core_loc_conf_t;
 
 struct ngx_http_request_s {
     ngx_pool_t *pool; ngx_connection_t *connection; ngx_http_request_t *main;
-    int count, http_version, header_sent, error_page;
+    int count, http_version, http_major, http_minor, header_sent, error_page;
     int post_action, internal, discard_body, expect_tested, keepalive;
     int lingering_close, filter_finalize;
+    int reading_body;
     ngx_uint_t method;
     u_char *request_start, *request_end, *method_end;
     ngx_str_t request_line;
@@ -150,6 +155,9 @@ enum { ngx_http_modsecurity_module = 1, ngx_http_core_module = 2 };
 #define NGX_LOG_WARN 5
 #define NGX_LOG_ALERT 2
 #define NGX_LOG_INFO 7
+#define NGX_LOG_DEBUG_HTTP 0x100
+#define ngx_log_debug0(level, log, err, fmt) ((void) (log))
+#define ngx_log_debug1(level, log, err, fmt, arg) ((void) (log))
 #define ngx_read_file_n "pread()"
 #define ngx_min(a, b) ((a) < (b) ? (a) : (b))
 #define ngx_memzero(buf, n) (void) memset(buf, 0, n)
@@ -205,6 +213,7 @@ static int fd_info_calls, fd_info_fails, not_regular, shrink_after_final_read;
 static int read_calls, fail_read_at, short_read_at, final_read_completed;
 static size_t largest_read;
 static int alloc_calls, fail_alloc, freed, error_logs;
+static int flushed_variables;
 
 static ngx_http_modsecurity_ctx_t context;
 static Transaction transaction;
@@ -216,6 +225,10 @@ static void ngx_log_error(int level, void *log, int err, const char *fmt, ...)
 }
 
 static void ngx_http_core_run_phases(ngx_http_request_t *r) { (void) r; }
+static void ngx_http_modsecurity_flush_body_variables(ngx_http_request_t *r)
+{
+    (void) r; ++flushed_variables;
+}
 static ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
 {
     (void) r; return NGX_OK;
@@ -332,6 +345,10 @@ static int ngx_http_modsecurity_process_intervention(Transaction *t,
     if (p2_calls > 0) ++interventions_after_p2;
     else if (append_calls > 0 && status > 0) ++interventions_before_p2;
     pending_status = 0;
+    if (status > 0) {
+        r->ctx->intervention_triggered = 1;
+        r->ctx->intervention_status = status;
+    }
     return status;
 }
 
@@ -388,7 +405,7 @@ enum { MEMORY, FILE_BODY, NO_BODY };
 
 static ngx_pool_t pool;
 static ngx_connection_t connection;
-static ngx_http_modsecurity_conf_t conf = {1, NULL};
+static ngx_http_modsecurity_conf_t conf = {1, 0, NULL};
 static ngx_http_core_loc_conf_t core = {NGX_HTTP_SATISFY_ALL};
 static ngx_http_request_body_t body;
 static ngx_temp_file_t temp_file;
@@ -459,31 +476,29 @@ static void inspected(ngx_int_t rc, ngx_int_t expected)
     CHECK(p2_calls == 1 && context.request_body_processed);
     CHECK(!context.request_body_error);
     CHECK(interventions_before_p2 == 0 && interventions_after_p2 == 1);
-    CHECK(run() == NGX_DECLINED && p2_calls == 1);
+    CHECK(context.intervention_status ==
+          (expected == NGX_DECLINED ? 0
+           : expected == NGX_DONE ? finalized_status : expected));
 }
 
 /* Reject stops feeding the body and cannot be replaced by a phase 2 rule. */
 static void rejected(ngx_int_t rc, ngx_int_t expected)
 {
-    int appends = append_calls, reads = read_calls;
     CHECK(rc == expected);
     CHECK(context.intervention_triggered && !context.request_body_processed);
     CHECK(!context.request_body_error && p2_calls == 0);
     CHECK(interventions_before_p2 == 1 && interventions_after_p2 == 0);
     CHECK(pending_status == 0);
-    CHECK(run() == NGX_DECLINED);
-    CHECK(append_calls == appends && read_calls == reads && p2_calls == 0);
+    CHECK(context.intervention_status == 403);
 }
 
 /* a technical failure: 500, P2 never runs, and the failure sticks */
 static void failed(ngx_int_t rc)
 {
-    int appends = append_calls, reads = read_calls;
     CHECK(rc == NGX_HTTP_INTERNAL_SERVER_ERROR);
     CHECK(context.request_body_error && !context.request_body_processed);
     CHECK(p2_calls == 0 && interventions_before_p2 == 0 && error_logs > 0);
-    CHECK(run() == NGX_HTTP_INTERNAL_SERVER_ERROR);
-    CHECK(append_calls == appends && read_calls == reads && p2_calls == 0);
+    CHECK(context.intervention_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
 }
 
 /* NGINX's view of the file is unchanged, and the scratch buffer is freed */
@@ -494,6 +509,39 @@ static void file_untouched(off_t size)
     CHECK(buffers[0].file_last == size);
     CHECK(temp_file.offset == size && temp_file.file.offset == size);
     CHECK(freed == alloc_calls);
+}
+
+/* Check re-entry after all first-pass buffer/descriptor assertions. */
+static void verify_repeated_access(void)
+{
+    int appends = append_calls, reads = read_calls, phases = p2_calls;
+    int flushes = flushed_variables, finalized = finalized_status;
+    unsigned processed = context.request_body_processed;
+    unsigned error = context.request_body_error;
+    unsigned triggered = context.intervention_triggered;
+    ngx_int_t status = context.intervention_status;
+    ngx_chain_t *bufs = body.bufs;
+    ngx_temp_file_t *file = body.temp_file;
+    off_t offset = temp_file.file.offset;
+    off_t written = temp_file.offset;
+
+    CHECK(run() == (error ? NGX_HTTP_INTERNAL_SERVER_ERROR : NGX_DECLINED));
+    CHECK(append_calls == appends && read_calls == reads && p2_calls == phases);
+    CHECK(context.request_body_processed == processed);
+    CHECK(context.request_body_error == error);
+    CHECK(context.intervention_triggered == triggered);
+    CHECK(context.intervention_status == status && finalized_status == finalized);
+    CHECK(temp_file.file.offset == offset && temp_file.offset == written);
+
+    if (status > 0) {
+        CHECK(body.bufs == NULL && body.temp_file == NULL);
+        CHECK(request.headers_in.content_length == NULL);
+        CHECK(request.headers_in.content_length_n == 0 && !request.headers_in.chunked);
+        CHECK(flushed_variables == flushes + 1);
+    } else {
+        CHECK(body.bufs == bufs && body.temp_file == file);
+        CHECK(flushed_variables == flushes);
+    }
 }
 
 int main(int argc, char **argv)
@@ -679,6 +727,7 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    verify_repeated_access();
     return 0;
 }
 """
@@ -706,6 +755,9 @@ def program(access: str) -> str:
         ("static ngx_uint_t", "ngx_http_modsecurity_rules_changed"),
         ("static ngx_int_t", "ngx_http_modsecurity_intervention_rc"),
         ("static ngx_int_t", "ngx_http_modsecurity_buffer_intervention"),
+        ("static void", "ngx_http_modsecurity_drop_unread_body"),
+        ("static ngx_uint_t", "ngx_http_modsecurity_off_in_location"),
+        ("static ngx_int_t", "ngx_http_modsecurity_served_again"),
         ("static ngx_int_t", "ngx_http_modsecurity_request_phases"),
         ("ngx_int_t", "ngx_http_modsecurity_access_handler"),
     ):

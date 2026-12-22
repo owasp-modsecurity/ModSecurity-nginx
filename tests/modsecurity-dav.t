@@ -78,6 +78,11 @@ http {
             dav_methods PUT DELETE;
         }
 
+        location /access/ {
+            dav_methods PUT DELETE;
+            dav_access group:rw all:r;
+        }
+
         location /static/ {
         }
 
@@ -97,9 +102,9 @@ http {
 }
 EOF
 
-mkdir($t->testdir() . "/$_") for qw/only static proxy/;
+mkdir($t->testdir() . "/$_") for qw/access only static proxy/;
 
-$t->run()->plan(18);
+$t->run()->plan(21);
 
 ###############################################################################
 
@@ -122,6 +127,18 @@ is(content($t, 'chunked.txt'), 'SEE-THIS', 'chunked - file');
 
 like(put('/only/a.txt', 'SEE-THIS'), qr/^HTTP\/1\.1 201 /,
 	'client_body_in_file_only - created');
+
+# the access of the file is the one the dav module gives it
+
+like(put('/access/a.txt', 'SEE-THIS'), qr/^HTTP\/1\.1 201 /,
+	'dav_access - created');
+
+SKIP: {
+	skip 'no access bits on Windows', 2 if $^O eq 'MSWin32';
+
+	is(access_bits($t, 'small.txt'), '0600', 'default access');
+	is(access_bits($t, 'access/a.txt'), '0664', 'dav_access');
+}
 
 is(h2_put('/h2.txt', 'SEE-THIS'), 201, 'HTTP/2 - created');
 is(content($t, 'h2.txt'), 'SEE-THIS', 'HTTP/2 - file');
@@ -151,6 +168,13 @@ sub content {
 	my ($t, $name) = @_;
 
 	return -e $t->testdir() . "/$name" ? $t->read_file($name) : undef;
+}
+
+sub access_bits {
+	my ($t, $name) = @_;
+
+	my @stat = stat($t->testdir() . "/$name") or return 'no file';
+	return sprintf('%04o', $stat[2] & 0777);
 }
 
 sub put {

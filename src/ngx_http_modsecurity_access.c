@@ -1194,14 +1194,14 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
          * The dav module moves the file with the body of a PUT to its
          * place, and answers with a 500 if the body is not in a file.  It
          * asks for the file in the content phase, when the body has already
-         * been read here: ask for it now, with the flags it sets.  Whether
-         * it serves the request is not known yet.  It has no content
-         * handler, so requests for proxy_pass and the like keep their body
-         * in memory.
+         * been read here: ask for it now, and do not log the file, as the
+         * dav module does.  Whether it serves the request is not known yet.
+         * It has no content handler, so requests for proxy_pass and the like
+         * keep their body in memory.  The file is not made accessible to the
+         * group: the dav module sets the access of the file it moves.
          */
         if (r->method == NGX_HTTP_PUT && r->content_handler == NULL) {
             r->request_body_in_file_only = 1;
-            r->request_body_file_group_access = 1;
             r->request_body_file_log_level = 0;
         }
 

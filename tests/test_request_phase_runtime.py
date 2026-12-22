@@ -110,7 +110,7 @@ struct ngx_http_request_s {
     ngx_http_request_body_t *request_body;
     int request_body_in_single_buf, request_body_in_persistent_file;
     int request_body_in_file_only, request_body_in_clean_file;
-    int request_body_file_group_access, request_body_file_log_level;
+    int request_body_file_log_level;
     ngx_int_t (*content_handler)(ngx_http_request_t *);
     void (*write_event_handler)(ngx_http_request_t *);
     ngx_http_modsecurity_ctx_t *ctx;
@@ -697,9 +697,9 @@ static int precontent_cases(ngx_http_request_t *request)
 }
 
 /*
- * The body of a PUT is asked for in a file, with the flags the dav module
- * sets in the content phase.  A location with a content handler, such as one
- * with proxy_pass, and any other method keep the body in memory.
+ * The body of a PUT is asked for in a file, as the dav module does in the
+ * content phase.  A location with a content handler, such as one with
+ * proxy_pass, and any other method keep the body in memory.
  */
 static ngx_int_t content_handler(ngx_http_request_t *r)
 {
@@ -711,12 +711,11 @@ static int body_file_flags(ngx_http_request_t *request, ngx_uint_t method,
 {
     request->ctx = NULL;
     request->method = method; request->content_handler = handler;
-    request->request_body_in_file_only = request->request_body_file_group_access = 0;
+    request->request_body_in_file_only = 0;
     request->request_body_file_log_level = NGX_LOG_ERR;
     reset_counters();
     if (ngx_http_modsecurity_access_handler(request) != NGX_DECLINED) return -1;
     if (!ran_every_phase_once()) return -1;
-    if (request->request_body_in_file_only != request->request_body_file_group_access) return -1;
     if (request->request_body_file_log_level
         != (request->request_body_in_file_only ? 0 : NGX_LOG_ERR)) return -1;
     return request->request_body_in_file_only;

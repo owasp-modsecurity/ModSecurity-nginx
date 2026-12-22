@@ -44,6 +44,11 @@ The nginx integration tests deliberately cover all supported HTTP versions:
   `http_v3`. The HTTP/3 suite therefore skips there; the HTTP/1.0,
   HTTP/1.1 and HTTP/2 tests still run.
   A skip is not evidence that HTTP/3 works on Windows.
+- **IPv6:** `modsecurity-ipv6.t` (HTTP/1.x and HTTP/2) and
+  `modsecurity-ipv6-h3.t` connect to `[::1]` and are skipped where the
+  system has no IPv6. `modsecurity-realip.t` covers clients, IPv4 and IPv6,
+  behind a trusted proxy and needs nginx built with
+  `--with-http_realip_module`.
 
 Official documentation:
 - https://nginx.org/en/docs/http/ngx_http_v2_module.html

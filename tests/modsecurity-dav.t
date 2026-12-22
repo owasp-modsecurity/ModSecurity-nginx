@@ -83,6 +83,20 @@ http {
             dav_access group:rw all:r;
         }
 
+        location /phase3/ {
+            dav_methods PUT DELETE;
+            modsecurity_rules '
+                SecRule ARGS:deny "@streq 1" "id:2,phase:3,deny,status:403"
+                SecRule ARGS:redirect "@streq 1" \
+                    "id:3,phase:3,status:302,redirect:http://example.com/"
+            ';
+
+            location /phase3/page/ {
+                error_page 403 /403.html;
+                dav_methods PUT DELETE;
+            }
+        }
+
         location /static/ {
         }
 
@@ -102,9 +116,10 @@ http {
 }
 EOF
 
-mkdir($t->testdir() . "/$_") for qw/access only static proxy/;
+mkdir($t->testdir() . "/$_") for qw/access only phase3 phase3\/page static proxy/;
+$t->write_file('403.html', 'CUSTOM 403');
 
-$t->run()->plan(21);
+$t->run()->plan(26);
 
 ###############################################################################
 
@@ -147,6 +162,22 @@ is(content($t, 'h2.txt'), 'SEE-THIS', 'HTTP/2 - file');
 
 like(put('/evil.txt', 'EVIL'), qr/^HTTP\/1\.1 403 /, 'denied');
 ok(!-e $t->testdir() . '/evil.txt', 'denied - no file');
+
+# a phase 3 rule replaces the response of the dav module, which has no body,
+# with a page that has one
+
+my $page = qr/Content-Length: (\d+)\x0d\x0a.*?\x0d\x0a\x0d\x0a(.*)$/s;
+
+my $r = put('/phase3/a.txt?deny=1', 'SEE-THIS');
+like($r, qr/^HTTP\/1\.1 403 .*403 Forbidden<\/h1>/s, 'phase 3 deny');
+ok($r =~ $page && $1 == length $2, 'phase 3 deny - whole page');
+
+$r = put('/phase3/b.txt?redirect=1', 'SEE-THIS');
+like($r, qr/^HTTP\/1\.1 302 .*302 Found<\/h1>/s, 'phase 3 redirect');
+ok($r =~ $page && $1 == length $2, 'phase 3 redirect - whole page');
+
+like(put('/phase3/page/c.txt?deny=1', 'SEE-THIS'),
+	qr/^HTTP\/1\.1 403 .*CUSTOM 403$/s, 'phase 3 deny, error_page');
 
 # other locations
 

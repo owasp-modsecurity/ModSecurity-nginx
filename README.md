@@ -224,6 +224,10 @@ grpc_set_header If-Range "";
 nginx inherits each of these directives only into levels that define none of
 their own, so add them next to the existing ones.
 
+A request that nginx answers before the access phase is not inspected: no rule runs for it, and it is not in the audit log.
+This includes `return`, and `rewrite` with the `redirect` or `permanent` flag or with a replacement that starts with `http://`, `https://` or `$scheme`, in `server`, `location` and `if` blocks, and any other handler of the server or location rewrite phase that ends the request.
+A `rewrite` to a relative URI with the `last` or `break` flag is not affected, unless the location that `last` selects answers the request in the same way.
+
 modsecurity_rules_file
 ----------------------
 **syntax:** *modsecurity_rules_file &lt;path to rules file&gt;*

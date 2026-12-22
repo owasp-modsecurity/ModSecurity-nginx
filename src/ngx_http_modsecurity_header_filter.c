@@ -23,6 +23,8 @@
 
 #include "ngx_http_modsecurity_common.h"
 
+extern ngx_module_t  ngx_http_copy_filter_module;
+
 static ngx_http_output_header_filter_pt ngx_http_next_header_filter;
 #if (NGX_HTTP_MODSECURITY_EARLY_HINTS)
 static ngx_http_output_header_filter_pt ngx_http_next_early_hints_filter;
@@ -38,6 +40,7 @@ static ngx_int_t ngx_http_modsecurity_resolv_header_last_modified(ngx_http_reque
 static ngx_int_t ngx_http_modsecurity_resolv_header_connection(ngx_http_request_t *r, ngx_str_t name, off_t offset);
 static ngx_int_t ngx_http_modsecurity_resolv_header_transfer_encoding(ngx_http_request_t *r, ngx_str_t name, off_t offset);
 static ngx_int_t ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, off_t offset);
+static void ngx_http_modsecurity_error_page_handler(ngx_http_request_t *r);
 
 ngx_http_modsecurity_header_out_t ngx_http_modsecurity_headers_out[] = {
 
@@ -546,31 +549,24 @@ ngx_http_modsecurity_resolv_header_vary(ngx_http_request_t *r, ngx_str_t name, o
 }
 
 /*
- * Replace the response with the redirect that
- * ngx_http_modsecurity_process_intervention() set up.
- *
- * This is ngx_http_filter_finalize_request(), except that the Location
- * header survives: nginx's ngx_http_clean_header() (static, so it is
- * copied here) drops every response header, Location included, and the
- * client would get a 302 without one. Everything else is cleared the
- * same way, so no header of the replaced response (Set-Cookie,
- * Cache-Control, ...) reaches the client, and the response then goes
- * through ngx_http_special_response_handler() like a redirect returned
- * from the access phase: error_page and msie_refresh apply, and nginx
- * sends its own redirect page. As for ngx_http_filter_finalize_request(),
- * filter_finalize and the NGX_ERROR result stop the content handler from
- * sending the original body; the caller handles NGX_AGAIN the same way for
- * both.
+ * Drop the header of the response that is about to be replaced and the
+ * contexts of the other modules, as ngx_http_filter_finalize_request()
+ * does: nginx's ngx_http_clean_header() is static, so it is copied here.
+ * The Location header survives if ngx_http_modsecurity_process_intervention()
+ * installed it.
  */
-ngx_int_t
-ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
+static ngx_int_t
+ngx_http_modsecurity_clean_response(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx)
 {
-    void             *ctx;
-    ngx_int_t         rc;
     ngx_str_t         url;
     ngx_table_elt_t  *location;
 
-    url = r->headers_out.location->value;
+    ngx_str_null(&url);
+
+    if (ctx->intervention_redirect) {
+        url = r->headers_out.location->value;
+    }
 
     ngx_memzero(&r->headers_out.status,
                 sizeof(ngx_http_headers_out_t)
@@ -589,21 +585,54 @@ ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
     r->headers_out.content_length_n = -1;
     r->headers_out.last_modified_time = -1;
 
-    location = ngx_list_push(&r->headers_out.headers);
-    if (location == NULL) {
+    if (ctx->intervention_redirect) {
+        location = ngx_list_push(&r->headers_out.headers);
+        if (location == NULL) {
+            return NGX_ERROR;
+        }
+        location->hash = 1;
+        ngx_str_set(&location->key, "Location");
+        location->value = url;
+#if defined(nginx_version) && nginx_version >= 1023000
+        location->next = NULL;
+#endif
+        r->headers_out.location = location;
+    }
+
+    ngx_memzero(r->ctx, sizeof(void *) * ngx_http_max_module);
+    ngx_http_set_ctx(r, ctx, ngx_http_modsecurity_module);
+
+    return NGX_OK;
+}
+
+
+/*
+ * Replace the response with the redirect that
+ * ngx_http_modsecurity_process_intervention() set up.
+ *
+ * This is ngx_http_filter_finalize_request(), except that the Location
+ * header survives: nginx drops every response header, Location included,
+ * and the client would get a 302 without one. Everything else is cleared
+ * the same way, so no header of the replaced response (Set-Cookie,
+ * Cache-Control, ...) reaches the client, and the response then goes
+ * through ngx_http_special_response_handler() like a redirect returned
+ * from the access phase: error_page and msie_refresh apply, and nginx
+ * sends its own redirect page. As for ngx_http_filter_finalize_request(),
+ * filter_finalize and the NGX_ERROR result stop the content handler from
+ * sending the original body; the caller handles NGX_AGAIN the same way for
+ * both.
+ */
+ngx_int_t
+ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
+{
+    ngx_int_t                    rc;
+    ngx_http_modsecurity_ctx_t  *ctx;
+
+    ctx = ngx_http_modsecurity_get_module_ctx(r);
+
+    if (ngx_http_modsecurity_clean_response(r, ctx) != NGX_OK) {
         return NGX_ERROR;
     }
-    location->hash = 1;
-    ngx_str_set(&location->key, "Location");
-    location->value = url;
-#if defined(nginx_version) && nginx_version >= 1023000
-    location->next = NULL;
-#endif
-    r->headers_out.location = location;
-
-    ctx = r->ctx[ngx_http_modsecurity_module.ctx_index];
-    ngx_memzero(r->ctx, sizeof(void *) * ngx_http_max_module);
-    r->ctx[ngx_http_modsecurity_module.ctx_index] = ctx;
 
     r->filter_finalize = 1;
 
@@ -750,6 +779,143 @@ ngx_http_modsecurity_cache_hit(ngx_http_request_t *r)
 #else
     return 0;
 #endif
+}
+
+
+/*
+ * Whether nginx answers this status with an error_page, as
+ * ngx_http_special_response_handler() decides it.
+ */
+static ngx_uint_t
+ngx_http_modsecurity_has_error_page(ngx_http_request_t *r, ngx_int_t status)
+{
+    ngx_uint_t                 i;
+    ngx_http_err_page_t       *err_page;
+    ngx_http_core_loc_conf_t  *clcf;
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    if (r->error_page || clcf->error_pages == NULL || r->uri_changes == 0) {
+        return 0;
+    }
+
+    err_page = clcf->error_pages->elts;
+
+    for (i = 0; i < clcf->error_pages->nelts; i++) {
+        if (err_page[i].status == status) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * Answer a phase 3 intervention with an error_page once the content
+ * handler of the replaced response has returned.
+ *
+ * An error_page is an internal redirect, and the location it leads to may
+ * answer later (proxy_pass) or need more than one write (a large file).
+ * Started from the header filter, the page would run below the content
+ * handler, which still waits in ngx_http_send_header().  The handler then
+ * ends the request with the NGX_ERROR that has to stop it, and the error
+ * page with it: the client gets no response, or a page cut short.
+ *
+ * So stop the handler first.  With r->header_only, it returns the NGX_DONE
+ * of this function without sending a body, and all that NGX_DONE does in
+ * ngx_http_finalize_request() is to give a reference to the request back:
+ * the one taken here.  nginx then runs
+ * ngx_http_modsecurity_error_page_handler() before it leaves the event.
+ *
+ * Only for the handlers that are known to stop there:
+ *
+ *  - the content phase handlers of nginx (static, index, autoindex,
+ *    gzip_static, dav: no r->content_handler).  The phase is checked, too:
+ *    a module that answers from an earlier phase (access_by_lua with
+ *    ngx.say()) goes on after the header.
+ *
+ *  - a cached response that is sent before an upstream connection is set
+ *    up (no u->cleanup).  ngx_http_upstream_init_request() just returns on
+ *    NGX_DONE and keeps the reference its handler took for it, so none is
+ *    taken here.
+ *
+ * Not when a filter that waits for the whole body (image_filter) sends the
+ * header from its body filter: image_filter turns the NGX_DONE into an
+ * NGX_ERROR.  The copy filter, which runs before all of these, has a
+ * context by then.
+ *
+ * Returns NGX_DECLINED for the others, and when there is no error_page.
+ */
+static ngx_int_t
+ngx_http_modsecurity_post_error_page(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_int_t status)
+{
+    ngx_http_core_main_conf_t  *cmcf;
+    ngx_http_phase_handler_t   *ph;
+
+    if (!ngx_http_modsecurity_has_error_page(r, status)
+        || ngx_http_get_module_ctx(r, ngx_http_copy_filter_module) != NULL)
+    {
+        return NGX_DECLINED;
+    }
+
+    if (r->content_handler == NULL) {
+        cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+        ph = cmcf->phase_engine.handlers;
+
+        if (ph[r->phase_handler].checker != ngx_http_core_content_phase) {
+            return NGX_DECLINED;
+        }
+
+    } else if (!ngx_http_modsecurity_cache_hit(r)
+               || r->upstream->cleanup != NULL)
+    {
+        return NGX_DECLINED;
+    }
+
+    if (ngx_http_post_request(r, NULL) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (r->content_handler == NULL) {
+        r->main->count++;
+    }
+
+    r->write_event_handler = ngx_http_modsecurity_error_page_handler;
+    r->header_only = 1;
+    ctx->error_page_posted = 1;
+
+    return NGX_DONE;
+}
+
+
+/*
+ * The content handler of the replaced response has returned: answer the
+ * request as if the intervention had come from the access phase.
+ */
+static void
+ngx_http_modsecurity_error_page_handler(ngx_http_request_t *r)
+{
+    ngx_int_t                    rc;
+    ngx_http_modsecurity_ctx_t  *ctx;
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "ModSecurity: replacing the response with an error_page");
+
+    ctx = ngx_http_modsecurity_get_module_ctx(r);
+
+    ctx->error_page_posted = 0;
+    r->header_only = 0;
+    r->write_event_handler = ngx_http_request_empty_handler;
+
+    rc = ngx_http_modsecurity_clean_response(r, ctx);
+
+    if (rc == NGX_OK) {
+        rc = ngx_http_special_response_handler(r, ctx->intervention_status);
+    }
+
+    ngx_http_finalize_request(r, rc);
 }
 
 
@@ -1137,6 +1303,12 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
          * (error_page) does not start a new transaction
          */
         ctx->intervention_triggered = 1;
+
+        rc = ngx_http_modsecurity_post_error_page(r, ctx, ret);
+        if (rc != NGX_DECLINED) {
+            return rc;
+        }
+
         if (ctx->intervention_redirect) {
             rc = ngx_http_modsecurity_finalize_redirect(r, ret);
 

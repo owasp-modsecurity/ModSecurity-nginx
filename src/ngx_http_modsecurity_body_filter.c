@@ -214,6 +214,15 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         return ngx_http_next_body_filter(r, in);
     }
 
+    if (ctx->error_page_posted) {
+        /*
+         * A content handler that does not stop on r->header_only: this is
+         * the body of the denied response, and no header has been sent.
+         * End the request, and the posted error page with it.
+         */
+        return NGX_ERROR;
+    }
+
     if (ctx->response_replaced) {
         /*
          * The header filter has replaced this response with an error page

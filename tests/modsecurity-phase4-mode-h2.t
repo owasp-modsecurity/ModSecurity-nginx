@@ -168,10 +168,10 @@ unlike($t->read_file('error.log'),
 
 # modsecurity_phase4_log: a line for each rule, none for the limit
 
-is(join(' ', sort $t->read_file('events.json')
-	=~ /"uri":"([^"]+)","status":(\d+),"result":"(\w+)"/g),
-	'/deny.txt /redirect.txt /safe/deny.txt 200 200 200 aborted aborted logged',
-	'phase 4 log');
+is(join(', ', sort map { /"uri":"([^"]+)","status":(\d+),"result":"(\w+)"/
+	? "$1 $2 $3" : $_ } split /\n/, $t->read_file('events.json')),
+	'/deny.txt 200 aborted, /redirect.txt 200 aborted, '
+	. '/safe/deny.txt 200 logged', 'phase 4 log');
 
 ###############################################################################
 

@@ -170,7 +170,7 @@ $t->write_file('early.txt', 'LEAK' . ('x' x $size));
 $t->write_file('redirect.txt', ('x' x $size) . 'MOVE');
 $t->write_file('fake.txt', 'FAKE [id "99"]');
 
-$t->run()->plan(20);
+$t->run()->plan(21);
 
 ###############################################################################
 
@@ -225,10 +225,12 @@ fields('/safe/redirect.txt', 'safe, redirect',
 	rule_status => 302, rule_id => '2');
 
 # the matched part of the response is in the message of the rule: an ID in it
-# is not taken for the one of the rule
+# is not taken for the one of the rule (the result is empty with a
+# libModSecurity that does not escape the quotes in it)
 
-fields('/safe/fake.txt', 'ID in the response', rule_status => 404,
-	rule_id => '');
+fields('/safe/fake.txt', 'ID in the response', rule_status => 404);
+like($event{'/safe/fake.txt'}->{rule_id}, qr/^4?$/,
+	'ID in the response - rule_id');
 
 # the request as the client sent it, the status as the client got it
 

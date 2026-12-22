@@ -687,19 +687,35 @@ ngx_http_modsecurity_get_module_ctx(ngx_http_request_t *r)
     return ctx;
 }
 
+/*
+ * The argument of a directive as a C string, or (char *) -1 if there is no
+ * memory for it.  libModSecurity makes a std::string of it, and that throws
+ * on the NULL ngx_str_to_char() has for an empty one: nginx would abort.
+ */
+static const char *
+ngx_http_modsecurity_conf_arg(ngx_conf_t *cf, const ngx_str_t *arg)
+{
+    if (arg->len == 0) {
+        return "";
+    }
+
+    return ngx_str_to_char(*arg, cf->pool);
+}
+
+
 char *
 ngx_conf_set_rules(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     int                                res;
-    char                              *rules;
     ngx_str_t                         *value;
     const char                        *error;
+    const char                        *rules;
     ngx_pool_t                        *old_pool;
     ngx_http_modsecurity_conf_t       *mcf = conf;
     ngx_http_modsecurity_main_conf_t  *mmcf;
 
     value = cf->args->elts;
-    rules = ngx_str_to_char(value[1], cf->pool);
+    rules = ngx_http_modsecurity_conf_arg(cf, &value[1]);
 
     if (rules == (char *)-1) {
         return NGX_CONF_ERROR;
@@ -730,15 +746,15 @@ char *
 ngx_conf_set_rules_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     int                                res;
-    char                              *rules_set;
     ngx_str_t                         *value;
     const char                        *error;
+    const char                        *rules_set;
     ngx_pool_t                        *old_pool;
     ngx_http_modsecurity_conf_t       *mcf = conf;
     ngx_http_modsecurity_main_conf_t  *mmcf;
 
     value = cf->args->elts;
-    rules_set = ngx_str_to_char(value[1], cf->pool);
+    rules_set = ngx_http_modsecurity_conf_arg(cf, &value[1]);
 
     if (rules_set == (char *)-1) {
         return NGX_CONF_ERROR;
@@ -777,8 +793,8 @@ ngx_conf_set_rules_remote(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_http_modsecurity_main_conf_t  *mmcf;
 
     value = cf->args->elts;
-    rules_remote_key = ngx_str_to_char(value[1], cf->pool);
-    rules_remote_server = ngx_str_to_char(value[2], cf->pool);
+    rules_remote_key = ngx_http_modsecurity_conf_arg(cf, &value[1]);
+    rules_remote_server = ngx_http_modsecurity_conf_arg(cf, &value[2]);
 
     if (rules_remote_server == (char *)-1) {
         return NGX_CONF_ERROR;

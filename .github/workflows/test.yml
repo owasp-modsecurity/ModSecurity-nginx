@@ -180,7 +180,8 @@ jobs:
           fi
           ./auto/configure --with-ld-opt="-Wl,-rpath,/usr/local/lib" "${lib_opts[@]}" \
             --with-http_ssl_module --with-http_v2_module --with-http_v3_module \
-            --with-http_auth_request_module --add-module=../ModSecurity-nginx \
+            --with-http_auth_request_module --with-http_dav_module \
+            --add-module=../ModSecurity-nginx \
             --add-dynamic-module=../ModSecurity-nginx/tests/modules/access
           make -j"$(nproc)"
           make modules
@@ -553,6 +554,7 @@ jobs:
               --with-http_ssl_module \
               --with-http_v2_module \
               --with-http_auth_request_module \
+              --with-http_dav_module \
               --add-module=objs/lib/ModSecurity-nginx
           if [ "$OPENSSL_CACHE_HIT" = true ]; then
             : # OpenSSL comes from the cache. nginx rebuilds it when ssl.h is

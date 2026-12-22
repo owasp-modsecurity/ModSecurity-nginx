@@ -110,6 +110,8 @@ struct ngx_http_request_s {
     ngx_http_request_body_t *request_body;
     int request_body_in_single_buf, request_body_in_persistent_file;
     int request_body_in_file_only, request_body_in_clean_file;
+    int request_body_file_group_access, request_body_file_log_level;
+    ngx_int_t (*content_handler)(ngx_http_request_t *);
     void (*write_event_handler)(ngx_http_request_t *);
     ngx_http_modsecurity_ctx_t *ctx;
     ngx_http_modsecurity_conf_t *modsecurity_conf;
@@ -694,6 +696,44 @@ static int precontent_cases(ngx_http_request_t *request)
     return 0;
 }
 
+/*
+ * The body of a PUT is asked for in a file, with the flags the dav module
+ * sets in the content phase.  A location with a content handler, such as one
+ * with proxy_pass, and any other method keep the body in memory.
+ */
+static ngx_int_t content_handler(ngx_http_request_t *r)
+{
+    (void)r; return NGX_OK;
+}
+
+static int body_file_flags(ngx_http_request_t *request, ngx_uint_t method,
+    ngx_int_t (*handler)(ngx_http_request_t *))
+{
+    request->ctx = NULL;
+    request->method = method; request->content_handler = handler;
+    request->request_body_in_file_only = request->request_body_file_group_access = 0;
+    request->request_body_file_log_level = NGX_LOG_ERR;
+    reset_counters();
+    if (ngx_http_modsecurity_access_handler(request) != NGX_DECLINED) return -1;
+    if (!ran_every_phase_once()) return -1;
+    if (request->request_body_in_file_only != request->request_body_file_group_access) return -1;
+    if (request->request_body_file_log_level
+        != (request->request_body_in_file_only ? 0 : NGX_LOG_ERR)) return -1;
+    return request->request_body_in_file_only;
+}
+
+static int put_cases(ngx_http_request_t *request)
+{
+    request->method_name.len = 0;
+    expected_method = "PUT";
+    CHECK(body_file_flags(request, NGX_HTTP_PUT, NULL) == 1);
+    CHECK(body_file_flags(request, NGX_HTTP_PUT, content_handler) == 0);
+    expected_method = "POST";
+    CHECK(body_file_flags(request, NGX_HTTP_POST, NULL) == 0);
+    CHECK(body_file_flags(request, NGX_HTTP_POST, content_handler) == 0);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     ngx_pool_t pool = {0};
@@ -737,7 +777,8 @@ int main(int argc, char **argv)
     connection.addr_text.len = sizeof(CLIENT_ADDRESS) - 1;
 
     if (argc == 2) {
-        return strcmp(scenario, "precontent") == 0 ? precontent_cases(&request) : 2;
+        if (strcmp(scenario, "precontent") == 0) return precontent_cases(&request);
+        return strcmp(scenario, "put") == 0 ? put_cases(&request) : 2;
     }
 
     phase = atoi(argv[2]); value = atoi(argv[3]); state = argv[5];
@@ -1238,6 +1279,13 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
     def test_precontent_handler_runs_the_phases_only_without_the_access_handler(self):
         result = subprocess.run(
             [str(self.binary), "precontent"],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_body_of_a_put_is_asked_for_in_a_file(self):
+        result = subprocess.run(
+            [str(self.binary), "put"],
             capture_output=True, text=True, check=False, timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

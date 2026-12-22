@@ -155,8 +155,8 @@ http_get('/missing?missing');
 # the client has another address than the server, where the system allows it
 
 my @peer = (Proto => 'tcp', PeerAddr => '127.0.0.1:' . port(8082));
-http_get('/?wildcard', socket => IO::Socket::INET->new(@peer,
-	LocalAddr => '127.0.0.2') || IO::Socket::INET->new(@peer));
+http_get('/?wildcard', socket => connected(IO::Socket::INET->new(@peer,
+	LocalAddr => '127.0.0.2') || IO::Socket::INET->new(@peer)));
 
 http(<<EOF);
 GET /?headers1 HTTP/1.0
@@ -168,10 +168,10 @@ Cookie: b=2
 
 EOF
 
-http_get('/?ipv6', socket => IO::Socket::IP->new(
-	Proto => 'tcp', PeerAddr => '::1', PeerPort => port(8080))) if $ipv6;
-http_get('/?unix', socket => IO::Socket::UNIX->new(
-	Peer => "$d/unix.sock")) if $unix;
+http_get('/?ipv6', socket => connected(IO::Socket::IP->new(
+	Proto => 'tcp', PeerAddr => '::1', PeerPort => port(8080)))) if $ipv6;
+http_get('/?unix', socket => connected(IO::Socket::UNIX->new(
+	Peer => "$d/unix.sock"))) if $unix;
 
 my $s = Test::Nginx::HTTP2->new();
 my $sid = $s->new_stream({ headers => [
@@ -193,8 +193,9 @@ my $under = "GET /?%s HTTP/1.0\nHost: localhost\nX_Under: 1\n\n";
 
 unlike(http(sprintf $under, 'under-off'), qr/^X-Got-Under/m,
 	'header with underscore ignored - not sent');
-like(http(sprintf($under, 'under-on'), socket => IO::Socket::INET->new(
-	Proto => 'tcp', PeerAddr => '127.0.0.1:' . port(8083))),
+like(http(sprintf($under, 'under-on'), socket => connected(
+	IO::Socket::INET->new(
+		Proto => 'tcp', PeerAddr => '127.0.0.1:' . port(8083)))),
 	qr/^X-Got-Under: 1/m, 'header with underscore - sent');
 
 $t->stop();
@@ -258,6 +259,16 @@ foreach my $n (1, 2) {
 is(messages('SET-COOKIE headers1'), 'one=1 two=2', 'repeated Set-Cookie');
 
 ###############################################################################
+
+# http() without a socket connects to port 8080 over IPv4, and the test would
+# pass without what it is for
+
+sub connected {
+	my ($s) = @_;
+
+	die "Can't connect to nginx: $!\n" unless $s;
+	return $s;
+}
 
 sub same {
 	my ($id, $name) = @_;

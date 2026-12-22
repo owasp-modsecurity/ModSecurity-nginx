@@ -1407,12 +1407,15 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
 
 
 /*
+ * Runs in the rewrite phase of every location an internal redirect brings a
+ * request to that this module has ended (ctx->intervention_status), with
+ * ModSecurity on or off there.
+ *
  * A named location starts with its rewrite phase, and its "rewrite ...
  * last" or "if" can take the request into another location before the
- * access phase, as try_files can after it: mark a request that this module
- * has ended (ctx->intervention_status) when it enters a named location,
- * with ModSecurity on or off there, so that it is ended again in every
- * location it gets to but one with "modsecurity off" of its own.  See
+ * access phase, as try_files can after it: mark the request when it enters
+ * a named location, so that it is ended again in every location it gets to
+ * but one with "modsecurity off" of its own.  See
  * ngx_http_modsecurity_served_again().
  */
 ngx_int_t
@@ -1421,18 +1424,38 @@ ngx_http_modsecurity_rewrite_handler(ngx_http_request_t *r)
     ngx_http_core_loc_conf_t     *clcf;
     ngx_http_modsecurity_ctx_t   *ctx;
 
-    if (r != r->main) {
-        return NGX_DECLINED;
-    }
-
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
-    if (!clcf->named) {
+    if (r != r->main || !r->internal) {
         return NGX_DECLINED;
     }
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
-    if (ctx != NULL && ctx->intervention_status > 0) {
+    if (ctx == NULL || ctx->intervention_status <= 0) {
+        return NGX_DECLINED;
+    }
+
+#if defined(nginx_version) && nginx_version >= 1025000                       \
+    && (NGX_QUIC || NGX_COMPAT)
+    if (r->connection->quic != NULL) {
+        /*
+         * The response was replaced in a filter (phase 3), and an
+         * error_page or a post_action serves the request again.  When that
+         * ends, ngx_http_finalize_request() takes r->filter_finalize for a
+         * failed connection.  Over HTTP/1.x and HTTP/2 the client has the
+         * page by then, but the connection of an HTTP/3 request is its
+         * stream, and nginx resets it with H3_INTERNAL_ERROR: the client
+         * gets no end of the page, or no page.  nginx still resets the
+         * stream of a page that was not sent whole (r->response_sent).
+         * r->filter_finalize is also for the realip module, which looks at
+         * r->internal as well.
+         */
+        r->filter_finalize = 0;
+    }
+#endif
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    if (clcf->named) {
         ctx->intervention_named = 1;
     }
 

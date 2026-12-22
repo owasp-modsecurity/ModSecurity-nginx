@@ -554,6 +554,8 @@ $ TEST_NGINX_BINARY=/path/to/your/nginx prove .
 
 `modsecurity-satisfy-access-module.t` needs the test access module in `tests/modules/access`, built next to nginx with `--add-dynamic-module=/path/to/ModSecurity-nginx/tests/modules/access` and `make modules`; it is skipped otherwise. The module is for the tests only: do not load it in production.
 
+`modsecurity-response-content-length.t` needs the test header module in `tests/modules/headers`, built the same way with `--add-dynamic-module=/path/to/ModSecurity-nginx/tests/modules/headers`; it is skipped otherwise, and the module is for the tests only too.
+
 If you are facing problems getting your added functionality to pass all the nginx tests, feel free to open a GitHub issue.
 
 ### Debugging 

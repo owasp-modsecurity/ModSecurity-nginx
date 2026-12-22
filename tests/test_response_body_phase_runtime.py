@@ -174,6 +174,29 @@ ngx_http_modsecurity_finalize_redirect(ngx_http_request_t *r, ngx_int_t status)
 
 CASES = r"""
 /*
+ * More of the response comes after it has ended or been replaced: it is
+ * neither inspected nor sent.  If a part of what was sent before is pending,
+ * the next filter is called for that, without a buffer.
+ */
+static int
+drops_the_rest(ngx_http_request_t *r, ngx_chain_t *in)
+{
+    int next = next_calls, appends = append_calls, phases = phase_calls;
+
+    r->connection->buffered = 0;
+    CHECK(ngx_http_modsecurity_body_filter(r, in) == NGX_OK);
+    CHECK(next_calls == next && in->buf->pos == in->buf->last);
+
+    r->connection->buffered = 1;
+    next_chain = in;
+    CHECK(ngx_http_modsecurity_body_filter(r, in) == NGX_OK);
+    CHECK(next_calls == next + 1 && next_chain == NULL);
+
+    CHECK(append_calls == appends && phase_calls == phases);
+    return 0;
+}
+
+/*
  * The chain has a data buffer and the last one. The filter checks for an
  * intervention three times: after each append (1, 2) and after the response
  * body phase (3). "at" is the check that finds one; 0 is for none.
@@ -226,7 +249,7 @@ run(int at, int result, int header_sent, int phase)
         CHECK(rc == NGX_OK && next_calls == 1 && next_chain == &chain);
         CHECK(first.pos == data && upstream.cacheable && !request.error_page);
         CHECK(page_calls == 0 && redirect_calls == 0 && status_calls == 0);
-        return 0;
+        return drops_the_rest(&request, &chain);
     }
 
     /* the buffers of this call are not sent */
@@ -248,6 +271,7 @@ run(int at, int result, int header_sent, int phase)
         CHECK(page_status == result && rc == page_result);
         CHECK(ctx.response_replaced == (page_result == NGX_AGAIN ? 1U : 0U));
         CHECK(upstream.cacheable);
+        if (ctx.response_replaced) return drops_the_rest(&request, &chain);
     } else {
         /* the response is ended where it is */
         CHECK(rc == NGX_ERROR && !upstream.cacheable);

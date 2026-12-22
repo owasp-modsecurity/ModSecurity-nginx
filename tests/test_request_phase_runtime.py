@@ -57,8 +57,7 @@ typedef struct { ngx_str_t key, value; } ngx_table_elt_t;
 typedef struct { int fd; ngx_str_t name; off_t offset; } ngx_file_t;
 typedef struct {
     u_char *pos, *last; off_t file_pos, file_last;
-    int last_buf, in_file, flush, sync, temporary, memory, mmap;
-    ngx_file_t *file;
+    int last_buf, in_file; ngx_file_t *file;
 } ngx_buf_t;
 typedef struct ngx_chain_s { ngx_buf_t *buf; struct ngx_chain_s *next; } ngx_chain_t;
 typedef struct { ngx_file_t file; } ngx_temp_file_t;
@@ -153,10 +152,6 @@ struct ngx_http_request_s {
 #define NGX_HTTP_CONNECT 0x00010000
 #define NGX_SOCKADDR_STRLEN 64
 #define NGX_INVALID_FILE (-1)
-#define ngx_buf_in_memory(b) ((b)->temporary || (b)->memory || (b)->mmap)
-#define ngx_buf_special(b) \
-    (((b)->flush || (b)->last_buf || (b)->sync) \
-     && !ngx_buf_in_memory(b) && !(b)->in_file)
 #define ngx_memzero(buf, n) (void) memset(buf, 0, n)
 #define NGX_HTTP_UNKNOWN 0x00000001
 #define NGX_HTTP_GET 0x00000002
@@ -387,13 +382,17 @@ static int msc_append_request_body(Transaction *t, const u_char *data, size_t si
 /* Stands in for the helper that passes a body buffer saved to a file; its
  * own reads are not modelled here. */
 static ngx_int_t body_file_result = NGX_OK;
+static off_t body_file_start, body_file_end;
 static ngx_int_t ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
     ngx_http_modsecurity_ctx_t *ctx, ngx_buf_t *b)
 {
     if (r->ctx != ctx || ctx->modsec_transaction != &transaction || !b->in_file) {
         bad_arguments = 1;
     }
+    if (body_appends != 0) bad_arguments = 1;  /* the file comes first */
     active_phase = REQUEST_BODY_PHASE; ++body_files;
+    body_file_start = b->file_pos; body_file_end = b->file_last;
+    b->file->offset += b->file_last - b->file_pos;  /* as ngx_read_file() */
     return body_file_result;
 }
 static int msc_process_request_body(Transaction *t)
@@ -709,6 +708,7 @@ int main(int argc, char **argv)
     u_char bytes[] = REQUEST_BODY;
     ngx_buf_t buffer = {0}, second = {0};
     ngx_file_t body_file = {0, {0, NULL}, 0};
+    ngx_temp_file_t temp_file = {{0, {0, NULL}, 0}};
     ngx_chain_t next = {0};
     ngx_chain_t chain = {0};
     ngx_http_request_body_t body = {0};
@@ -722,8 +722,7 @@ int main(int argc, char **argv)
     CHECK(argc == 6 || argc == 2);
     scenario = argv[1];
 
-    buffer.pos = bytes; buffer.last = bytes + sizeof(REQUEST_BODY) - 1;
-    buffer.last_buf = 1; buffer.temporary = 1;
+    buffer.pos = bytes; buffer.last = bytes + sizeof(REQUEST_BODY) - 1; buffer.last_buf = 1;
     chain.buf = &buffer; body.bufs = &chain;
     request.pool = &pool; request.connection = &connection; request.main = &request;
     request.modsecurity_conf = &modsecurity_conf; request.core_conf = &core_conf;
@@ -883,6 +882,11 @@ int main(int argc, char **argv)
             append_result = 0;
         }
     }
+    else if (strcmp(scenario, "body-tail") == 0) {
+        /* Reading the body failed after a part of it was written to the
+         * file: that part is in no buffer, and the rest is in memory. */
+        temp_file.file.offset = value; body.temp_file = &temp_file;
+    }
     else if (strcmp(scenario, "parsed-method") == 0) {
         /* nginx parsed the method but did not store its name: value is
          * r->method, and the state is the name expected ("none": empty). */
@@ -958,6 +962,16 @@ int main(int argc, char **argv)
         CHECK(body_reads == 1 && body_files == value && body_appends == !value);
         CHECK(native_calls[REQUEST_BODY_PHASE] == 1 && created.request_body_processed);
         CHECK(status_updates == 0 && !created.intervention_triggered);
+        return 0;
+    }
+
+    if (strcmp(scenario, "body-tail") == 0) {
+        /* The part in the file is passed first, then the rest, and the
+         * offset is where nginx left it. */
+        CHECK(result == NGX_DECLINED && outcome == SERVED);
+        CHECK(body_files == 1 && body_file_start == 0 && body_file_end == value);
+        CHECK(body_appends == 1 && temp_file.file.offset == value);
+        CHECK(native_calls[REQUEST_BODY_PHASE] == 1 && created.request_body_processed);
         return 0;
     }
 
@@ -1105,10 +1119,8 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_body_refused", "static ngx_uint_t"),
         ("ngx_http_modsecurity_access_process_intervention", "static int"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
-        ("ngx_http_modsecurity_append_request_chunk", "static ngx_int_t"),
         ("ngx_http_modsecurity_rules_changed", "static ngx_uint_t"),
         ("ngx_http_modsecurity_intervention_rc", "static ngx_int_t"),
-        ("ngx_http_modsecurity_buffer_intervention", "static ngx_int_t"),
         ("ngx_http_modsecurity_drop_unread_body", "static void"),
         ("ngx_http_modsecurity_off_in_location", "static ngx_uint_t"),
         ("ngx_http_modsecurity_served_again", "static ngx_int_t"),
@@ -1225,6 +1237,9 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
         for value, where in ((0, "memory"), (1, "file")):
             with self.subTest(first=where):
                 self.case("body-stop", 0, value, "all")
+
+    def test_part_of_the_body_in_the_file_is_passed_before_the_rest(self):
+        self.case("body-tail", 0, 20000, "all")
 
     def test_method_name_comes_from_the_parsed_method(self):
         # NGX_HTTP_* from ngx_http_request.h

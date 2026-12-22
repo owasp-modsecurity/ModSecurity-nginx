@@ -20,6 +20,8 @@
 # As modsecurity-phase4-mode.t, over HTTP/3: such an intervention resets the
 # stream, and the other streams of the connection are not affected.
 #
+# With "modsecurity_phase4_mode safe" the response is completed instead.
+#
 # The proxied server sends the first 16k of a response at once and the rest a
 # second later, so the client has the header and data before the intervention.
 #
@@ -73,6 +75,11 @@ http {
         modsecurity_rules_file %%TESTDIR%%/rules.conf;
 
         location / {
+            proxy_pass http://127.0.0.1:8081/;
+        }
+
+        location /safe/ {
+            modsecurity_phase4_mode safe;
             proxy_pass http://127.0.0.1:8081/;
         }
 
@@ -133,12 +140,13 @@ $t->write_file('deny.txt', ('x' x $size) . 'LEAK');
 $t->write_file('redirect.txt', ('x' x $size) . 'MOVE');
 $t->write_file('small.txt', 'SEE-THIS');
 
-$t->run()->plan(15);
+$t->run()->plan(19);
 
 ###############################################################################
 
 my $s = Test::Nginx::HTTP3->new();
-my $r = get($s, '/clean.txt', '/deny.txt', '/redirect.txt', '/limit/clean.txt');
+my $r = get($s, ['/clean.txt', '/safe/deny.txt'],
+	['/deny.txt', '/redirect.txt', '/limit/clean.txt']);
 
 is($r->{'/deny.txt'}{status}, 200, 'deny - status already sent');
 cmp_ok(length($r->{'/deny.txt'}{body}), '>=', 16000, 'deny - body already sent');
@@ -157,7 +165,11 @@ is($r->{'/clean.txt'}{status}, 200, 'other stream - status');
 is(length($r->{'/clean.txt'}{body}), $size + 4, 'other stream - whole body');
 is($r->{'/clean.txt'}{end}, 'complete', 'other stream - response completed');
 
-$r = get($s, '/small.txt');
+is($r->{'/safe/deny.txt'}{status}, 200, 'safe - status');
+is(length($r->{'/safe/deny.txt'}{body}), $size + 4, 'safe - whole body');
+is($r->{'/safe/deny.txt'}{end}, 'complete', 'safe - response completed');
+
+$r = get($s, ['/small.txt'], []);
 is($r->{'/small.txt'}{body}, 'SEE-THIS', 'connection still usable');
 
 # or nginx waits for the client to close the connection
@@ -166,25 +178,33 @@ undef $s;
 $t->stop();
 
 like($t->read_file('error.log'), qr/\[id "1"\]/, 'deny - logged');
-unlike($t->read_file('error.log'), qr/header already sent|not enforced/,
-	'error log');
+like($t->read_file('error.log'),
+	qr/\[id "1"\].*\(not enforced: the response header.*GET \/safe\/deny\.txt /,
+	'safe - logged');
+unlike($t->read_file('error.log'),
+	qr/header already sent|not enforced.*GET \/(?!safe)/, 'error log');
 
 ###############################################################################
 
-# Requests $uri, which is expected to complete, and all @reset, which are
-# expected to be reset, at the same time on the connection $s.  Returns for
-# each the status, the location, the body, and how the response has ended:
-# complete, reset, or undef if neither came.
+# Requests all URIs in @$complete, which are expected to complete, and in
+# @$reset, which are expected to be reset, at the same time on the connection
+# $s.  Returns for each the status, the location, the body, and how the
+# response has ended: complete, reset, or undef if neither came.
 
 sub get {
-	my ($s, $uri, @reset) = @_;
+	my ($s, $complete, $reset) = @_;
 
-	my %sid = map { $s->new_stream({ path => $_ }) => $_ } @reset;
-	my $sid = $s->new_stream({ path => $uri });
-	$sid{$sid} = $uri;
+	my %sid = map { $s->new_stream({ path => $_ }) => $_ } @$reset;
+	my @fin;
 
-	my %r = map { $_ => { body => '' } } $uri, @reset;
-	my $frames = $s->read(all => [{ sid => $sid, fin => 1 }], wait => 5);
+	foreach my $uri (@$complete) {
+		my $sid = $s->new_stream({ path => $uri });
+		$sid{$sid} = $uri;
+		push @fin, { sid => $sid, fin => 1 };
+	}
+
+	my %r = map { $_ => { body => '' } } @$complete, @$reset;
+	my $frames = $s->read(all => \@fin, wait => 5);
 
 	while (@$frames) {
 		foreach my $frame (@$frames) {

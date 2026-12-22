@@ -28,8 +28,9 @@
 # SecResponseBodyLimitAction ProcessPartial is no intervention: only a rule
 # that matches in the part up to the limit is one.
 #
-# This is "modsecurity_phase4_mode off", the default: all requests are made
-# to a server without the directive and to one that has it.
+# This is "modsecurity_phase4_mode off", the default, and "strict": all
+# requests are made to a server without the directive and to two that have
+# it.  See modsecurity-phase4-safe.t for "safe".
 
 ###############################################################################
 
@@ -82,6 +83,15 @@ http {
         server_name  localhost;
 
         modsecurity_phase4_mode off;
+
+        include %%TESTDIR%%/locations.conf;
+    }
+
+    server {
+        listen       127.0.0.1:8083;
+        server_name  localhost;
+
+        modsecurity_phase4_mode strict;
 
         include %%TESTDIR%%/locations.conf;
     }
@@ -149,14 +159,16 @@ $t->write_file('redirect.txt', ('x' x $size) . 'MOVE');
 $t->write_file('early.txt', 'LEAK' . ('x' x $size));
 $t->write_file('small.txt', 'LEAK');
 
-$t->run()->plan(41);
+$t->run()->plan(60);
 
 ###############################################################################
 
 my ($r, $body, $complete, $time);
 
-foreach my $port (8080, 8082) {
-	my $mode = $port == 8080 ? 'default' : 'off';
+my %mode = (8080 => 'default', 8082 => 'off', 8083 => 'strict');
+
+foreach my $port (sort keys %mode) {
+	my $mode = $mode{$port};
 
 	# without an intervention
 
@@ -214,8 +226,8 @@ $t->stop();
 # the audit log has the status of the rule, not the one the client got
 
 my @records = audit($t->read_file('audit.log'), '/deny.txt');
-is(@records, 2, 'deny - audit log');
-is(grep({ /^HTTP\/1\.1 403/m } @records), 2, 'deny - status in audit log');
+is(@records, 3, 'deny - audit log');
+is(grep({ /^HTTP\/1\.1 403/m } @records), 3, 'deny - status in audit log');
 
 unlike($t->read_file('error.log'), qr/header already sent|not enforced/,
 	'error log');

@@ -260,7 +260,9 @@ typedef struct {
 #define NGX_HTTP_MODSECURITY_EARLY_HINTS_DROP  0
 #define NGX_HTTP_MODSECURITY_EARLY_HINTS_PASS  1
 
-#define NGX_HTTP_MODSECURITY_PHASE4_OFF  0
+#define NGX_HTTP_MODSECURITY_PHASE4_OFF     0
+#define NGX_HTTP_MODSECURITY_PHASE4_SAFE    1
+#define NGX_HTTP_MODSECURITY_PHASE4_STRICT  2
 
 
 typedef ngx_int_t (*ngx_http_modsecurity_resolv_header_pt)(ngx_http_request_t *r, ngx_str_t name, off_t offset);

@@ -219,7 +219,8 @@ ngx_http_modsecurity_redirect_failed(ngx_http_request_t *r,
  * request with: the status of the rule, or 500 when the intervention cannot
  * be processed.  Once the response header is sent neither can be applied,
  * and NGX_ERROR is returned instead.  A negative value therefore means
- * r->header_sent is set.
+ * r->header_sent is set.  With "modsecurity_phase4_mode safe" the
+ * intervention of a phase 4 rule is then only logged, and 0 is returned.
  *
  * A post_action runs the request through the phases again after its
  * response, with r->header_sent still set from that response.  Nothing is
@@ -235,6 +236,7 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
     int                           rc;
     int                           status;
     ngx_uint_t                    header_sent;
+    const char                   *not_enforced;
     size_t                        len;
     u_char                       *url;
     ngx_table_elt_t              *location;
@@ -296,12 +298,31 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
         goto done;
     }
 
+    not_enforced = NULL;
+
+    if (ctx->log_interventions_only) {
+        /* see ngx_http_modsecurity_access_process_intervention() */
+        not_enforced = "nginx did not accept the request line";
+
+    } else if (header_sent && ctx->response_body_processed
+               && mcf->phase4_mode == NGX_HTTP_MODSECURITY_PHASE4_SAFE)
+    {
+        /*
+         * A phase 4 rule: before the response body phase has run,
+         * libModSecurity only has the intervention of
+         * SecResponseBodyLimitAction Reject for the body filter, which is
+         * no rule and is enforced in every mode.
+         */
+        not_enforced = "the response header has already been sent";
+    }
+
     // logging to nginx error log can be disable by setting `modsecurity_use_error_log` to off
-    if (mcf->use_error_log && ctx->log_interventions_only) {
+    if (mcf->use_error_log && not_enforced != NULL) {
         ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
-                      "%s (not enforced: nginx did not accept the request line)",
+                      "%s (not enforced: %s)",
                       intervention.log != NULL
-                      ? intervention.log : "(no log message was specified)");
+                      ? intervention.log : "(no log message was specified)",
+                      not_enforced);
 
     } else if (mcf->use_error_log) {
         ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0, "%s",
@@ -309,11 +330,10 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
                       ? intervention.log : "(no log message was specified)");
     }
 
-    if (ctx->log_interventions_only) {
+    if (not_enforced != NULL) {
         /*
-         * See ngx_http_modsecurity_access_process_intervention(): logged
-         * above, not enforced.  The transaction keeps the status of the
-         * response nginx sends, for the audit log.
+         * Logged above, not enforced.  The transaction keeps the status of
+         * the response nginx sends, for the audit log.
          */
         status = 0;
         goto done;
@@ -848,6 +868,8 @@ static ngx_conf_enum_t ngx_http_modsecurity_early_hints[] = {
 
 static ngx_conf_enum_t ngx_http_modsecurity_phase4_mode[] = {
     { ngx_string("off"), NGX_HTTP_MODSECURITY_PHASE4_OFF },
+    { ngx_string("safe"), NGX_HTTP_MODSECURITY_PHASE4_SAFE },
+    { ngx_string("strict"), NGX_HTTP_MODSECURITY_PHASE4_STRICT },
     { ngx_null_string, 0 }
 };
 

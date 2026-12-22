@@ -459,7 +459,7 @@ Hints, the directive is accepted and has no effect.
 
 modsecurity_phase4_mode
 -----------------------
-**syntax:** *modsecurity_phase4_mode off*
+**syntax:** *modsecurity_phase4_mode off | safe | strict*
 
 **context:** *http, server, location*
 
@@ -475,13 +475,28 @@ client has already got the original status, and maybe part of the body.
   before stays with the client; for a proxied response that can be the whole
   body, because phase 4 runs at the end of the response. After a deny, the
   audit log has the status of the rule, not the one the client got.
+- `safe`: the response is not ended. The client gets all of it, **including
+  what the rule matched**, and the intervention is only logged: in the nginx
+  error log with the note `(not enforced: the response header has already been
+  sent)`, unless `modsecurity_use_error_log` is off, and in the audit log with
+  the status the client got. This is for sites that use phase 4 rules to
+  detect leaks and do not want responses cut short.
+- `strict`: the response is ended, as with `off`. Set it to ask for this
+  explicitly.
 
-`off` does not turn off phase 4: the rules run, and their interventions are
-logged. If the response header has not been sent yet, the client gets the
-status or the redirect of the rule. `SecResponseBodyLimitAction Reject` ends
-a response over the limit in the same way as a rule. If the response was cut
-short, because the client or the proxied server closed the connection, phase
-4 runs when the request is logged, and its interventions are only logged.
+`off` does not turn off phase 4: the rules run in all modes, and their
+interventions are logged. The mode is the one of the location that sends the
+response. All modes have in common:
+
+- If the response header has not been sent yet, the client gets the status or
+  the redirect of the rule.
+- `SecResponseBodyLimitAction Reject` ends a response over the limit, and so
+  does a failed response body phase. With `safe`, use
+  `SecResponseBodyLimitAction ProcessPartial` if large responses must not be
+  cut short.
+- If the response was cut short, because the client or the proxied server
+  closed the connection, phase 4 runs when the request is logged, and its
+  interventions are only logged.
 
 ## Compressed responses
 

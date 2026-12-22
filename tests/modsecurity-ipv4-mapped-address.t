@@ -27,6 +27,8 @@ use strict;
 
 use Test::More;
 
+use Socket qw/ CRLF /;
+
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
@@ -36,6 +38,21 @@ use Test::Nginx;
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
+
+plan(skip_all => 'no socket for both IPv6 and IPv4') unless eval {
+	require IO::Socket::IP;
+	my $s = IO::Socket::IP->new(
+		Proto => 'tcp',
+		LocalAddr => '::',
+		V6Only => 0,
+		Listen => 1
+	);
+	IO::Socket::INET->new(
+		Proto => 'tcp',
+		PeerAddr => '127.0.0.1',
+		PeerPort => $s->sockport()
+	);
+};
 
 my $t = Test::Nginx->new()->has(qw/http access/);
 
@@ -142,12 +159,29 @@ location /ipv6 {
         SecRule SERVER_ADDR "@ipMatch ::1" "t:none"
     ';
 }
+
+location /realip {
+    include %%TESTDIR%%/realip.conf;
+
+    modsecurity on;
+    modsecurity_rules '
+        SecRuleEngine On
+        SecRule REMOTE_ADDR "@streq 192.0.2.9" "id:8,phase:1,deny,status:403"
+    ';
+}
+EOF
+
+my $realip = $t->has_module('realip');
+
+$t->write_file('realip.conf', $realip ? <<'EOF' : '');
+set_real_ip_from 127.0.0.0/8;
+real_ip_header X-Real-IP;
 EOF
 
 $t->write_file($_, 'SEE-THIS') for qw/nginx remote-ipmatch remote-streq
-	server-ipmatch server-streq only mapped ipv6 audit/;
+	server-ipmatch server-streq only mapped ipv6 realip audit/;
 
-$t->try_run('no socket for both IPv6 and IPv4')->plan(18);
+$t->run()->plan(20);
 
 ###############################################################################
 
@@ -161,6 +195,13 @@ foreach my $socket ([8081, 'IPv4 socket'], [8080, 'socket for both']) {
 	is(status('/server-streq', $port), 403, "$name - SERVER_ADDR streq");
 	is(status('/only', $port), 200, "$name - only this network");
 	is(status('/mapped', $port), 200, "$name - mapped network");
+
+	SKIP: {
+		skip 'no realip', 1 unless $realip;
+
+		is(status('/realip', $port, undef, 'X-Real-IP: ::ffff:192.0.2.9'),
+			403, "$name - mapped address in the header for realip");
+	}
 }
 
 is(status('/audit', 8080), 200, 'audit log - request');
@@ -189,7 +230,7 @@ like($t->read_file('audit.log'),
 ###############################################################################
 
 sub status {
-	my ($uri, $port, $socket) = @_;
+	my ($uri, $port, $socket, $header) = @_;
 
 	$socket ||= IO::Socket::INET->new(
 		Proto => 'tcp',
@@ -197,7 +238,9 @@ sub status {
 	)
 		or die "Can't connect to nginx: $!\n";
 
-	my $r = http_get($uri, socket => $socket) || '';
+	my $r = http("GET $uri HTTP/1.0" . CRLF
+		. 'Host: localhost' . CRLF
+		. ($header ? $header . CRLF : '') . CRLF, socket => $socket) || '';
 
 	return $r =~ m!^HTTP/1\.1 (\d+)! ? $1 : 'no response';
 }

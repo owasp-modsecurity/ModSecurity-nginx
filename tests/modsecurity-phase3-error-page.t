@@ -221,7 +221,7 @@ http {
 }
 EOF
 
-mkdir($t->testdir() . '/list');
+mkdir($t->testdir() . '/list') or die "Can't create directory: $!\n";
 
 $t->write_file('file.html', 'DENIED-RESPONSE' x 100);
 $t->write_file('list/DENIED-RESPONSE', '');

@@ -27,7 +27,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(9);
+my $t = Test::Nginx->new()->has(qw/http/)->plan(13);
 
 $t->write_file('error.log', '');
 
@@ -115,6 +115,53 @@ http {
 
 EOF
 
+$t->write_file_expand('bad-phase4-mode.conf', <<'EOF');
+
+%%TEST_GLOBALS%%
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen       127.0.0.1:%%PORT_8080%%;
+        server_name  localhost;
+
+        location / {
+            modsecurity on;
+            modsecurity_phase4_mode on;
+        }
+    }
+}
+
+EOF
+
+$t->write_file_expand('dup-phase4-mode.conf', <<'EOF');
+
+%%TEST_GLOBALS%%
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen       127.0.0.1:%%PORT_8080%%;
+        server_name  localhost;
+
+        location / {
+            modsecurity on;
+            modsecurity_phase4_mode off;
+            modsecurity_phase4_mode off;
+        }
+    }
+}
+
+EOF
+
 ###############################################################################
 
 # Run "nginx -t" on one of the configurations above, the way Test::Nginx's own
@@ -165,5 +212,15 @@ isnt($rc, 0, 'duplicated rule id rejected on merge');
 like($out, qr/Rule id: 7777 is duplicated\s+in \S*bad-merge\.conf:\d+$/m,
 	'merge error message intact');
 no_leak($out, 'merge error released');
+
+($rc, $out) = nginx_t($t, 'bad-phase4-mode.conf');
+isnt($rc, 0, 'unknown modsecurity_phase4_mode rejected');
+like($out, qr/invalid value "on" in \S*bad-phase4-mode\.conf:\d+$/m,
+	'unknown modsecurity_phase4_mode error message');
+
+($rc, $out) = nginx_t($t, 'dup-phase4-mode.conf');
+isnt($rc, 0, 'duplicate modsecurity_phase4_mode rejected');
+like($out, qr/"modsecurity_phase4_mode" directive is duplicate in \S*dup-phase4-mode\.conf:\d+$/m,
+	'duplicate modsecurity_phase4_mode error message');
 
 ###############################################################################

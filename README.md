@@ -59,7 +59,7 @@ Further information about building nginx third-party modules is available [here]
 # Usage
 
 ModSecurity for nginx extends your nginx configuration directives.
-It adds six new directives and they are:
+It adds eight new directives and they are:
 
 modsecurity
 -----------
@@ -456,6 +456,32 @@ example) has no transaction.
 
 On nginx versions before 1.29.0, and on freenginx, which has no Early
 Hints, the directive is accepted and has no effect.
+
+modsecurity_phase4_mode
+-----------------------
+**syntax:** *modsecurity_phase4_mode off*
+
+**context:** *http, server, location*
+
+**default:** *off*
+
+Sets what happens when a phase 4 (`RESPONSE_BODY`) rule denies or redirects a
+response whose header nginx has already sent. nginx sends the header before
+the body reaches phase 4, so this is the normal case for a phase 4 rule: the
+client has already got the original status, and maybe part of the body.
+
+- `off`: the response is ended where it is. Over HTTP/1.x the connection is
+  closed, over HTTP/2 and HTTP/3 the stream is reset. What has been sent
+  before stays with the client; for a proxied response that can be the whole
+  body, because phase 4 runs at the end of the response. After a deny, the
+  audit log has the status of the rule, not the one the client got.
+
+`off` does not turn off phase 4: the rules run, and their interventions are
+logged. If the response header has not been sent yet, the client gets the
+status or the redirect of the rule. `SecResponseBodyLimitAction Reject` ends
+a response over the limit in the same way as a rule. If the response was cut
+short, because the client or the proxied server closed the connection, phase
+4 runs when the request is logged, and its interventions are only logged.
 
 ## Compressed responses
 

@@ -178,6 +178,16 @@ newest() {
   sort -V | tail -n 1
 }
 
+# Whether version $1 is newer than version $2, both X.Y.
+is_newer() {
+  local major="${1%%.*}" minor="${1#*.}" other_major="${2%%.*}" other_minor="${2#*.}"
+  if [[ "$major" != "$other_major" ]]; then
+    (( 10#$major > 10#$other_major ))
+  else
+    (( 10#$minor > 10#$other_minor ))
+  fi
+}
+
 # Prints the series X.Y that entry $1 of the nginx_version list ("X.Y.x" or
 # "release-X.Y.Z") builds, or nothing ("master").
 series_of() {
@@ -241,7 +251,7 @@ update_nginx() {
   fi
 
   items=$(list_items "$work/stage.$stage" "$nginx_key")
-  listed=$(while read -r item; do series_of "$item"; done < <(cut -f3 <<< "$items"))
+  listed=$(cut -f3 <<< "$items" | while read -r item; do series_of "$item"; done)
   if [[ -z "$listed" ]]; then
     echo "::notice::the ${nginx_key} list of ${matrix} names no release series: there is none to compare the nginx releases with"
     nginx_done=1
@@ -253,7 +263,7 @@ update_nginx() {
   # each newer series, oldest first, above the newest one listed: the list
   # stays newest first
   while read -r series; do
-    if [[ "$(printf '%s\n' "$series" "$newest_listed" | newest)" == "$newest_listed" ]]; then
+    if ! is_newer "$series" "$newest_listed"; then
       continue
     fi
     if is_rejected "add nginx ${series}.x"; then
@@ -531,17 +541,19 @@ status_text() {
 update_images() {
   local key="$1" pattern="$2"
   local items listed newest_listed remaining label status n width
-  local item_n item_width item version
+  local item_n item_width item version available
 
   items=$(list_items "$next" "$key")
   listed=$(cut -f3 <<< "$items")
   newest_listed=$(awk -F- '{ print $2 }' <<< "$listed" | newest)
   remaining=$(grep -c '' <<< "$listed")
+  available=$(PATTERN="^(${pattern})\$" awk -F'\t' '
+    $2 == "ga" && $1 ~ ENVIRON["PATTERN"] { print $1 }' <<< "$images" | sort -u -V)
 
   while read -r label; do
+    [[ -n "$label" ]] || continue
     version="${label#*-}"
-    if [[ "$(image_status "$label")" != ga \
-          || "$(printf '%s\n' "$version" "$newest_listed" | newest)" == "$newest_listed" ]]; then
+    if [[ "$(image_status "$label")" != ga ]] || ! is_newer "$version" "$newest_listed"; then
       continue
     fi
     if is_rejected "add ${label}"; then
@@ -551,8 +563,7 @@ update_images() {
     n=""
     while IFS=$'\t' read -r item_n item_width item _; do
       width="$item_width"
-      if [[ "$item" =~ ^(${pattern})$ \
-            && "$(printf '%s\n' "${item#*-}" "$version" | newest)" != "$version" ]]; then
+      if [[ "$item" =~ ^(${pattern})$ ]] && is_newer "${item#*-}" "$version"; then
         n="$item_n"
         break
       fi
@@ -561,7 +572,7 @@ update_images() {
     edit_line insert "$n" "" "$(item_line "$width" "$label" "")" || return 0
     remaining=$((remaining + 1))
     image_entries+=("- add ${label}: $(image_link "$label")")
-  done < <(awk -F'\t' '$2 == "ga" { print $1 }' <<< "$images" | grep -E "^(${pattern})\$" | sort -u -V)
+  done <<< "$available"
 
   while read -r label; do
     status=$(image_status "$label")

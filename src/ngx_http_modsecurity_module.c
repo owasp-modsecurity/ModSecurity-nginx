@@ -990,6 +990,7 @@ ngx_http_modsecurity_init(ngx_conf_t *cf)
 #if defined(nginx_version) && nginx_version >= 1013004
     ngx_http_handler_pt *h_precontent;
 #endif
+    ngx_http_handler_pt *h_content;
     ngx_http_handler_pt *h_log;
     ngx_http_core_main_conf_t *cmcf;
     int rc = 0;
@@ -1050,6 +1051,15 @@ ngx_http_modsecurity_init(ngx_conf_t *cf)
     }
     *h_precontent = ngx_http_modsecurity_precontent_handler;
 #endif
+
+    /* the body of a PUT for the dav module, which has its handler there too */
+    h_content = ngx_array_push(&cmcf->phases[NGX_HTTP_CONTENT_PHASE].handlers);
+    if (h_content == NULL)
+    {
+        dd("Not able to create a new NGX_HTTP_CONTENT_PHASE handle");
+        return NGX_ERROR;
+    }
+    *h_content = ngx_http_modsecurity_content_handler;
 
 
     /**

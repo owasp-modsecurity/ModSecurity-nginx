@@ -100,6 +100,31 @@ http {
         location /static/ {
         }
 
+        # try_files finds the file, and the dav module replaces it
+
+        location /tried/ {
+            try_files $uri =404;
+            dav_methods PUT DELETE;
+        }
+
+        # try_files passes the request on
+
+        location /app/ {
+            try_files /none @app;
+        }
+
+        location @app {
+            proxy_pass http://127.0.0.1:8081;
+            add_header X-Body "$request_body";
+        }
+
+        # the directory is removed after the start
+
+        location /error/ {
+            client_body_temp_path %%TESTDIR%%/gone;
+            dav_methods PUT DELETE;
+        }
+
         location /proxy/ {
             proxy_pass http://127.0.0.1:8081/;
         }
@@ -112,14 +137,21 @@ http {
         location / {
             dav_methods PUT DELETE;
         }
+
+        location /app/ {
+            return 200;
+        }
     }
 }
 EOF
 
-mkdir($t->testdir() . "/$_") for qw/access only phase3 phase3\/page static proxy/;
+mkdir($t->testdir() . "/$_") for qw/access error only phase3 phase3\/page static proxy tried/;
 $t->write_file('403.html', 'CUSTOM 403');
+$t->write_file('tried/a.txt', 'OLD');
 
-$t->run()->plan(26);
+$t->run()->plan(33);
+
+rmdir($t->testdir() . '/gone') or die "Can't remove directory: $!\n";
 
 ###############################################################################
 
@@ -139,6 +171,11 @@ is(content($t, 'empty.txt'), '', 'empty - file');
 like(put('/chunked.txt', 'SEE-THIS', 1), qr/^HTTP\/1\.1 201 /,
 	'chunked - created');
 is(content($t, 'chunked.txt'), 'SEE-THIS', 'chunked - file');
+
+like(http('PUT /later.txt HTTP/1.0' . CRLF . 'Content-Length: 8' . CRLF . CRLF,
+	sleep => 0.2, body => 'SEE-THIS'), qr/^HTTP\/1\.1 201 /,
+	'body sent later - created');
+is(content($t, 'later.txt'), 'SEE-THIS', 'body sent later - file');
 
 like(put('/only/a.txt', 'SEE-THIS'), qr/^HTTP\/1\.1 201 /,
 	'client_body_in_file_only - created');
@@ -185,6 +222,20 @@ like(put('/static/a.txt', 'SEE-THIS'), qr/^HTTP\/1\.1 405 /,
 	'no dav_methods - not allowed');
 like(put('/proxy/proxied.txt', 'SEE-THIS'), qr/^HTTP\/1\.1 201 /,
 	'proxied - created');
+
+like(put('/tried/a.txt', 'SEE-THIS'), qr/^HTTP\/1\.1 204 /,
+	'try_files - replaced');
+is(content($t, 'tried/a.txt'), 'SEE-THIS', 'try_files - file');
+
+# $request_body is empty for a body in a file
+
+like(put('/app/a', 'SEE-THIS'), qr/^HTTP\/1\.1 200 .*^X-Body: SEE-THIS\x0d$/ms,
+	'try_files to a proxy - body in memory');
+
+# the file cannot be created
+
+like(put('/error/a.txt', 'SEE-THIS'), qr/^HTTP\/1\.1 500 /, 'write error');
+ok(!-e $t->testdir() . '/error/a.txt', 'write error - no file');
 
 # no file is left behind
 

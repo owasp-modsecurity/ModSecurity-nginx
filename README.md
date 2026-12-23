@@ -96,8 +96,8 @@ has been read on to the subrequests. When nginx serves a page itself and the
 request for it has a body, the backend of an SSI include, `add_before_body` or
 `add_after_body` therefore gets that body too. With `modsecurity off`, it gets
 the body only if something else has read it, such as `mirror`, or `proxy_pass`
-for the page. To keep the body from that backend, set an empty one in the
-location of the included content:
+for the page. To keep the body from that backend with `proxy_pass`, set an
+empty one in the location of the included content:
 
 ```nginx
 location /include/ {
@@ -106,7 +106,27 @@ location /include/ {
 }
 ```
 
-A request that a client sends to this location directly loses its body as well.
+`fastcgi_pass` and `uwsgi_pass` have no such directive. Turn off
+`fastcgi_pass_request_body` or `uwsgi_pass_request_body`, and set an empty
+length after the parameters are included, or the backend gets the length of a
+body that does not come:
+
+```nginx
+location /fragment/ {
+    include fastcgi_params;
+    fastcgi_param CONTENT_LENGTH "";
+    fastcgi_pass_request_body off;
+    fastcgi_pass backend;
+}
+```
+
+With `scgi_pass`, nginx sends the length of the client's body in any case, and
+`grpc_pass` always passes the body on. For these two, use the location with
+`proxy_pass` above, and let it pass the request to another `server` of nginx
+that has the `scgi_pass` or `grpc_pass`.
+
+A request that a client sends to such a location directly loses its body as
+well.
 
 ModSecurity inspects the request (phases 1 and 2) in the access phase of nginx, after `limit_req` and `limit_conn`.
 With `satisfy any`, an access module whose handler runs before the connector's can admit the client and end the access phase first; an access module loaded with `load_module` usually does, whatever the order of the `load_module` lines.

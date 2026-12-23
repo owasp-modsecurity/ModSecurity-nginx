@@ -469,6 +469,8 @@ class UbuntuTests(MatrixFixture):
             ("[Ubuntu] Ubuntu 24.04", "`ubuntu-24.04` will be retiring December 1."),
             ("[Ubuntu] Ubuntu 24.04", "`ubuntu-24.04` will retire.\n\nUse `ubuntu-26.04`."),
             ("[Ubuntu] Ubuntu 24.04", "`ubuntu-24.04` has now been deprecated."),
+            ("[Ubuntu] Ubuntu 24.04", "`ubuntu-24.04` will retire within 60 days."),
+            ("[Ubuntu] Ubuntu 24.04", "`ubuntu-24.04` is retiring over the next months."),
         ):
             with self.subTest(title=title, body=body):
                 self._matrix(BASE_MATRIX)

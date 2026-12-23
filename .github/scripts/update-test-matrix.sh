@@ -401,8 +401,8 @@ read_images() {
       in_title = "(ubuntu|macos|windows( server)?)[ `]+[0-9]+(\\.[0-9]+)?`?( [a-z]+)?" \
         " ((based |actions )?runner images?" ends "|retirement)"
       # what follows "will retire" and "is retiring" if the image is retired
-      when = "(on|in|by|from|after|before|at|as|and|with|soon|starting|beginning|effective" \
-        "|this|next|later|early|today|january|february|march|april|may|june|july|august" \
+      when = "(on|in|by|from|after|before|until|through|during|within|over|at|around|as|and|with" \
+        "|no|soon|starting|beginning|effective|this|next|later|early|today|january|february|march|april|may|june|july|august" \
         "|september|october|november|december|[0-9]+[-/][0-9/-]+)"
     }
     function announce(image) {

@@ -416,20 +416,20 @@ Turns on or off the request body inspection.
 
 When turned off, the connector does not read and buffer the request body and
 does not feed it to ModSecurity, so `REQUEST_BODY`, `ARGS_POST`, `FILES` and
-the other body related variables are empty.  Phase 2 rules are still executed
-(with `SecRequestBodyAccess On`; libmodsecurity skips phase 2 entirely when it
-is `Off`), hence rules matching on `ARGS`, `REQUEST_HEADERS` and friends keep
-working.  The request body is then read by the content handler with nginx's
-own settings, which means that directives such as `proxy_request_buffering off`
-are effective again.
+the other body related variables are empty.  Phase 2 rules are still executed,
+hence rules matching on `ARGS`, `REQUEST_HEADERS` and friends keep working
+(with `SecRequestBodyAccess Off`, libmodsecurity 3.0.17 and earlier skip
+phase 2 entirely).  The request body is then read by the content handler with
+nginx's own settings, which means that directives such as
+`proxy_request_buffering off` are effective again.
 
 As no body reaches ModSecurity, `SecRequestBodyLimit`,
 `SecRequestBodyNoFilesLimit` and `SecRequestBodyLimitAction` are not enforced
 in such a location; only nginx's `client_max_body_size` limits the body size.
 
-The body processors still run, on an empty body.  The URLENCODED, MULTIPART
-and JSON processors accept it, but the XML processor fails to parse an empty
-document and sets `REQBODY_ERROR`, so with the recommended rules 200000 and
+With `SecRequestBodyAccess On`, the body processors still run, on an empty
+body.  The URLENCODED, MULTIPART and JSON processors accept it, but the XML
+processor fails to parse an empty document and sets `REQBODY_ERROR`, so with the recommended rules 200000 and
 200002 every XML request to such a location is rejected with 400.  Remove rule
 200000 there: `modsecurity_rules 'SecRuleRemoveById 200000';`.
 
@@ -451,9 +451,10 @@ transaction, as after a redirect into a location with other rules (see
 - A redirect from `on` to `off` does not undo the inspection already done.
 
 This is useful for locations handling large uploads, encrypted payloads, or
-for locations where `SecRequestBodyAccess Off` is already set: libmodsecurity
-copies the request body regardless of `SecRequestBodyAccess`, so turning this
-directive off is the only way to avoid that cost.
+for locations where `SecRequestBodyAccess Off` is already set: the connector
+does not see that setting and still has nginx read and buffer the whole body,
+which libmodsecurity 3.0.17 and earlier also copy.  Set this directive to `off`
+there to avoid that cost.
 
 This directive is a per-location opt-out.  It does not make the connector
 inspect the body while it is streamed to the backend: with `on`, the whole

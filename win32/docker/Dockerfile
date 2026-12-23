@@ -4,8 +4,8 @@
 #
 #  * Building nginx on the Win32 platform with Visual C
 #    * https://nginx.org/en/docs/howto_build_on_win32.html
-#  * libModSecurity Windows build information
-#    * https://github.com/owasp-modsecurity/ModSecurity/blob/v3/master/build/win32/README.md
+#  * libModSecurity releases, with prebuilt Windows packages
+#    * https://github.com/owasp-modsecurity/ModSecurity/releases
 #  * ModSecurity-nginx - Compilation
 #    * https://github.com/owasp-modsecurity/ModSecurity-nginx#compilation
 
@@ -24,7 +24,6 @@ ARG CHANNEL_URL=https://aka.ms/vs/17/release/channel
 ADD ${CHANNEL_URL} C:\TEMP\VisualStudio.chman
 
 # download and install Build Tools for Visual Studio 2022 for native desktop workload.
-# (libModSecurity's vcbuild.bat uses the "Visual Studio 17 2022" CMake generator)
 # The aka.ms links always serve the current VS 2022 release, so they have no
 # fixed SHA-256; the Visual Studio Installer checks the packages it downloads.
 ADD https://aka.ms/vs/17/release/vs_buildtools.exe C:\TEMP\vs_buildtools.exe
@@ -34,6 +33,11 @@ RUN C:\TEMP\InstallBuildTools.cmd C:\TEMP\vs_buildtools.exe --quiet --wait --nor
     --add Microsoft.VisualStudio.Workload.VCTools  `
     --includeRecommended `
     --installPath C:\BuildTools
+
+# update-pinned-versions.yml proposes newer Git for Windows, Strawberry Perl,
+# MSYS2 and libModSecurity releases once a week and rewrites their ARG lines
+# below (and the installer links in win32/README.md): keep the ARG NAME=value
+# format.
 
 # download & install git
 # (the installer of a .windows.N release with N > 1 is named Git-<version>.N-64-bit.exe)
@@ -50,18 +54,6 @@ RUN powershell -NoProfile -Command "if ((Get-FileHash -Algorithm SHA256 $env:INS
         -ne $env:GIT_SHA256) { throw ('SHA-256 mismatch: ' + $env:INSTALLER) }" && `
     %INSTALLER% /SP- /VERYSILENT /SUPPRESSMSGBOXES /NOCANCEL `
     /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /LOADINF=git.inf
-
-# download & setup conan (for libModSecurity build)
-ARG CONAN_VERSION=2.35.0
-ARG CONAN_BINARY=conan-${CONAN_VERSION}-windows-x86_64-installer.exe
-ARG CONAN_URL=https://github.com/conan-io/conan/releases/download/${CONAN_VERSION}/${CONAN_BINARY}
-ARG CONAN_SHA256=427d1c6d7e2027766df56956a0d3904529d232dc55cb59be3ffb228027e5b421
-
-ARG INSTALLER=C:\TEMP\${CONAN_BINARY}
-ADD ${CONAN_URL} ${INSTALLER}
-RUN powershell -NoProfile -Command "if ((Get-FileHash -Algorithm SHA256 $env:INSTALLER).Hash `
-        -ne $env:CONAN_SHA256) { throw ('SHA-256 mismatch: ' + $env:INSTALLER) }" && `
-    %INSTALLER% /SP- /VERYSILENT /SUPPRESSMSGBOXES
 
 # download & setup Strawberry Perl (nginx requires a native Windows perl version to build)
 ARG PERL_VERSION=5.42.3.1
@@ -128,31 +120,32 @@ ARG NGINX_LIBS_DIR=${NGINX_DIR}\objs\lib
 
 # libModSecurity
 #
+# The prebuilt Windows package (x64, Release) of a libModSecurity v3 release,
+# as in the Windows jobs of test.yml: building libModSecurity and its
+# dependencies from source takes about half an hour. build-nginx.sh uses
+# include and lib of the package, and nginx.exe starts only with the DLL next
+# to it, in objs.
+# Use the release of LIBMODSECURITY_VERSION in test.yml, whose package has a
+# build provenance attestation: update-pinned-versions.yml checks that for a
+# newer release, this build only the SHA-256 sum. (v3.0.19 has none.)
+#
 
 WORKDIR ${NGINX_LIBS_DIR}
 
-ARG MOD_SECURITY_TAG=v3/master
-RUN git clone -c advice.detachedHead=false --depth 1 --branch %MOD_SECURITY_TAG% https://github.com/owasp-modsecurity/ModSecurity.git
+ARG MOD_SECURITY_VERSION=3.0.18
+ARG MOD_SECURITY_PACKAGE=libmodsecurity-v${MOD_SECURITY_VERSION}-windows-x64
+ARG MOD_SECURITY_URL=https://github.com/owasp-modsecurity/ModSecurity/releases/download/v${MOD_SECURITY_VERSION}/${MOD_SECURITY_PACKAGE}.zip
+ARG MOD_SECURITY_SHA256=7e2b9cbe807d6a723b64f3f396b04ce3b9f4f1308457242d5e983668ef490442
 
-ARG MOD_SECURITY_DIR=${NGINX_LIBS_DIR}\ModSecurity
-WORKDIR ${MOD_SECURITY_DIR}
-
-# fetch submodules (bindings/python, others/libinjection, others/mbedtls,
-# test/test-cases/secrules-language-tests), recursively: the build needs
-# mbedtls' own tf-psa-crypto submodule; then set up the conan profile for the
-# MSVC compiler, build, and copy the DLL to objs.
-# Conan builds the dependencies without a prebuilt binary from source. As in
-# test.yml, their source downloads retry 10 times, 30 seconds apart, instead
-# of Conan's default of 2 retries, 5 seconds apart.
-RUN git submodule update --init --recursive && `
-    C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat && conan profile detect --force && `
-    powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; `
-        $conanHome = conan config home; `
-        if ($LASTEXITCODE -or -not $conanHome) { throw 'conan config home failed' }; `
-        Add-Content (Join-Path $conanHome 'global.conf') `
-            'tools.files.download:retry=10', 'tools.files.download:retry_wait=30'" && `
-    vcbuild.bat && `
-    copy build\win32\build\Release\libModSecurity.dll ..\..
+ARG INSTALLER=C:\TEMP\${MOD_SECURITY_PACKAGE}.zip
+ADD ${MOD_SECURITY_URL} ${INSTALLER}
+RUN powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; `
+        $ProgressPreference = 'SilentlyContinue'; `
+        if ((Get-FileHash -Algorithm SHA256 $env:INSTALLER).Hash `
+        -ne $env:MOD_SECURITY_SHA256) { throw ('SHA-256 mismatch: ' + $env:INSTALLER) }; `
+        Expand-Archive $env:INSTALLER ." && `
+    move %MOD_SECURITY_PACKAGE% ModSecurity && `
+    copy ModSecurity\bin\libModSecurity.dll ..
 
 # ModSecurity-nginx
 # (build-nginx.sh fetches PCRE2, zlib & OpenSSL with its .github/scripts)

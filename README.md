@@ -98,13 +98,14 @@ A request that has not been inspected yet then goes uninspected, and one that an
 
 On a socket that accepts both IPv6 and IPv4 (`listen [::]:80 ipv6only=off;`),
 the rules and the audit log get the IPv4 address of an IPv4 client and of the
-server, `192.0.2.1`, as `allow`, `deny` and `geo` of nginx do. The connector up
-to v1.0.6 passed on the IPv4-mapped form, `::ffff:192.0.2.1`. **When you
-upgrade, rewrite such addresses and networks in your rules as IPv4** (for
-example in `@ipMatch` and in the files for `@ipMatchFromFile`), also in rules
-that block clients: they no longer match. Persistent collections with the
-address as key (`initcol:ip=%{REMOTE_ADDR}`) start again under the IPv4
-address.
+server, `192.0.2.1`, as `allow`, `deny` and `geo` of nginx do. The same goes, on
+any socket, for a client address in this form that the realip module takes from
+a header. The connector up to v1.0.6 passed on the IPv4-mapped form,
+`::ffff:192.0.2.1`. **When you upgrade, rewrite such addresses and networks in
+your rules as IPv4** (for example in `@ipMatch` and in the files for
+`@ipMatchFromFile`), also in rules that block clients: they no longer match.
+Persistent collections with the address as key (`initcol:ip=%{REMOTE_ADDR}`)
+start again under the IPv4 address.
 
 When nginx fails to read a request body that is already being read (an
 invalid chunk, or a chunked or HTTP/2 body that goes over

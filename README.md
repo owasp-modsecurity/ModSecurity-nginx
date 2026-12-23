@@ -505,6 +505,122 @@ SecRule RESPONSE_HEADERS:Content-Encoding "@rx (?:^|,)[ \t]*(?:x-gzip|gzip|defla
         SecRule RESPONSE_STATUS "!@rx ^(?:204|304)$"
 ```
 
+# Performance considerations
+
+## Request body
+
+When `modsecurity` is on, the connector reads the **whole** request body in
+nginx's ACCESS phase, before the content handler (for example `proxy_pass`)
+runs, and passes it to libmodsecurity, which keeps its own copy.
+
+* Only `modsecurity off` avoids the buffering in nginx (apart from a request
+  blocked in phase 1, which is rejected before its body is read). The
+  connector does not see `SecRuleEngine` and `SecRequestBodyAccess`, so they
+  make no difference to it.
+* From libmodsecurity 3.0.18, `SecRuleEngine Off` and
+  `SecRequestBodyAccess Off` avoid the copy in libmodsecurity. Version 3.0.17
+  and earlier copy the body with any setting. `DetectionOnly` avoids neither.
+  What counts here and below is the setting in effect for the transaction: a
+  rule can change it with `ctl:ruleEngine` or `ctl:requestBodyAccess`.
+
+Consequences:
+
+* `proxy_request_buffering off` has no effect in such locations: the body has
+  already been buffered by the time the proxy module sees it. The same goes
+  for `fastcgi_request_buffering`, `scgi_request_buffering` and
+  `uwsgi_request_buffering`. `grpc_pass`, which never buffers the request
+  body, is affected as well: a client-streaming or bidirectional gRPC call
+  stalls, because the connector waits for the end of the request stream
+  before anything is passed to the backend.
+* A body that does not fit in nginx's body buffer is written to a temporary
+  file under `client_body_temp_path`. Over HTTP/1.x with a Content-Length,
+  bodies up to about 1.25 times `client_body_buffer_size` (twice the system
+  page size, 8k on most platforms) stay in memory; chunked and HTTP/2 bodies
+  spill once they exceed `client_body_buffer_size`.
+* The connector reads a spilled file back in pieces of 64k and passes them to
+  libmodsecurity, which keeps the body in memory up to `SecRequestBodyLimit`:
+  ModSecurity v3 has no `SecRequestBodyInMemoryLimit` (the rule parser rejects
+  it). The spill costs a write and a read, and saves no memory when
+  libmodsecurity keeps a copy. When it does not (see above), the spill does
+  keep the body out of memory, but the file is still read.
+* Raising `client_body_buffer_size` avoids the spill, but every body
+  without a Content-Length, every body that spills and every HTTP/3 body gets
+  a buffer of the full size (otherwise a body that stays in memory gets one
+  of its own size, and an HTTP/1.x body that fits in the rest of the request
+  header buffer needs none), so a large value multiplies worker memory under
+  concurrency. Size it against the bodies you actually expect, not against
+  `client_max_body_size`, which only decides which requests are accepted, nor
+  against `SecRequestBodyLimit`, which is applied after the connector has
+  already read the body.
+* The spilled file keeps its name under `client_body_temp_path` for the
+  duration of the request, because the connector asks nginx for a persistent
+  file; it is created with mode 0600 and deleted when the request ends (unless
+  `client_body_in_file_only on` asks nginx to keep it). nginx creates a
+  missing `client_body_temp_path` with mode 0700, but never removes group or
+  other access from an existing directory: keep that directory private to
+  the nginx user. A tmpfs-backed `client_body_temp_path` keeps the spill off
+  disk, unless the system swaps it out, at the price of holding it in RAM.
+* With `SecRequestBodyAccess On`, libmodsecurity holds about three copies of
+  the body until the transaction ends: its own buffer and the `FULL_REQUEST`
+  and `REQUEST_BODY` variables set in phase 2, plus temporary copies while
+  phase 2 runs.
+* With `SecRequestBodyAccess Off`, libmodsecurity 3.0.17 and earlier still run
+  the request body processor (multipart, urlencoded, or JSON/XML when selected
+  with `ctl:requestBodyProcessor`) over the copy, and then skip the phase 2
+  rules. From 3.0.18 neither the copy nor the parsing happens, and the phase 2
+  rules still run, without the body.
+* When the body is parsed and `SecRequestBodyNoFilesLimit` is set, a body over
+  it skips the urlencoded, JSON and XML parsers; multipart is always parsed.
+
+## Response body
+
+The connector asks nginx to keep every response body that is not compressed (see
+[Compressed responses](#compressed-responses)) in memory
+(`filter_need_in_memory`), and passes each of its buffers to libmodsecurity.
+Only `modsecurity off` avoids this: `SecResponseBodyAccess` and `SecRuleEngine`
+make no difference to the connector. They do to the copy in libmodsecurity: from
+3.0.18 it copies nothing with `SecRuleEngine Off` or without
+`SecResponseBodyAccess On`, while 3.0.17 and earlier copy the response
+regardless.
+
+* A file-backed response (a static file, or a proxied response buffered to
+  disk) is read into memory in `output_buffers`-sized pieces (default
+  `2 32k`) before it is passed on, so nginx's own extra memory per request
+  stays bounded by `output_buffers`. `sendfile` is still used to transmit it,
+  so the cost is the extra read and copy rather than the loss of `sendfile`.
+* Where it copies the response, libmodsecurity accumulates a copy of the whole
+  body, up to `SecResponseBodyLimit` and according to
+  `SecResponseBodyLimitAction`. It skips responses whose Content-Type is not in
+  the `SecResponseBodyMimeType` list, if there is one: to limit the copy, list
+  only the types you inspect. With `SecResponseBodyAccess On`, phase 4 also
+  keeps the `RESPONSE_BODY` variable next to that copy, so about two copies.
+* `SecResponseBodyLimitAction Reject` cannot send a 403, because the response
+  headers are already out: the connector aborts the response once the limit is
+  reached, so the client receives a truncated one. With
+  `SecRuleEngine DetectionOnly` the response is not aborted.
+* With libmodsecurity 3.0.17 and earlier, do not use
+  `SecResponseBodyMimeTypesClear` to turn response inspection off: if it leaves
+  the list empty, every response is copied, but phase 4 inspects none of them.
+  From 3.0.18 they are not copied either.
+* Phase 4 runs on the buffer that ends the response, after the response
+  headers have been committed and earlier buffers have been passed on. A
+  disruptive phase 4 action can therefore neither send its status nor
+  redirect: the connector aborts the response. For a static file the client
+  usually receives nothing, but for a proxied response it may already have
+  received the whole body, so do not rely on phase 4 to stop a backend from
+  leaking data.
+
+## Rules loading
+
+Each `modsecurity_rules_file` directive parses and compiles the referenced
+file again. Load a large rule set such as the OWASP Core Rule Set once at the
+`http` level and only toggle `modsecurity on|off` per server or location.
+The rule objects are then shared, but every `server` and `location` block,
+including those with `modsecurity off` or without any modsecurity directive,
+still gets its own rules set into which the enclosing level's rules are
+merged at configuration load, so configuration load time and memory grow
+with the number of locations times the number of rules.
+
 # Contributing
 
 As an open source project we invite (and encourage) anyone from the community to contribute to our project. This may take the form of: new

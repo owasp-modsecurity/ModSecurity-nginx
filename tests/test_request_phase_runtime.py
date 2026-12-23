@@ -84,15 +84,20 @@ typedef struct {
     unsigned log_interventions_only:1;
     unsigned response_body_processed:1;
     unsigned access_fallback:1;
+    unsigned intervention_named:1;
     void *rules_origin;
+    ngx_int_t intervention_status;
 } ngx_http_modsecurity_ctx_t;
-typedef struct { int enable; void *rules_origin; } ngx_http_modsecurity_conf_t;
+typedef struct {
+    int enable, enable_in_location; void *rules_origin;
+} ngx_http_modsecurity_conf_t;
 typedef struct { ngx_uint_t satisfy; } ngx_http_core_loc_conf_t;
 typedef struct { ngx_str_t server_name; } ngx_http_core_srv_conf_t;
 struct ngx_http_request_s {
     ngx_pool_t *pool; ngx_connection_t *connection; ngx_http_request_t *main;
-    int count, http_version, header_sent, error_page;
+    int count, http_version, http_major, http_minor, header_sent, error_page, post_action;
     int internal, discard_body, expect_tested, keepalive, lingering_close, filter_finalize;
+    int reading_body;
     ngx_uint_t method;
     u_char *request_start, *request_end, *method_end;
     ngx_str_t request_line, http_protocol, unparsed_uri, method_name;
@@ -182,6 +187,7 @@ static u_char *ngx_strlchr(u_char *p, u_char *last, u_char c)
 #define NGX_LOG_WARN 5
 #define NGX_LOG_DEBUG_HTTP 0x100
 #define ngx_log_debug0(level, log, err, fmt) ((void)(log))
+#define ngx_log_debug1(level, log, err, fmt, arg1) ((void)(log), (void)(arg1))
 #define dd(...) ((void)0)
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; \
@@ -230,9 +236,10 @@ static void *loc_conf(ngx_http_request_t *r, int *module)
 #define ngx_http_get_module_srv_conf(r, module) ((r)->core_srv_conf)
 
 static void ngx_http_core_run_phases(ngx_http_request_t *r) { (void)r; }
+static int log_calls;
 static ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r)
 {
-    (void)r;
+    (void)r; ++log_calls;
     return NGX_OK;
 }
 static void ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
@@ -248,6 +255,13 @@ static void ngx_log_error(ngx_uint_t level, void *log, int error, const char *fo
     vsnprintf(error_log_message, sizeof(error_log_message), format, arguments);
     va_end(arguments);
 }
+/* the module's ngx_http_modsecurity_flush_body_variables() */
+static int flushed_variables;
+static void ngx_http_modsecurity_flush_body_variables(ngx_http_request_t *r)
+{
+    (void) r;
+    ++flushed_variables;
+}
 static ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_get_module_ctx(ngx_http_request_t *r)
 {
     return r->ctx;
@@ -256,6 +270,7 @@ static ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_create_ctx(ngx_http_requ
 {
     memset(&created, 0, sizeof(created));
     created.r = r; created.modsec_transaction = &transaction;
+    created.rules_origin = r->modsecurity_conf->rules_origin;
     r->ctx = &created;
     return &created;
 }
@@ -477,8 +492,16 @@ static int ran_every_phase_once(void)
  * ngx_http_modsecurity_precontent_handler(): the request phases run there
  * only when the access phase handler did not run for the main request.
  */
+static int cleanup_calls;
+static void count_cleanup(void *data)
+{
+    (void)data; ++cleanup_calls;
+}
+
 static int precontent_cases(ngx_http_request_t *request)
 {
+    static int first_rules, other_rules, third_rules;
+    ngx_pool_cleanup_t cleanup;
     ngx_http_request_t parent = *request, subrequest = *request;
     ngx_int_t result;
 
@@ -564,6 +587,110 @@ static int precontent_cases(ngx_http_request_t *request)
     CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_HTTP_FORBIDDEN);
     CHECK(finalize_calls == 0 && body_reads == 0);
     intervention_results[REQUEST_HEADERS] = 0;
+    request->core_conf->satisfy = NGX_HTTP_SATISFY_ANY;
+
+    /* An internal redirect (try_files) into a location with other rules,
+     * where the access phase ended before the access phase handler ran
+     * ("satisfy any"): the precontent handler replaces the transaction the
+     * access phase handler started in the first location, and runs every
+     * phase once with the rules of this one. */
+    request->ctx = NULL;
+    request->modsecurity_conf->rules_origin = &first_rules;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    CHECK(!created.access_fallback && created.rules_origin == &first_rules);
+    request->modsecurity_conf->rules_origin = &other_rules;
+    reset_counters();
+    /* the transaction of the first location, in the pool cleanup list as
+     * ngx_http_modsecurity_create_ctx() leaves it */
+    cleanup.handler = count_cleanup; cleanup.data = &created; cleanup.next = NULL;
+    request->pool->cleanup = &cleanup;
+    log_calls = cleanup_calls = 0;
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    request->pool->cleanup = NULL;
+    /* the old transaction is logged and freed once, before the new one */
+    CHECK(log_calls == 1 && cleanup_calls == 1 && cleanup.handler == NULL);
+    CHECK(request->ctx == &created && created.access_fallback);
+    CHECK(created.rules_origin == &other_rules);
+    CHECK(ran_every_phase_once() && created.request_body_processed);
+
+    /* Entered again: no phase repeats. */
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0);
+
+    /* The same rules in both locations: the transaction goes on. */
+    request->ctx = NULL;
+    request->modsecurity_conf->rules_origin = &first_rules;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0 && !created.access_fallback);
+
+    /* ModSecurity off in the second location: nothing to do. */
+    request->modsecurity_conf->rules_origin = &other_rules;
+    request->modsecurity_conf->enable = 0;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0 && created.rules_origin == &first_rules);
+    request->modsecurity_conf->enable = 1;
+
+    /* A transaction that intervened, or a request whose header was sent,
+     * is not replaced, as in the access phase handler. */
+    created.intervention_triggered = 1;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0 && created.rules_origin == &first_rules);
+    created.intervention_triggered = 0;
+    request->header_sent = 1;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(processing_count() == 0 && created.rules_origin == &first_rules);
+    request->header_sent = 0;
+
+    /* The body arrives later: the replacement waits for it, and the post
+     * handler resumes the new transaction in the precontent phase. */
+    request->ctx = NULL;
+    request->modsecurity_conf->rules_origin = &first_rules;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    request->modsecurity_conf->rules_origin = &other_rules;
+    reset_counters();
+    body_read_result = NGX_AGAIN;
+    request->count = 1;
+    result = ngx_http_modsecurity_precontent_handler(request);
+    body_read_result = NGX_OK;
+    CHECK(result == NGX_DONE && created.waiting_more_body && created.access_fallback);
+    CHECK(created.rules_origin == &other_rules);
+    ngx_http_modsecurity_request_read(request);
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(ran_every_phase_once() && created.request_body_processed);
+
+    /* A transaction the precontent handler started, redirected again into
+     * a third set of rules: replaced as well. */
+    request->modsecurity_conf->rules_origin = &third_rules;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_precontent_handler(request) == NGX_DECLINED);
+    CHECK(created.rules_origin == &third_rules && created.access_fallback);
+    CHECK(ran_every_phase_once());
+
+    /* A rule of the destination denies in the request headers phase: the
+     * intervention is enforced from the precontent phase. */
+    request->ctx = NULL;
+    request->modsecurity_conf->rules_origin = &first_rules;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    request->modsecurity_conf->rules_origin = &other_rules;
+    reset_counters();
+    intervention_results[REQUEST_HEADERS] = NGX_HTTP_FORBIDDEN;
+    result = ngx_http_modsecurity_precontent_handler(request);
+    intervention_results[REQUEST_HEADERS] = 0;
+    CHECK(result == NGX_DONE && finalize_calls == 1 && finalized_with == NGX_HTTP_FORBIDDEN);
+    CHECK(created.intervention_triggered && body_reads == 0);
+
+    request->modsecurity_conf->rules_origin = NULL;
+    request->core_conf->satisfy = NGX_HTTP_SATISFY_ALL;
     return 0;
 }
 
@@ -571,7 +698,7 @@ int main(int argc, char **argv)
 {
     ngx_pool_t pool = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t modsecurity_conf = {1, NULL};
+    ngx_http_modsecurity_conf_t modsecurity_conf = {1, 0, NULL};
     ngx_http_core_loc_conf_t core_conf = {NGX_HTTP_SATISFY_ALL};
     ngx_http_core_srv_conf_t core_srv_conf = {{sizeof(SERVER_NAME) - 1, (u_char *)SERVER_NAME}};
     u_char bytes[] = REQUEST_BODY;
@@ -633,6 +760,42 @@ int main(int argc, char **argv)
     }
     else if (strcmp(state, "http2") == 0) {
         request.http_version = NGX_HTTP_VERSION_20; expected_version = "2.0";
+    }
+    else if (strcmp(state, "post-action-http10") == 0) {
+        request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        request.http_major = 1; request.http_minor = 1;
+        request.http_protocol.data = (u_char *)"HTTP/1.0";
+        request.http_protocol.len = 8; expected_version = "1.0";
+    }
+    else if (strcmp(state, "post-action-http102") == 0) {
+        /* a version nginx does not know: its digits, as in the first pass */
+        request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        request.http_major = 1; request.http_minor = 1;
+        request.http_protocol.data = (u_char *)"HTTP/1.02 ";
+        request.http_protocol.len = 10; expected_version = "1.02";
+    }
+    else if (strcmp(state, "post-action-rejected-line") == 0) {
+        /* nginx sets r->http_protocol.data before it rejects the line, but
+         * its length only once the line parsed */
+        request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        request.http_major = 1; request.http_minor = 1;
+        request.http_protocol.data = (u_char *)"HTTP/1.1";
+        expected_version = "0.9";
+    }
+    else if (strncmp(state, "post-action", 11) == 0) {
+        /* ngx_http_post_action() sets r->http_version to HTTP/0.9 and leaves
+         * r->http_protocol, which is empty for an HTTP/0.9 request */
+        request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        if (strcmp(state, "post-action") == 0) {
+            request.http_protocol.data = (u_char *)"HTTP/1.1"; request.http_protocol.len = 8; expected_version = "1.1";
+        } else if (strcmp(state, "post-action-spaces") == 0) {
+            /* r->http_protocol keeps the spaces after the version */
+            request.http_protocol.data = (u_char *)"HTTP/1.1  "; request.http_protocol.len = 10; expected_version = "1.1";
+        } else if (strcmp(state, "post-action-http2") == 0) {
+            request.http_protocol.data = (u_char *)"HTTP/2.0"; request.http_protocol.len = 8; expected_version = "2.0";
+        } else {
+            expected_version = "0.9";
+        }
     }
     else if (strcmp(state, "rejected-line") == 0) {
         /* the error page pass of a request line nginx did not accept (see
@@ -851,6 +1014,8 @@ int main(int argc, char **argv)
         /* nginx answers the 500 with its own page: an error_page would pass
          * the request that was not inspected on */
         if (!request.header_sent) CHECK(request.error_page);
+        /* the status a later pass ends the request with again */
+        CHECK(created.intervention_status == NGX_HTTP_INTERNAL_SERVER_ERROR);
     }
 
     /* A later run of the handler for this request, for an error page after
@@ -858,6 +1023,66 @@ int main(int argc, char **argv)
     before = processing_count();
     CHECK(ngx_http_modsecurity_access_handler(&request) == NGX_DECLINED);
     CHECK(processing_count() == before && pcre_pool == &previous_pcre_pool);
+
+    if (!enforced) {
+        /* A post_action pass ends the request again with the 500, without
+         * an error_page, and repeats no phase either. */
+        request.post_action = 1;
+        request.error_page = 0;
+        finalize_calls = 0;
+        result = ngx_http_modsecurity_access_handler(&request);
+        if (core_conf.satisfy == NGX_HTTP_SATISFY_ANY) {
+            CHECK(result == NGX_DONE && finalize_calls == 1
+                  && finalized_with == NGX_HTTP_INTERNAL_SERVER_ERROR);
+        } else {
+            CHECK(result == NGX_HTTP_INTERNAL_SERVER_ERROR);
+        }
+        CHECK(request.error_page && processing_count() == before);
+
+        /* The same where "modsecurity off" is only inherited from the
+         * server level, from the access phase handler and from the
+         * precontent phase fallback ... */
+        request.modsecurity_conf->enable = 0;
+        request.modsecurity_conf->enable_in_location = 0;
+        request.internal = 1;
+        request.error_page = 0;
+        finalize_calls = 0;
+        result = ngx_http_modsecurity_access_handler(&request);
+        CHECK(result == (core_conf.satisfy == NGX_HTTP_SATISFY_ANY
+                         ? NGX_DONE : NGX_HTTP_INTERNAL_SERVER_ERROR));
+        CHECK(request.error_page && processing_count() == before);
+        request.error_page = 0;
+        result = ngx_http_modsecurity_precontent_handler(&request);
+        CHECK(result == (core_conf.satisfy == NGX_HTTP_SATISFY_ANY
+                         ? NGX_DONE : NGX_HTTP_INTERNAL_SERVER_ERROR));
+        CHECK(request.error_page && processing_count() == before);
+
+        /* ... but not where the location sets "modsecurity off" itself. */
+        request.modsecurity_conf->enable_in_location = 1;
+        request.error_page = 0;
+        CHECK(ngx_http_modsecurity_access_handler(&request) == NGX_DECLINED);
+        CHECK(ngx_http_modsecurity_precontent_handler(&request) == NGX_DECLINED);
+        CHECK(!request.error_page && processing_count() == before);
+
+        /* An error_page to a URI there: served, without the body. */
+        request.post_action = 0;
+        request.request_body = &body;
+        body.bufs = &chain;
+        request.headers_in.content_length_n = 7;
+        flushed_variables = 0;
+        CHECK(ngx_http_modsecurity_access_handler(&request) == NGX_DECLINED);
+        CHECK(body.bufs == NULL && request.headers_in.content_length_n == 0);
+        CHECK(flushed_variables == 1);
+        CHECK(!request.error_page && processing_count() == before);
+
+        /* ... also from the precontent phase fallback, when the access
+         * phase ended before the access phase handler ran. */
+        body.bufs = &chain;
+        request.headers_in.content_length_n = 7;
+        CHECK(ngx_http_modsecurity_precontent_handler(&request) == NGX_DECLINED);
+        CHECK(body.bufs == NULL && request.headers_in.content_length_n == 0);
+        CHECK(!request.error_page && processing_count() == before);
+    }
     return 0;
 }
 """
@@ -874,6 +1099,11 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_body_refused", "static ngx_uint_t"),
         ("ngx_http_modsecurity_access_process_intervention", "static int"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
+        ("ngx_http_modsecurity_rules_changed", "static ngx_uint_t"),
+        ("ngx_http_modsecurity_intervention_rc", "static ngx_int_t"),
+        ("ngx_http_modsecurity_drop_unread_body", "static void"),
+        ("ngx_http_modsecurity_off_in_location", "static ngx_uint_t"),
+        ("ngx_http_modsecurity_served_again", "static ngx_int_t"),
         ("ngx_http_modsecurity_request_phases", "static ngx_int_t"),
         ("ngx_http_modsecurity_access_handler", "ngx_int_t"),
         ("ngx_http_modsecurity_precontent_handler", "ngx_int_t"),
@@ -910,7 +1140,9 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
 
     def test_allowed_request_runs_every_phase_once(self):
         for state in ("none", "no-headers", "empty-header-value", "empty-body",
-                      "no-host", "http2"):
+                      "no-host", "http2", "post-action", "post-action-spaces", "post-action-http2",
+                      "post-action-http09", "post-action-http10", "post-action-http102",
+                      "post-action-rejected-line"):
             for satisfy in SATISFY:
                 with self.subTest(state=state, satisfy=satisfy):
                     self.case("allow", 0, 0, satisfy, state)

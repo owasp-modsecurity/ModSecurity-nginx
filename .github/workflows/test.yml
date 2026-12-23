@@ -392,6 +392,10 @@ jobs:
       # libModSecurity from source in every job. Raise it after each
       # libModSecurity v3 release; the Linux jobs build v3/master.
       LIBMODSECURITY_VERSION: v3.0.18
+      # Options for the OpenSSL that nginx builds (--with-openssl-opt); part of
+      # the OpenSSL build cache key. no-tests skips OpenSSL's own test programs
+      # and no-makedepend its dependency scan, as nginx's misc/GNUmakefile does.
+      OPENSSL_OPT: no-asm no-tests no-makedepend
     defaults:
       run:
         shell: msys2 {0}
@@ -460,6 +464,30 @@ jobs:
           git log -1 --oneline
       - name: Get PCRE2, zlib and OpenSSL sources
         run: bash ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh nginx/objs/lib
+      # Building OpenSSL takes most of the job (10-15 minutes), and its result
+      # depends only on the OpenSSL source, the compiler and how nginx builds
+      # it: keep the installed OpenSSL (the openssl directory that
+      # nginx's makefile.msvc installs into) for the next runs. The source is
+      # still fetched and checked above, as nginx's configure expects it.
+      - name: "OpenSSL build cache: key"
+        id: openssl-cache-key
+        run: |
+          set -e
+          rules='${{ hashFiles('nginx/auto/lib/openssl/make', 'nginx/auto/lib/openssl/makefile.msvc') }}'
+          test -n "$VCToolsVersion" && test -n "$OPENSSL_VERSION" && test -n "$OPENSSL_SHA256"
+          # the target of the MSVC environment, which nginx builds OpenSSL for
+          # (VC-WIN64A, VC-WIN64-ARM or VC-WIN32), not the runner's architecture
+          test -n "$ImageOS" && test -n "$VSCMD_ARG_TGT_ARCH" && test -n "$rules"
+          {
+            echo "path=nginx/objs/lib/openssl-${OPENSSL_VERSION}/openssl"
+            echo "key=${ImageOS}-${VSCMD_ARG_TGT_ARCH}-openssl-${OPENSSL_VERSION}-${OPENSSL_SHA256:0:16}-msvc-${VCToolsVersion}-${OPENSSL_OPT// /_}-${rules:0:16}"
+          } >> "$GITHUB_OUTPUT"
+      - name: "OpenSSL build cache: restore"
+        id: openssl-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.openssl-cache-key.outputs.path }}
+          key: ${{ steps.openssl-cache-key.outputs.key }}
       - name: Get prebuilt libModSecurity
         shell: pwsh
         env:
@@ -493,6 +521,8 @@ jobs:
           rm /usr/bin/link
       - name: Build nginx w/ModSecurity-nginx module
         working-directory: nginx
+        env:
+          OPENSSL_CACHE_HIT: ${{ steps.openssl-cache.outputs.cache-hit }}
         run: |
           : # Windows native version of Perl is required by nginx build
           export PATH=/c/Strawberry/perl/bin:$PATH
@@ -520,23 +550,44 @@ jobs:
               --with-pcre=objs/lib/pcre2-${PCRE2_VERSION} \
               --with-zlib=objs/lib/zlib-${ZLIB_VERSION} \
               --with-openssl=objs/lib/openssl-${OPENSSL_VERSION} \
-              --with-openssl-opt=no-asm \
+              --with-openssl-opt="${OPENSSL_OPT}" \
               --with-http_ssl_module \
               --with-http_v2_module \
               --with-http_auth_request_module \
               --add-module=objs/lib/ModSecurity-nginx
+          if [ "$OPENSSL_CACHE_HIT" = true ]; then
+            : # OpenSSL comes from the cache. nginx rebuilds it when ssl.h is
+            : # older than objs/Makefile, which configure has just written.
+            openssl=objs/lib/openssl-${OPENSSL_VERSION}/openssl
+            for f in include/openssl/ssl.h lib/libssl.lib lib/libcrypto.lib; do
+              test -f $openssl/$f || { echo "::error::cached OpenSSL lacks $f"; exit 1; }
+            done
+            touch $openssl/include/openssl/ssl.h
+          fi
           nmake
+      # saved right after the build, so that a failure in a later step keeps it
+      - name: "OpenSSL build cache: save"
+        if: steps.openssl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.openssl-cache-key.outputs.path }}
+          key: ${{ steps.openssl-cache-key.outputs.key }}
       - name: Check the OpenSSL version nginx was built with
         working-directory: nginx
         run: |
           objs/nginx.exe -V
           objs/nginx.exe -V 2>&1 | grep -F "built with OpenSSL ${OPENSSL_VERSION} "
+      # One file at a time, each with a time limit (TEST_FILE_TIMEOUT seconds),
+      # so that a file that does not finish is named in the log and killed
+      # with its nginx, and the other files still run; see the script.
       - name: Run ModSecurity-nginx tests
         timeout-minutes: 10
         working-directory: nginx/test
         shell: cmd  # tests need to run on a "windows" shell
+        env:
+          TEST_FILE_TIMEOUT: "120"
         run: |
           md temp
           set TEMP=temp
           set TEST_NGINX_BINARY=..\objs\nginx.exe
-          prove -v modsecurity*.t
+          perl %GITHUB_WORKSPACE%\ModSecurity-nginx\.github\scripts\run-windows-tests.pl modsecurity*.t

@@ -520,6 +520,8 @@ runs, and passes it to libmodsecurity, which keeps its own copy.
 * From libmodsecurity 3.0.18, `SecRuleEngine Off` and
   `SecRequestBodyAccess Off` avoid the copy in libmodsecurity. Version 3.0.17
   and earlier copy the body with any setting. `DetectionOnly` avoids neither.
+  What counts here and below is the setting in effect for the transaction: a
+  rule can change it with `ctl:ruleEngine` or `ctl:requestBodyAccess`.
 
 Consequences:
 
@@ -538,8 +540,9 @@ Consequences:
 * The connector reads a spilled file back in pieces of 64k and passes them to
   libmodsecurity, which keeps the body in memory up to `SecRequestBodyLimit`:
   ModSecurity v3 has no `SecRequestBodyInMemoryLimit` (the rule parser rejects
-  it). The spill costs a write and a read and saves no memory. The file is
-  also read when libmodsecurity does not keep a copy (see above).
+  it). The spill costs a write and a read, and saves no memory when
+  libmodsecurity keeps a copy. When it does not (see above), the spill does
+  keep the body out of memory, but the file is still read.
 * Raising `client_body_buffer_size` avoids the spill, but every body
   without a Content-Length, every body that spills and every HTTP/3 body gets
   a buffer of the full size (otherwise a body that stays in memory gets one
@@ -556,7 +559,7 @@ Consequences:
   missing `client_body_temp_path` with mode 0700, but never removes group or
   other access from an existing directory: keep that directory private to
   the nginx user. A tmpfs-backed `client_body_temp_path` keeps the spill off
-  disk, at the price of holding it in RAM.
+  disk, unless the system swaps it out, at the price of holding it in RAM.
 * With `SecRequestBodyAccess On`, libmodsecurity holds about three copies of
   the body until the transaction ends: its own buffer and the `FULL_REQUEST`
   and `REQUEST_BODY` variables set in phase 2, plus temporary copies while
@@ -593,7 +596,8 @@ regardless.
   keeps the `RESPONSE_BODY` variable next to that copy, so about two copies.
 * `SecResponseBodyLimitAction Reject` cannot send a 403, because the response
   headers are already out: the connector aborts the response once the limit is
-  reached, so the client receives a truncated one.
+  reached, so the client receives a truncated one. With
+  `SecRuleEngine DetectionOnly` the response is not aborted.
 * With libmodsecurity 3.0.17 and earlier, do not use
   `SecResponseBodyMimeTypesClear` to turn response inspection off: if it leaves
   the list empty, every response is copied, but phase 4 inspects none of them.

@@ -274,8 +274,10 @@ static ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_create_ctx(ngx_http_requ
     r->ctx = &created;
     return &created;
 }
-/* Like the module's: NULL for an empty string.  The values handed in are
- * NUL-terminated already. */
+/* Like the module's: NULL for an empty string, (char *) -1 when the pool
+ * has no memory.  The call with the number str_to_char_fails_at (from 1)
+ * fails so. */
+static int str_to_char_calls, str_to_char_fails_at;
 static char *ngx_str_to_char(ngx_str_t value, ngx_pool_t *pool)
 {
     /* a NUL-terminated copy, as the module's: the method may be a part of
@@ -284,6 +286,7 @@ static char *ngx_str_to_char(ngx_str_t value, ngx_pool_t *pool)
     static int next;
     char *copy;
     (void)pool;
+    if (++str_to_char_calls == str_to_char_fails_at) return (char *)-1;
     if (value.len == 0) return NULL;
     if (value.len >= sizeof(copies[0])) {
         fprintf(stderr, "ngx_str_to_char: %zu bytes, too long\n", value.len);
@@ -298,9 +301,11 @@ static int ngx_inet_get_port(ngx_sockaddr_t *address)
 {
     return address == &client_sockaddr ? CLIENT_PORT : SERVER_PORT;
 }
+static int local_sockaddr_fails;
 static ngx_int_t ngx_connection_local_sockaddr(ngx_connection_t *c, ngx_str_t *out, int port)
 {
     (void)c; (void)port;
+    if (local_sockaddr_fails) return NGX_ERROR;
     out->data = (u_char *)SERVER_ADDRESS; out->len = sizeof(SERVER_ADDRESS) - 1;
     return NGX_OK;
 }
@@ -710,7 +715,7 @@ int main(int argc, char **argv)
     ngx_http_request_t request = {0};
     const char *scenario, *state;
     int phase, value, failed, intervened, enforced, rejected, earlier, later, before;
-    int header_count = 2;
+    int header_count = 2, setup_failed;
     ngx_int_t result, outcome;
     char expected[128];
 
@@ -760,6 +765,12 @@ int main(int argc, char **argv)
     }
     else if (strcmp(state, "http2") == 0) {
         request.http_version = NGX_HTTP_VERSION_20; expected_version = "2.0";
+    }
+    else if (strcmp(state, "http3") == 0) {
+        /* a version without a case of its own: taken from the protocol */
+        request.http_version = 3000;
+        request.http_protocol.data = (u_char *)"HTTP/3.0";
+        request.http_protocol.len = 8; expected_version = "3.0";
     }
     else if (strcmp(state, "post-action-http10") == 0) {
         request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
@@ -851,13 +862,20 @@ int main(int argc, char **argv)
 
     /* "native": the phase returns value; "intervention": a rule of the
      * phase asks for status value; "native-intervention": both, the phase
-     * returns 0 after a rule asked for status value. */
+     * returns 0 after a rule asked for status value; "setup-failure": the
+     * phase is not reached, as the value-th ngx_str_to_char() call runs out
+     * of memory or, for 0, ngx_connection_local_sockaddr() fails. */
     failed = strcmp(scenario, "native") == 0 || strcmp(scenario, "native-intervention") == 0;
     intervened = strcmp(scenario, "intervention") == 0
                  || strcmp(scenario, "native-intervention") == 0;
+    setup_failed = strcmp(scenario, "setup-failure") == 0;
     if (strcmp(scenario, "native") == 0) native_results[phase] = value;
     else if (failed) { native_results[phase] = 0; intervention_results[phase] = value; }
     else if (intervened) intervention_results[phase] = value;
+    else if (setup_failed) {
+        if (value == 0) local_sockaddr_fails = 1;
+        else str_to_char_fails_at = value;
+    }
     else if (strcmp(scenario, "empty-uri") == 0) {
         request.unparsed_uri.len = 0; expected_uri = "";
     }
@@ -892,7 +910,9 @@ int main(int argc, char **argv)
     CHECK(!created.log_interventions_only);
 
     CHECK(pcre_inits == pcre_dones && !pcre_misuse && pcre_pool == &previous_pcre_pool);
-    CHECK(!bad_arguments && request.ctx == &created && hostnames_set == 1);
+    CHECK(!bad_arguments && request.ctx == &created);
+    /* The client address and the host name are converted before it is set. */
+    CHECK(hostnames_set == !(setup_failed && (value == 1 || value == 2)));
 
     if (strcmp(scenario, "allow") == 0 || strcmp(scenario, "empty-uri") == 0
         || strcmp(scenario, "parsed-method") == 0
@@ -955,7 +975,7 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    CHECK(native_calls[phase] == 1);
+    CHECK(native_calls[phase] == !setup_failed);
     for (earlier = CONNECTION; earlier < phase; ++earlier) {
         CHECK(native_calls[earlier] == 1 && intervention_calls[earlier] == 1);
     }
@@ -969,8 +989,9 @@ int main(int argc, char **argv)
 
     CHECK(created.intervention_triggered);
     /* The phase is asked for its intervention once, a failed one too: a rule
-     * may have matched before the failure. */
-    CHECK(intervention_calls[phase] == 1);
+     * may have matched before the failure.  One that was not reached is not
+     * asked. */
+    CHECK(intervention_calls[phase] == !setup_failed);
 
     if (failed) {
         CHECK(error_log_calls == 1 && error_log_level == NGX_LOG_ERR);
@@ -1004,9 +1025,9 @@ int main(int argc, char **argv)
         }
         CHECK(outcome == value);
     } else {
-        /* A failed phase without a verdict ends with a 500 under both
-         * "satisfy" modes and on an error page; after the header NGX_ERROR
-         * closes the request and the sent status stands. */
+        /* A failed phase without a verdict, or a failed setup, ends with a
+         * 500 under both "satisfy" modes and on an error page; after the
+         * header NGX_ERROR closes the request and the sent status stands. */
         CHECK(result == (request.header_sent ? NGX_ERROR : NGX_HTTP_INTERNAL_SERVER_ERROR));
         CHECK(outcome == result && finalize_calls == 0);
         if (request.header_sent) CHECK(status_updates == 0 && !request.error_page);
@@ -1188,6 +1209,29 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
         for name, phase in PHASES.items():
             with self.subTest(phase=name):
                 self.case("native", phase, 0, "all", "error-page")
+
+    def test_setup_failure_ends_the_request_with_500(self):
+        # The phase each step comes before, and the number of its
+        # ngx_str_to_char() call (0: ngx_connection_local_sockaddr() fails).
+        steps = {
+            "client address": ("connection", 1, "none"),
+            "host name": ("connection", 2, "none"),
+            "local address": ("connection", 0, "none"),
+            "server address": ("connection", 3, "none"),
+            "protocol version": ("uri", 4, "http3"),
+            "URI": ("uri", 4, "none"),
+            "method": ("uri", 5, "none"),
+        }
+        for name, (phase, call, state) in steps.items():
+            for satisfy in SATISFY:
+                with self.subTest(step=name, satisfy=satisfy):
+                    self.case("setup-failure", PHASES[phase], call, satisfy, state)
+
+    def test_setup_failure_after_the_header_closes_the_request(self):
+        for phase, call in (("connection", 0), ("connection", 1), ("uri", 4)):
+            for satisfy in SATISFY:
+                with self.subTest(phase=phase, call=call, satisfy=satisfy):
+                    self.case("setup-failure", PHASES[phase], call, satisfy, "header-sent")
 
     def test_empty_uri_is_passed_to_the_uri_phase(self):
         for state in ("none", "not-internal", "no-request-start"):

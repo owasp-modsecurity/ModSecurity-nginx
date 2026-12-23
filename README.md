@@ -442,6 +442,14 @@ wait is not bounded by the request's own logging time. With
 event loop can wait for another transaction's upload as well as for its own.
 `threads=1` is enough.
 
+`SecAuditLogType HTTPS` must only be used with this directive if libcurl has an
+asynchronous resolver (`curl -V` lists `AsynchDNS`). Otherwise libcurl limits
+the time of a DNS lookup with `SIGALRM`, which is not safe in a program with
+several threads, and libmodsecurity does not turn that off
+(`CURLOPT_NOSIGNAL`): the signal reaches the event loop while the lookup runs
+in the thread, and the worker can crash. The connector does not see the audit
+log type of the rules, so it cannot refuse this combination.
+
 This directive requires nginx built with `--with-threads` and with PCRE2;
 other builds refuse it at configuration time, except for
 `modsecurity_log_thread_pool off`, which is accepted everywhere. Builds using

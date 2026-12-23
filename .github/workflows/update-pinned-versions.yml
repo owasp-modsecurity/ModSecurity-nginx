@@ -7,7 +7,9 @@ name: Update pinned versions
 # Dependabot separately updates the GitHub Actions themselves.
 #
 # An open automation-owned PR is withdrawn after a successful check with no
-# changes. Explicitly rejected proposals stay rejected, while automatically
+# changes, and stays as it is once it has a commit of someone else. A PR that a
+# maintainer closes without merging rejects each update that its description
+# lists: that version is not proposed again, a later one is. Automatically
 # withdrawn proposals may be recreated. The updater never edits workflow files.
 # Creating PRs requires "Allow GitHub Actions to create and approve pull
 # requests" in Settings > Actions > General. PR checks may need maintainer
@@ -46,9 +48,11 @@ jobs:
         with:
           persist-credentials: true
           fetch-depth: 1
+      - name: Look up the rejected updates
+        run: bash .github/scripts/update-pinned-versions-pr.sh "${RUNNER_TEMP}/rejected.txt" rejected
       - name: Look for updates
         id: update
-        run: bash .github/scripts/update-pinned-versions.sh "${RUNNER_TEMP}/changes.md"
+        run: bash .github/scripts/update-pinned-versions.sh "${RUNNER_TEMP}/changes.md" "${RUNNER_TEMP}/rejected.txt"
       - name: Open, update or withdraw the pull request
         # A failed check may publish validated partial changes but cannot
         # automatically withdraw an existing proposal.

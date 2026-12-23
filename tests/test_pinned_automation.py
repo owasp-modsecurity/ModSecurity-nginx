@@ -75,6 +75,10 @@ elif args[0] == "api":
         if (root / "fail-pr-list").exists():
             raise SystemExit(1)
         output(pull_requests())
+    elif endpoint.startswith("repos/local-test/repository/pulls/") and endpoint.endswith("/commits?per_page=100"):
+        if (root / "fail-commits").exists():
+            raise SystemExit(1)
+        output(json.loads((root / "commits.json").read_text()))
     elif endpoint.startswith("repos/local-test/repository/pulls/"):
         if (root / "fail-pr-read").exists():
             raise SystemExit(1)
@@ -133,6 +137,9 @@ class PinnedAutomationTests(unittest.TestCase):
             "GIT_ALLOW_PROTOCOL": "file",
         })
         self.changes = self.runner_temp / "changes.md"
+        self.rejected = self.runner_temp / "rejected.txt"
+        self.bot_head = "0" * 40
+        self._commits("github-actions[bot]")
         self.pins_before = (self.repo / PINS).read_text()
         self.pcre_version = re.search(
             r'^PCRE2_VERSION="([^"]+)"', self.pins_before, re.M
@@ -188,10 +195,29 @@ class PinnedAutomationTests(unittest.TestCase):
         remote = self.temp / "remote.git"
         self._run("git", "init", "-q", "--bare", str(remote))
         self._run("git", "remote", "add", "origin", str(remote))
-        return self._run("git", "rev-parse", "HEAD").stdout.strip()
+        base = self._run("git", "rev-parse", "HEAD").stdout.strip()
+        # the branch of an earlier proposal
+        self._run("git", "commit", "-q", "--allow-empty", "-m", "Earlier proposal")
+        self._run("git", "push", "-q", "origin", "HEAD:refs/heads/" + self.env["BRANCH"])
+        self.bot_head = self._run("git", "rev-parse", "HEAD").stdout.strip()
+        self._run("git", "reset", "-q", "--hard", base)
+        return base
+
+    def _remote_head(self):
+        return self._run("git", "ls-remote", "origin", "refs/heads/" + self.env["BRANCH"]).stdout.split()[0]
+
+    def _commits(self, *authors, committer="github-actions[bot]"):
+        """The commits of the open pull request; None: GitHub knows no user"""
+        self._fixture("commits.json", [
+            {"sha": str(i) * 40, "author": author and {"login": author}, "committer": {"login": committer}}
+            for i, author in enumerate(authors, 1)])
 
     def _update(self):
-        return self._run("bash", str(UPDATER), str(self.changes), check=False)
+        """Both steps of the workflow before the last one"""
+        result = self._run("bash", str(PUBLISHER), str(self.rejected), "rejected", check=False)
+        if result.returncode != 0:
+            return result
+        return self._run("bash", str(UPDATER), str(self.changes), str(self.rejected), check=False)
 
     def _publish(self, outcome="success", expected=0):
         result = self._run("bash", str(PUBLISHER), str(self.changes), outcome, check=False)
@@ -203,20 +229,24 @@ class PinnedAutomationTests(unittest.TestCase):
 
     def _pull(self, number=17, source="local-test/repository", author="github-actions[bot]",
               state="open", title="ci: update the pinned versions to PCRE2 99.99",
-              body="Existing proposal"):
+              body="Existing proposal", mergeable=True):
         """A pull request from the update branch, as GitHub's REST API describes it"""
         return {
             "number": number, "state": state, "title": title, "body": body, "merged_at": None,
-            "user": {"login": author},
-            "head": {"ref": self.env["BRANCH"], "repo": {"full_name": source}},
+            "user": {"login": author}, "mergeable": mergeable,
+            "head": {"ref": self.env["BRANCH"], "sha": self.bot_head, "repo": {"full_name": source}},
             "base": {"ref": self.env["BASE"], "repo": {"full_name": "local-test/repository"}},
         }
 
     def _pulls(self, *pulls):
         self._fixture("pulls.json", pulls)
 
+    @staticmethod
+    def _line(name="PCRE2", version="99.99"):
+        return f"- {name} 10.1 → {version} (https://github.com/example/example/releases/tag/{version})\n"
+
     def _closed(self, marker=True, manually_reclosed=False):
-        body = "Original body"
+        body = "Original body\n\n" + self._line()
         if marker:
             body += "\n<!-- modsecurity-nginx-update:pinned-versions:withdrawn -->"
         self._pulls(self._pull(state="closed", body=body))
@@ -339,6 +369,79 @@ class PinnedAutomationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("no single version and SHA-256 line for CONAN", result.stdout)
 
+    def test_commits_of_others_are_kept(self):
+        for updated in (False, True):
+            self.setUp()
+            self._git()
+            self._pulls(self._pull())
+            if updated:
+                self._update()
+            for authors, committer in (
+                (("github-actions[bot]", "maintainer"), "github-actions[bot]"),
+                (("github-actions[bot]", None), "github-actions[bot]"),
+                (("github-actions[bot]",), "maintainer"),
+            ):
+                with self.subTest(authors=authors, committer=committer, updated=updated):
+                    self._commits(*authors, committer=committer)
+                    self.assertIn("has commits of others", self._publish().stdout)
+                    self.assertEqual(self._remote_head(), self.bot_head)
+                    self.assertEqual(self._patched(), [])
+
+    def test_branch_that_moves_during_the_run_is_kept(self):
+        self._git()
+        self._pulls({**self._pull(), "head": {**self._pull()["head"], "sha": "1" * 40}})
+        self._update()
+        self.assertIn("Could not push", self._publish(expected=1).stdout)
+        self.assertEqual(self._remote_head(), self.bot_head)
+
+    def test_unreadable_commits_change_nothing(self):
+        for updated in (True, False):
+            with self.subTest(updated=updated):
+                self.setUp()
+                self._git()
+                self._pulls(self._pull())
+                (self.fixtures / "fail-commits").touch()
+                if updated:
+                    self._update()
+                self._publish(expected=1)
+                self.assertEqual(self._remote_head(), self.bot_head)
+                self.assertEqual(self._patched(), [])
+
+    def test_failed_check_keeps_the_updates_of_the_open_proposal(self):
+        # the other pins have no release in the fixtures: their checks fail
+        two = self._line() + self._line("zlib", "1.4.1")
+        for body, outcome, kept in ((two, "failure", True), (two, "success", False),
+                                    (self._line(), "failure", False)):
+            with self.subTest(body=body, outcome=outcome):
+                self.setUp()
+                self._git()
+                self._pulls(self._pull(body=body.replace("\n", "\r\n")))
+                self._update()
+                output = self._publish(outcome=outcome).stdout
+                self.assertEqual("also proposes zlib 1.4.1: leaving it alone" in output, kept)
+                self.assertEqual(self._remote_head() == self.bot_head, kept)
+                self.assertEqual(self._patched() == [], kept)
+
+    def test_branch_with_the_same_update_is_rebuilt_only_after_a_conflict(self):
+        base = self._git()
+        self._update()
+        self._publish(outcome="failure")
+        self.bot_head = self._remote_head()
+        self.assertEqual(self.bot_head, self._run("git", "rev-parse", "HEAD").stdout.strip())
+        # master has moved on, in another file
+        self._run("git", "switch", "-q", "master")
+        self._run("git", "branch", "-q", "-D", self.env["BRANCH"])
+        self._run("git", "commit", "-q", "--allow-empty", "-m", "Next commit of master")
+        self.assertNotEqual(base, self._run("git", "rev-parse", "HEAD").stdout.strip())
+        for mergeable, rebuilt in ((True, False), (None, False), (False, True)):
+            with self.subTest(mergeable=mergeable):
+                self._pulls(self._pull(body=self._line(), mergeable=mergeable))
+                self._update()
+                self._publish()
+                self.assertEqual(self._remote_head() != self.bot_head, rebuilt)
+                self._run("git", "switch", "-q", "master")
+                self._run("git", "branch", "-q", "-D", self.env["BRANCH"])
+
     def test_no_changes_after_failed_check_does_not_close(self):
         self._git()
         self._pulls(self._pull())
@@ -431,9 +534,38 @@ class PinnedAutomationTests(unittest.TestCase):
     def test_manual_rejection_prevents_new_proposal(self):
         base = self._git()
         self._closed(marker=False)
-        self.assertEqual(self._update().returncode, 1)
+        self.assertIn("99.99 was rejected in a closed pull request", self._update().stdout)
+        self.assertEqual(self.changes.read_text(), "")
         self._publish(outcome="failure")
         self.assertEqual(base, self._run("git", "rev-parse", "HEAD").stdout.strip())
+
+    def test_rejection_holds_for_each_update_whatever_the_title(self):
+        for lines, rejected in (
+            (self._line("OpenSSL", "4.2.0") + self._line(), ["OpenSSL 4.2.0", "PCRE2 99.99"]),
+            (self._line("Git for Windows", "2.99.0"), ["Git for Windows 2.99.0"]),
+            (self._line(version="99.98"), ["PCRE2 99.98"]),
+            ("No list, but PCRE2 99.99\n", []),
+        ):
+            with self.subTest(rejected=rejected):
+                self.setUp()
+                self._git()
+                self._pulls(self._pull(state="closed", title="Another title", body=lines.replace("\n", "\r\n")),
+                            {**self._pull(number=16, state="closed", body=self._line("zlib", "1.4.1")),
+                             "merged_at": "2026-01-01T10:00:00Z"})
+                self._update()
+                self.assertEqual(self.rejected.read_text().splitlines(), rejected)
+                self.assertEqual(self.changes.read_text() == "", "PCRE2 99.99" in rejected)
+
+    def test_open_proposal_without_the_rejected_update_is_withdrawn(self):
+        # master has the zlib of the open proposal by now, and PCRE2 99.99 was
+        # rejected before: nothing is left to propose
+        self._git()
+        self._pulls(self._pull(body=self._line("zlib", "1.4.1")),
+                    self._pull(number=16, state="closed", body=self._line()))
+        self._update()
+        self._publish()
+        self.assertEqual(self._patched(), ["repos/local-test/repository/pulls/17"])
+        self.assertTrue(any("state=closed" in call for call in self._calls()))
 
     def test_automatically_withdrawn_proposal_can_be_recreated(self):
         base = self._git()
@@ -453,8 +585,10 @@ class PinnedAutomationTests(unittest.TestCase):
         base = self._git()
         self._closed()
         (self.fixtures / "fail-events").touch()
-        self.assertEqual(self._update().returncode, 1)
-        self._publish(outcome="failure", expected=1)
+        result = self._update()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Could not read the close events", result.stdout)
+        self.assertFalse(self.changes.exists())
         self.assertEqual(base, self._run("git", "rev-parse", "HEAD").stdout.strip())
 
     def test_unrelated_file_change_is_rejected(self):

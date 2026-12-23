@@ -428,6 +428,12 @@ class UbuntuTests(MatrixFixture):
         self.assertEqual(self._list("os"), ["ubuntu-26.04", "ubuntu-30.04"])
         self.assertIn("- drop ubuntu-24.04 (removed): ", self.changes.read_text())
 
+    def test_unreadable_list_of_rejected_changes_stops_the_update(self):
+        self.rejected.unlink()
+        self._images(NEW_UBUNTU)
+        self.assertIn("cannot read the rejected changes", self._update(expected=1))
+        self.assertEqual(self._matrix_text(), BASE_MATRIX)
+
     def test_status_badges(self):
         # every form that the README has used, each on an image of its own: the
         # retired ones are listed here, the unfinished ones are newer

@@ -704,7 +704,9 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
          * The old transaction is finished first: its audit log record is
          * written (what it matched without an intervention would be lost
          * otherwise), and it is freed, so that the filters and the log
-         * handler only find the new one.
+         * handler only find the new one.  r->ctx is cleared as well: it
+         * would be left pointing to the freed transaction if the new one
+         * could not be created.
          */
         dd("rules changed after an internal redirect, new transaction");
 
@@ -721,6 +723,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
             }
         }
 
+        ngx_http_set_ctx(r, NULL, ngx_http_modsecurity_module);
         ctx = NULL;
     }
 

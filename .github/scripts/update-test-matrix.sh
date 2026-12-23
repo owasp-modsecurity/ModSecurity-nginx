@@ -25,13 +25,15 @@
 #    runner is added or removed automatically: changing the image changes its
 #    MSVC toolchain and needs a review.
 #
-# Writes one Markdown list item per change to the file given as the only
+# Writes one Markdown list item per change to the file given as the first
 # argument ("- add nginx 1.32.x (stable): <release URL>"), for the pull
 # request that update-pinned-versions.yml opens; the file is empty when the
 # lists are current. A part (nginx, Ubuntu) that fails a check leaves its
 # lines as they were: the other part is still updated, and the script exits 1
 # at the end. test-matrix.yml is rewritten, and then the list written, only
-# once both parts are done.
+# once both parts are done. The optional second argument is a file with changes
+# to leave out ("add nginx 1.32.x", "add ubuntu-26.04", "drop ubuntu-22.04
+# (deprecated)"), one per line: those that a maintainer has rejected.
 #
 # Needs gh (GH_TOKEN in CI), yq and jq.
 set -Eeuo pipefail
@@ -39,12 +41,13 @@ set -Eeuo pipefail
 # command stops the script, named in an error annotation.
 trap 'echo "::error::update-test-matrix.sh line ${LINENO}: \"${BASH_COMMAND}\" failed (exit status $?)"' ERR
 
-if [[ "$#" -ne 1 ]]; then
-  echo "usage: $0 <changes file>" >&2
+if [[ "$#" -lt 1 || "$#" -gt 2 ]]; then
+  echo "usage: $0 <changes file> [<rejected file>]" >&2
   exit 1
 fi
 
 changes="$1"
+rejected="${2:-/dev/null}"
 : > "$changes"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 matrix=.github/test-matrix.yml
@@ -159,6 +162,13 @@ new_copy() {
   cp "$work/stage.$stage" "$next"
 }
 
+# Whether a maintainer has rejected change $1; says so.
+is_rejected() {
+  local change="$1"
+  grep -Fxq -- "$change" "$rejected" || return 1
+  echo "::notice::\"${change}\" was rejected in a closed pull request: leaving it out"
+}
+
 # Prints the newest of the versions on standard input.
 newest() {
   sort -V | tail -n 1
@@ -242,6 +252,9 @@ update_nginx() {
     if [[ "$(printf '%s\n' "$series" "$newest_listed" | newest)" == "$newest_listed" ]]; then
       continue
     fi
+    if is_rejected "add nginx ${series}.x"; then
+      continue
+    fi
     IFS=$'\t' read -r _ tag url named < <(SERIES="$series" awk -F'\t' '$1 "" == ENVIRON["SERIES"] "" { print; exit }' <<< "$releases")
     if [[ "$url" != "https://github.com/nginx/nginx/releases/tag/${tag}" ]]; then
       echo "::error::nginx release ${tag} has the URL ${url}"
@@ -260,7 +273,7 @@ update_nginx() {
   done <<< "$series_list"
 
   if [[ "${#nginx_entries[@]}" -eq 0 ]]; then
-    echo "nginx: ${newest_listed}.x is the newest series (mainline ${mainline}.x, stable ${stable}.x)"
+    echo "nginx: ${newest_listed}.x stays the newest series of the list (mainline ${mainline}.x, stable ${stable}.x)"
     nginx_done=1
     return 0
   fi
@@ -312,7 +325,8 @@ images_url="https://github.com/actions/runner-images#available-images"
 #       will begin deprecation on ...", "The `macOS 12` Actions runner image
 #       will begin deprecation ...", "[macOS] macOS 14 Sonoma retirement: ...",
 #       but not a tool on an image ("Deprecation of Clang 14 on Ubuntu 22.04
-#       based runner images"). A Windows announcement also applies to an
+#       based runner images") or another image ("Ubuntu 26.04 runner images are
+#       now generally available and replace the deprecated ..."). A Windows announcement also applies to an
 #       explicit Visual Studio alias when both labels currently link to the
 #       same image README.
 #     - or the title or text names labels: "The Visual Studio 2026 image labels
@@ -377,13 +391,30 @@ read_images() {
       labels = "^(" ENVIRON["LABELS"] ")$"
       label = "`[a-z]+-[0-9][a-z0-9.-]*`"
       group = label "((,| and| or|, and|, or) " label ")*"
-      rule["verb"] = group "( (runner|image|label)s?)*" \
-        " (will|is|are|has|have)( (be|been|being|begin|start|now|also|soon|fully|its|the))*" \
+      # "will begin deprecation", "are now deprecated", "has been retired",
+      # with no other words in between; "has deprecated" is about a tool
+      ends = " (will|is|are|(has|have)( now| also)* (been|begun|started))" \
+        "( (be|being|begin|start|now|also|soon|fully|going|to|scheduled|for|its|the))*" \
         " (deprecat|retir|unsupported)"
+      rule["verb"] = group "( (runner|image|label)s?)*" ends
       rule["noun"] = "(deprecation|retirement)( process)? (of|for) (the )?" group
+      in_title = "(ubuntu|macos|windows( server)?)[ `]+[0-9]+(\\.[0-9]+)?`?( [a-z]+)?" \
+        " ((based |actions )?runner images?" ends "|retirement)"
+      # what follows "will retire" and "is retiring" if the image is retired
+      when = "(on|in|by|from|after|before|at|as|and|with|soon|starting|beginning|effective" \
+        "|this|next|later|early|today|january|february|march|april|may|june|july|august" \
+        "|september|october|november|december|[0-9]+[-/][0-9/-]+)"
     }
     function announce(image) {
       if (!seen[image "\t" $1]++) print "announced\t" image "\t" $1
+    }
+    # whether a match between "before" and "rest" is about a tool: "Clang 14 on
+    # `ubuntu-22.04` will be deprecated", "`ubuntu-22.04` will start the
+    # deprecation of Clang 14", "`ubuntu-22.04` will be retiring Clang 14"
+    function about_tool(before, rest) {
+      return before ~ /(^|[^a-z])(on|in|from|to|with)( the)? $/ ||
+        rest ~ /^(ion|ement) of / ||
+        (rest ~ /^(e|es|ing) [a-z0-9`.]/ && rest !~ ("^(e|es|ing) " when "([^a-z]|$)"))
     }
     # every part of the announcement that matches a rule, for its labels
     function announce_labels(which,    rest, before, hit, name, count, i) {
@@ -392,10 +423,7 @@ read_images() {
         hit = substr(rest, RSTART, RLENGTH)
         before = substr(rest, 1, RSTART - 1)
         rest = substr(rest, RSTART + RLENGTH)
-        # "Clang 14 on `ubuntu-22.04` will be deprecated" and "`ubuntu-22.04`
-        # will start the deprecation of Clang 14" are about a tool
-        if (which == "verb" && (before ~ /(^|[^a-z])(on|in|from|to|with)( the)? $/ ||
-                                rest ~ /^(ion|ement) of /)) continue
+        if (which == "verb" && about_tool(before, rest)) continue
         count = split(hit, name, "`")
         for (i = 2; i <= count; i += 2)
           if (name[i] ~ labels) announce(name[i])
@@ -405,8 +433,9 @@ read_images() {
       announce_labels("verb")
       announce_labels("noun")
       title = tolower($2)
-      if (!match(title, /(ubuntu|macos|windows( server)?)[ `]+[0-9]+(\.[0-9]+)?`?( [a-z]+)? ((based |actions )?runner images? (will|is|are)[a-z ]*(deprecat|retire|unsupported)|retirement)/)) next
+      if (!match(title, in_title)) next
       image = substr(title, RSTART, RLENGTH)
+      if (about_tool(substr(title, 1, RSTART - 1), substr(title, RSTART + RLENGTH))) next
       family = image
       sub(/[ `].*/, "", family)
       match(image, /[0-9]+(\.[0-9]+)?/)
@@ -493,6 +522,7 @@ status_text() {
 #    list, or after its last item
 #  * then drops each label that was listed and is deprecated, announced or
 #    removed, unless that leaves the list empty
+# Leaves out the changes that a maintainer has rejected.
 # Sets list_done=1 when it ends without a failure.
 update_images() {
   local key="$1" pattern="$2"
@@ -508,6 +538,9 @@ update_images() {
     version="${label#*-}"
     if [[ "$(image_status "$label")" != ga \
           || "$(printf '%s\n' "$version" "$newest_listed" | newest)" == "$newest_listed" ]]; then
+      continue
+    fi
+    if is_rejected "add ${label}"; then
       continue
     fi
     items=$(list_items "$next" "$key")
@@ -529,6 +562,9 @@ update_images() {
   while read -r label; do
     status=$(image_status "$label")
     if [[ "$status" != deprecated && "$status" != announced && "$status" != removed ]]; then
+      continue
+    fi
+    if is_rejected "drop ${label} ($(drop_reason "$status"))"; then
       continue
     fi
     if [[ "$remaining" -le 1 ]]; then

@@ -143,6 +143,8 @@ class MatrixFixture(unittest.TestCase):
         self._workflow("runs-on: ubuntu-latest")
         self._double("gh", GH_DOUBLE)
         self.changes = self.temp / "changes.md"
+        self.rejected = self.temp / "rejected.txt"
+        self.rejected.write_text("")
         self.outputs = self.temp / "outputs"
         self.env = {
             **os.environ,
@@ -212,7 +214,7 @@ class MatrixFixture(unittest.TestCase):
         (self.fixtures / "runner-images.md").write_text("\n".join(lines) + "\n")
 
     def _update(self, expected=0):
-        return self._run("bash", str(UPDATER), str(self.changes), expected=expected)
+        return self._run("bash", str(UPDATER), str(self.changes), str(self.rejected), expected=expected)
 
     def _assert_unchanged(self, text=BASE_MATRIX):
         self.assertEqual(self._matrix_text(), text)
@@ -354,6 +356,17 @@ class NginxTests(MatrixFixture):
         self.assertIn("::notice::the nginx_version: list", self._update())
         self._assert_unchanged(matrix)
 
+    def test_rejected_series_is_left_out_but_later_ones_are_added(self):
+        self.rejected.write_text("add nginx 1.32.x\n")
+        # without its kind, which only a series that is added must name
+        self._releases(release("1.32.0", None), *CURRENT_RELEASES)
+        self.assertIn('"add nginx 1.32.x" was rejected', self._update())
+        self._assert_unchanged()
+        self._releases(release("1.33.0", "mainline"), release("1.32.0", "stable"), *CURRENT_RELEASES)
+        self._update()
+        self.assertEqual(self._list("nginx_version")[:3], ["master", "1.33.x", "1.31.x"])
+        self.assertEqual(self.changes.read_text(), f"- add nginx 1.33.x (mainline): {NGINX_TAG}release-1.33.0\n")
+
     def test_unreadable_releases_change_nothing(self):
         (self.fixtures / "releases.json").unlink()
         self.assertIn("could not list the releases", self._update(expected=1))
@@ -402,6 +415,19 @@ class UbuntuTests(MatrixFixture):
         self.assertIn("would leave the os: list empty", self._update(expected=1))
         self._assert_unchanged()
 
+    def test_rejected_images_are_left_out(self):
+        self.rejected.write_text("add ubuntu-28.04\ndrop ubuntu-24.04 (deprecated)\n")
+        self._images(NEW_UBUNTU, badges={"ubuntu-24.04": "`deprecated`"})
+        output = self._update()
+        self.assertIn('"add ubuntu-28.04" was rejected', output)
+        self.assertIn('"drop ubuntu-24.04 (deprecated)" was rejected', output)
+        self._assert_unchanged()
+        # another reason is another change
+        self._images((("ubuntu-30.04",),) + tuple(row for row in NEW_UBUNTU if row != ("ubuntu-24.04",)))
+        self._update()
+        self.assertEqual(self._list("os"), ["ubuntu-26.04", "ubuntu-30.04"])
+        self.assertIn("- drop ubuntu-24.04 (removed): ", self.changes.read_text())
+
     def test_status_badges(self):
         # every form that the README has used, each on an image of its own: the
         # retired ones are listed here, the unfinished ones are newer
@@ -438,8 +464,13 @@ class UbuntuTests(MatrixFixture):
             ("Changes to the Ubuntu images", "Text.\n\nGitHub Actions announcing the deprecation process for "
                                              "`ubuntu-24.04` and `ubuntu-24.04-arm`. Use `ubuntu-26.04`."),
             ("The `ubuntu-22.04` and `ubuntu-24.04` labels will be retired", ""),
+            ("[Ubuntu] Ubuntu 24.04 runner images are going to be deprecated", None),
+            ("[Ubuntu] Ubuntu 24.04 will be retired", "`ubuntu-24.04` is retiring on December 1."),
+            ("[Ubuntu] Ubuntu 24.04", "`ubuntu-24.04` will be retiring December 1."),
+            ("[Ubuntu] Ubuntu 24.04", "`ubuntu-24.04` will retire.\n\nUse `ubuntu-26.04`."),
+            ("[Ubuntu] Ubuntu 24.04", "`ubuntu-24.04` has now been deprecated."),
         ):
-            with self.subTest(title=title):
+            with self.subTest(title=title, body=body):
                 self._matrix(BASE_MATRIX)
                 self._announcements((title, body))
                 self._update()
@@ -451,6 +482,13 @@ class UbuntuTests(MatrixFixture):
             ("[Ubuntu] Deprecation of Clang 14 on Ubuntu 24.04 based runner images", None),
             ("[Ubuntu] Clang 14", "Clang 14 on `ubuntu-24.04` will be deprecated."),
             ("[Ubuntu] Clang 14", "`ubuntu-24.04` will begin the deprecation of Clang 14."),
+            ("[Ubuntu] Clang 14 on Ubuntu 24.04 runner images will be deprecated", None),
+            ("[Ubuntu] Ubuntu 24.04 runner images will begin deprecation of Clang 14", None),
+            ("[Ubuntu] Python 3.8", "`ubuntu-24.04` will be retiring Python 3.8 in March."),
+            ("[Ubuntu] MariaDB", "`ubuntu-24.04` will retire MariaDB."),
+            ("[Ubuntu] .NET 6", "`ubuntu-24.04` has deprecated .NET 6."),
+            ("[Ubuntu] Ubuntu 24.04 runner images are now generally available and replace the deprecated "
+             "Ubuntu 22.04 images", None),
             ("`ubuntu-latest` label will use Ubuntu 26.04", "`ubuntu-24.04` is still available."),
         ):
             with self.subTest(title=title, body=body):
@@ -581,6 +619,45 @@ class PullRequestTests(MatrixFixture):
         self._publish(outcome="failure")
         self.assertEqual(self._created_titles(), ["ci: update the test matrix: drop ubuntu-24.04"])
 
+    def _pull(self, state, body):
+        (self.fixtures / "pulls.json").write_text(json.dumps([{
+            "number": 17, "state": state, "title": "Old", "body": body, "merged_at": None,
+            "user": {"login": "github-actions[bot]"},
+            "head": {"ref": self.env["BRANCH"], "sha": self._run("git", "rev-parse", "HEAD").strip(),
+                     "repo": {"full_name": "local-test/repository"}},
+            "base": {"ref": "master", "repo": {"full_name": "local-test/repository"}},
+        }]))
+        (self.fixtures / "commits.json").write_text(json.dumps([{
+            "sha": "0" * 40, "author": {"login": "github-actions[bot]"},
+            "committer": {"login": "github-actions[bot]"}}]))
+
+    def test_closed_proposal_rejects_each_of_its_changes(self):
+        self._commit()
+        self._releases(release("1.32.0", "stable"), *CURRENT_RELEASES)
+        self._images(NEW_UBUNTU, badges={"ubuntu-24.04": f"[deprecated]({ISSUE})"})
+        self._update()
+        self._pull("closed", "Changes:\r\n\r\n" + self.changes.read_text().replace("\n", "\r\n") + "\r\nNotes\r\n")
+        self._run("bash", str(pinned.PUBLISHER), str(self.rejected), "rejected")
+        self.assertEqual(self.rejected.read_text(),
+                         "add nginx 1.32.x\nadd ubuntu-28.04\ndrop ubuntu-24.04 (deprecated)\n")
+        self._matrix(BASE_MATRIX)
+        self._update()
+        self._assert_unchanged()
+
+    def test_failed_check_updates_the_reason_of_a_drop(self):
+        self._commit()
+        self._run("git", "push", "-q", "origin", "HEAD:refs/heads/" + self.env["BRANCH"])
+        self._images(badges={"ubuntu-24.04": "`deprecated`"})
+        self._releases(release("1.32.0", None), *CURRENT_RELEASES)
+        self._update(expected=1)
+        announced = f"- drop ubuntu-24.04 (deprecation announced): {ISSUE}\n"
+        self._pull("open", announced + f"- add nginx 1.32.x (stable): {NGINX_TAG}release-1.32.0\n")
+        self.assertIn("also proposes add nginx 1.32.x: leaving it alone", self._publish(outcome="failure"))
+        self.assertFalse((self.fixtures / "patched-body.md").exists())
+        self._pull("open", announced)
+        self._publish(outcome="failure")
+        self.assertIn("- drop ubuntu-24.04 (deprecated): ", (self.fixtures / "patched-body.md").read_text())
+
     def test_changes_that_the_list_does_not_name_are_rejected(self):
         self._commit()
         self._images(badges={"ubuntu-24.04": "`deprecated`"})
@@ -603,12 +680,7 @@ class PullRequestTests(MatrixFixture):
 
     def test_obsolete_proposal_is_withdrawn(self):
         self._commit()
-        (self.fixtures / "pulls.json").write_text(json.dumps([{
-            "number": 17, "state": "open", "title": "Old", "body": "Old proposal", "merged_at": None,
-            "user": {"login": "github-actions[bot]"},
-            "head": {"ref": self.env["BRANCH"], "repo": {"full_name": "local-test/repository"}},
-            "base": {"ref": "master", "repo": {"full_name": "local-test/repository"}},
-        }]))
+        self._pull("open", "Old proposal")
         self._update()
         self.assertIn("Withdrew obsolete test-matrix update #17", self._publish())
         self.assertIn("modsecurity-nginx-update:test-matrix:withdrawn",

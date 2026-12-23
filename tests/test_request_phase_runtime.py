@@ -85,6 +85,7 @@ typedef struct {
     unsigned response_body_processed:1;
     unsigned access_fallback:1;
     unsigned intervention_named:1;
+    unsigned request_body_skipped:1;
     void *rules_origin;
     ngx_int_t intervention_status;
 } ngx_http_modsecurity_ctx_t;
@@ -110,6 +111,7 @@ struct ngx_http_request_s {
     ngx_http_request_body_t *request_body;
     int request_body_in_single_buf, request_body_in_persistent_file;
     int request_body_in_file_only, request_body_in_clean_file;
+    int request_body_no_buffering;
     void (*write_event_handler)(ngx_http_request_t *);
     ngx_http_modsecurity_ctx_t *ctx;
     ngx_http_modsecurity_conf_t *modsecurity_conf;
@@ -1099,6 +1101,8 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_body_refused", "static ngx_uint_t"),
         ("ngx_http_modsecurity_access_process_intervention", "static int"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
+        ("ngx_http_modsecurity_has_body", "static ngx_uint_t"),
+        ("ngx_http_modsecurity_body_uninspected", "static ngx_uint_t"),
         ("ngx_http_modsecurity_rules_changed", "static ngx_uint_t"),
         ("ngx_http_modsecurity_intervention_rc", "static ngx_int_t"),
         ("ngx_http_modsecurity_drop_unread_body", "static void"),

@@ -50,6 +50,7 @@ http {
             SecRule REQBODY_ERROR "!@eq 0" "id:200002,phase:2,t:none,log,deny,status:400"
             SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:200003,phase:2,t:none,log,deny,status:400"
             SecRule MULTIPART_UNMATCHED_BOUNDARY "@eq 1" "id:200004,phase:2,t:none,log,deny,status:400"
+            SecRule ARGS_GET:mark "@rx ^(\\w+)$" "id:20,phase:1,pass,capture,log,msg:\'mark-%{TX.1}-end\'"
         ';
 
         location /inspect {
@@ -85,6 +86,53 @@ http {
 
         location @inspect {
             proxy_pass http://127.0.0.1:%%PORT_8081%%;
+        }
+
+        location /redirectoff {
+            modsecurity_request_body off;
+            try_files /nonexistent @skip;
+        }
+
+        location @skip {
+            modsecurity_request_body off;
+            proxy_pass http://127.0.0.1:%%PORT_8081%%;
+        }
+
+        location /ontooff {
+            try_files /nonexistent @skip;
+        }
+
+        # the body was read, and sent to a backend, before the redirect
+
+        location /fallback {
+            modsecurity_request_body off;
+            client_body_buffer_size 1k;
+            proxy_intercept_errors on;
+            error_page 404 = @inspect;
+            proxy_pass http://127.0.0.1:%%PORT_8081%%/notfound;
+        }
+
+        location /accel {
+            modsecurity_request_body off;
+            proxy_pass http://127.0.0.1:%%PORT_8081%%/accelto;
+        }
+
+        location /accelnobuffer {
+            modsecurity_request_body off;
+            proxy_request_buffering off;
+            proxy_pass http://127.0.0.1:%%PORT_8081%%/accelto;
+        }
+
+        location /static {
+        }
+
+        # nothing listens there: the part of the body already read is left
+
+        location /nobufferdown {
+            modsecurity_request_body off;
+            proxy_request_buffering off;
+            error_page 502 = /static/file;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
         }
 
         location /errorpage {
@@ -129,9 +177,12 @@ http {
 
 EOF
 
+mkdir($t->testdir() . '/static');
+$t->write_file('static/file', 'STATIC-OK');
+
 $t->run_daemon(\&http_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
-$t->plan(22);
+$t->plan(38);
 
 ###############################################################################
 
@@ -147,12 +198,36 @@ like(http_post('/parent/on', 'GOOD BODY'), qr/LEN=9/, 'on overrides inherited of
 
 like(http_post('/inspect?what=badarg', 'GOOD BODY'), qr/^HTTP.*403/,
 	'on: phase 2 deny skips response phase');
-like(http_post('/redirect', 'VERY BAD BODY'), qr/LEN=13/,
-	'off redirected to on: first location applies, body not inspected');
+like(http_post('/redirect', 'VERY BAD BODY'), qr/^HTTP.*403/,
+	'off redirected to on: body inspected');
+like(http_post('/redirect?mark=post', 'GOOD BODY'), qr/LEN=9/,
+	'off redirected to on: good body passes');
+like(http_post_chunked('/redirect', 'VERY BAD BODY'), qr/^HTTP.*403/,
+	'off redirected to on: chunked body inspected');
+like(http_get('/redirect?mark=get'), qr/LEN=0/,
+	'off redirected to on: GET without body works');
+like(http_post('/redirectoff?mark=off', 'VERY BAD BODY'), qr/LEN=13/,
+	'off redirected to off: body not inspected');
+like(http_post('/ontooff', 'VERY BAD BODY'), qr/^HTTP.*403/,
+	'on redirected to off: body inspected before the redirect');
 like(http_post('/errorpage?what=badarg', 'VERY BAD BODY'),
 	qr/^HTTP.*403.*TEST-OK/s, 'off: phase 2 deny with error_page');
 like(http_post_split('/limiterror?what=badarg', 'x' x 32, 'x' x 32),
 	qr/^HTTP.*403.*TEST-OK/s, 'body limit reject between buffers with error_page');
+
+# the location with "off" has read the body before the redirect
+
+like(http_post('/fallback', 'VERY BAD BODY'), qr/^HTTP.*403/,
+	'off redirected to on by the backend: body inspected');
+like(http_post('/fallback', ('x' x 5000) . 'VERY BAD BODY'),
+	qr/^HTTP.*403/,
+	'off redirected to on by the backend: body in a file inspected');
+like(http_post('/fallback', 'x' x 5000), qr/LEN=5000/,
+	'off redirected to on by the backend: good body passes');
+like(http_post('/accel', 'VERY BAD BODY'), qr/^HTTP.*403/,
+	'off, X-Accel-Redirect to on: body inspected');
+like(http_post('/accel', 'GOOD BODY'), qr/STATIC-OK/,
+	'off, X-Accel-Redirect to on: good body passes');
 
 my $mp = "--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n"
 	. "VERY BAD BODY\r\n--XyZ--\r\n";
@@ -186,6 +261,27 @@ http_post_finish($s, 'VERY BAD BODY', 6);
 like(http_read($s, 5), qr/^HTTP.*403/,
 	'on + proxy_request_buffering off: complete body still inspected');
 
+# all of the body was streamed to the backend: nothing is left to inspect
+
+$s = http_post_delayed('/accelnobuffer?mark=stream', 'VERY BAD BODY', 6);
+select undef, undef, undef, 0.5;
+http_post_finish($s, 'VERY BAD BODY', 6);
+like(http_read($s, 5), qr/STATIC-OK/,
+	'off + unbuffered, X-Accel-Redirect to on: body is gone');
+
+# only a part of the body was read, and none of it sent
+
+$s = http_post_delayed('/nobufferdown', 'VERY BAD BODY AND MORE', 13);
+like(http_read($s, 5), qr/^HTTP.*403/,
+	'off + unbuffered, backend down: the part that was read is inspected');
+
+$t->stop();
+
+is(marks($t, 'post'), 2, 'off redirected to on: a new transaction');
+is(marks($t, 'get'), 1, 'off redirected to on: same transaction without a body');
+is(marks($t, 'off'), 1, 'off redirected to off: same transaction');
+is(marks($t, 'stream'), 1, 'off + unbuffered: same transaction, no body left');
+
 ###############################################################################
 
 sub http_post_split {
@@ -212,6 +308,25 @@ Content-Length: $len
 
 $body
 EOF
+}
+
+sub http_post_chunked {
+	my ($url, $body) = @_;
+	my $len = sprintf('%x', length($body));
+	return http(<<EOF . "$len\r\n$body\r\n0\r\n\r\n");
+POST $url HTTP/1.1
+Host: localhost
+Connection: close
+Content-Type: application/x-www-form-urlencoded
+Transfer-Encoding: chunked
+
+EOF
+}
+
+sub marks {
+	my ($t, $mark) = @_;
+	my @lines = $t->read_file('error.log') =~ /msg "mark-$mark-end"/g;
+	return scalar @lines;
 }
 
 sub http_post_delayed {
@@ -312,6 +427,19 @@ HTTP/1.1 200 OK
 Connection: close
 
 EARLY LEN=$got
+EOF
+		} elsif ($uri =~ m!^/notfound!) {
+			print $client <<"EOF";
+HTTP/1.1 404 Not Found
+Connection: close
+
+EOF
+		} elsif ($uri =~ m!^/accelto!) {
+			print $client <<"EOF";
+HTTP/1.1 200 OK
+X-Accel-Redirect: /static/file
+Connection: close
+
 EOF
 		} else {
 			print $client <<"EOF";

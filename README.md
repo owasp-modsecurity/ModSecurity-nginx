@@ -321,7 +321,10 @@ not apply there (its request rules have already run before the redirect), and
 neither do rule exclusions and other tuning that only it has
 (`SecRuleRemoveById`, `SecRuleUpdateTargetById`, ...): a request that passes
 the location the transaction was started in can be blocked in the location it
-is redirected to. Exclusions that only that location has do apply there. Put
+is redirected to. Exclusions that only that location has do apply there. A
+redirect from a location with `modsecurity_request_body off` to one with `on`
+also starts a new transaction if the request has a body, even if the rules are
+the same. Put
 rules, exclusions and tuning for redirected requests in the location that
 serves the request, or at `server` or `http` level. No new transaction is
 started after an intervention or once the response headers were sent. Nor is
@@ -430,10 +433,22 @@ document and sets `REQBODY_ERROR`, so with the recommended rules 200000 and
 200002 every XML request to such a location is rejected with 400.  Remove rule
 200000 there: `modsecurity_rules 'SecRuleRemoveById 200000';`.
 
-The setting of the location where the access phase first runs applies to the
-whole request: an internal redirect (for example `try_files`, `index` or a
-named location) to a location with `on` does not re-enable body inspection,
-so set `off` only where every redirect target may also skip it.
+When an internal redirect (`try_files`, `index`, `error_page`,
+`X-Accel-Redirect`) takes a request with a body from a location with `off` to
+one with `on`, the request is inspected again, with its body, in a new
+transaction, as after a redirect into a location with other rules (see
+[Rules after an internal redirect](#modsecurity_rules)):
+
+- This also applies after the first location has passed the body to a backend,
+  for example when that backend answers with `X-Accel-Redirect`. The body can
+  then still be blocked, also by `SecRequestBodyLimit`. Set `off` in the
+  target location as well if it does not need the body.
+- A location that passes the body on unbuffered (`proxy_request_buffering
+  off`, `grpc_pass`) leaves only the part nginx has not sent yet. The location
+  after the redirect gets and inspects no more than that part, which the JSON,
+  XML and MULTIPART processors may reject as incomplete. If nothing is left,
+  the body alone is no reason for a new transaction.
+- A redirect from `on` to `off` does not undo the inspection already done.
 
 This is useful for locations handling large uploads, encrypted payloads, or
 for locations where `SecRequestBodyAccess Off` is already set: libmodsecurity

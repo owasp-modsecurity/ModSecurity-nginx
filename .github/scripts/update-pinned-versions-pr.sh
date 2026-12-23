@@ -23,14 +23,22 @@ fi
 list="$1"
 outcome="$2"
 
-# The sed command that makes the name of an update out of its list line
+# The sed commands that make the name of an update out of its list line, and
+# out of the name what a later proposal for the same thing has in common
 case "$UPDATE" in
-  pinned-versions) name='s/^- \([A-Za-z0-9 ]*\) [0-9.]* → \([0-9.]*\) (https:.*$/\1 \2/p' ;;
-  # The reason of a drop belongs to its name: a rejected "deprecation
-  # announced" does not keep an image that GitHub then deprecates or removes.
-  test-matrix) name='s/^- \(add nginx [0-9.]*x\) (.*): https:.*$/\1/p
-                     s/^- \(add ubuntu-[0-9.]*\): https:.*$/\1/p
-                     s/^- \(drop ubuntu-[0-9.]* ([a-z ]*)\): https:.*$/\1/p' ;;
+  pinned-versions)
+    name='s/^- \([A-Za-z0-9 ]*\) [0-9.]* → \([0-9.]*\) (https:.*$/\1 \2/p'
+    # two OpenSSL series are pinned
+    topic='s/^\(OpenSSL [0-9]*\)\..*/\1/;t;s/ [0-9.]*$//'
+    ;;
+  test-matrix)
+    # The reason of a drop belongs to its name: a rejected "deprecation
+    # announced" does not keep an image that GitHub then deprecates or removes.
+    name='s/^- \(add nginx [0-9.]*x\) (.*): https:.*$/\1/p
+          s/^- \(add ubuntu-[0-9.]*\): https:.*$/\1/p
+          s/^- \(drop ubuntu-[0-9.]* ([a-z ]*)\): https:.*$/\1/p'
+    topic='s/ (.*//'
+    ;;
   *) echo "::error::Unknown update ${UPDATE}"; exit 1 ;;
 esac
 withdrawn_marker="<!-- modsecurity-nginx-update:${UPDATE}:withdrawn -->"
@@ -55,8 +63,7 @@ pull_requests() {
 # Prints the names of the updates that the change list or the description of a
 # pull request on standard input holds (GitHub saves an edited one with CRLF).
 updates() { tr -d '\r' | sed -n "$name"; }
-# The same without the reason of a drop, for the title.
-updates_in_title() { updates | sed 's/ (.*//'; }
+topics() { updates | sed "$topic" | LC_ALL=C sort; }
 
 # Whether pull request $1, in JSON, is an open one of this workflow. Reads the
 # REST author login: gh's GraphQL author can instead be named
@@ -192,7 +199,7 @@ case "$UPDATE" in
     found="$(git diff -U0 | count '^\+(ARG )?[A-Z0-9]+_SHA256="?[0-9a-f]{64}"?$') updates"
     listed="$(count '' < "$list") updates"
     # e.g. "ci: update the pinned versions to PCRE2 10.49, Git for Windows 2.57.0"
-    title="ci: update the pinned versions to $(updates_in_title < "$list" | join)"
+    title="ci: update the pinned versions to $(updates < "$list" | join)"
     intro="Newer releases of the libraries and tools that are pinned with a SHA-256 sum: the PCRE2, zlib and OpenSSL sources in \`.github/scripts/resolve-nginx-ref.sh\`, which the Windows jobs and the pinned Linux job build nginx with, and the build tools of the Windows Docker image in \`win32/docker/Dockerfile\`, which \`win32/README.md\` links too (\`win32-readme.yml\` installs the Conan version of that link):"
     notes="Each SHA-256 sum is the digest GitHub shows for the release asset; the workflow downloaded the asset and checked it against that digest."
     checks="Quality Assurance and the path-specific win32-docker/win32-readme checks"
@@ -232,7 +239,7 @@ case "$UPDATE" in
           other_keys_changed: false
         }' < "$list")
     # e.g. "ci: update the test matrix: add nginx 1.32.x, drop ubuntu-22.04"
-    title="ci: update the test matrix: $(updates_in_title < "$list" | join)"
+    title="ci: update the test matrix: $(updates < "$list" | sed "$topic" | join)"
     intro="Changes to \`.github/test-matrix.yml\`, the Ubuntu images and the nginx versions that the Linux and Windows jobs of \`test.yml\` build on and against:"
     notes="A new nginx release series gets an \"X.Y.x\" line above the listed ones; no series is removed. nginx has no LTS: a series with an even minor version is stable, one with an odd minor version is mainline, and the \`# mainline\` and \`# stable\` comments mark the newest of each. An Ubuntu image is added once the [Available Images](https://github.com/actions/runner-images#available-images) table of actions/runner-images lists it without a beta or preview badge, and dropped once it is deprecated, an [announcement](https://github.com/actions/runner-images/issues?q=label%3AAnnouncement) says it will be, or the table no longer lists it. The jobs that name their image themselves keep it; the workflow reports those on a deprecated image for a change by hand."
     checks="Quality Assurance, which builds with the new lists"
@@ -291,10 +298,10 @@ if [[ -n "$pr" ]]; then
     echo "::notice::Pull request #${pr} has commits of others (${commits//$'\n'/, }): leaving it alone"
     exit 0
   fi
-  # an update whose check failed this time is missing in the list
+  # an update whose check failed this time is missing in the list; one with a
+  # newer version is not
   if [[ "$outcome" != success ]]; then
-    missing=$(LC_ALL=C comm -23 <(jq -r '.body // ""' <<< "$info" | updates_in_title | LC_ALL=C sort) \
-                                <(updates_in_title < "$list" | LC_ALL=C sort))
+    missing=$(LC_ALL=C comm -23 <(jq -r '.body // ""' <<< "$info" | topics) <(topics < "$list"))
     if [[ -n "$missing" ]]; then
       echo "::notice::A check failed, and pull request #${pr} also proposes ${missing//$'\n'/, }: leaving it alone"
       exit 0

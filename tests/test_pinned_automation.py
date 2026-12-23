@@ -342,17 +342,31 @@ class PinnedAutomationTests(unittest.TestCase):
 
     def test_failed_check_keeps_the_updates_of_the_open_proposal(self):
         # the other pins have no release in the fixtures: their checks fail
-        two = self._line() + self._line("zlib", "1.4.1")
+        two = self._line() + self._line("Git for Windows", "2.99.0")
         for body, outcome, kept in ((two, "failure", True), (two, "success", False),
-                                    (self._line(), "failure", False)):
+                                    (self._line(), "failure", False),
+                                    (self._line(version="99.98"), "failure", False)):
             with self.subTest(body=body, outcome=outcome):
                 self.setUp()
                 self._git()
                 self._pulls(self._pull(body=body.replace("\n", "\r\n")))
                 self._update()
                 output = self._publish(outcome=outcome).stdout
-                self.assertEqual("also proposes zlib 1.4.1: leaving it alone" in output, kept)
+                self.assertEqual("also proposes Git for Windows: leaving it alone" in output, kept)
                 self.assertEqual(self._remote_head() == self.bot_head, kept)
+                self.assertEqual(self._patched() == [], kept)
+
+    def test_failed_check_tells_the_openssl_series_apart(self):
+        for proposed, kept in (("4.99.0", True), ("3.5.98", False)):
+            with self.subTest(proposed=proposed):
+                self.setUp()
+                self._git()
+                self._pulls(self._pull(body=self._line("OpenSSL", proposed)))
+                pins = self.repo / PINS
+                pins.write_text(re.sub(r'(OPENSSL3_SHA256=")[0-9a-f]+', r"\g<1>" + "a" * 64, pins.read_text()))
+                self.changes.write_text(self._line("OpenSSL", "3.5.99"))
+                output = self._publish(outcome="failure").stdout
+                self.assertEqual("also proposes OpenSSL 4: leaving it alone" in output, kept)
                 self.assertEqual(self._patched() == [], kept)
 
     def test_branch_with_the_same_update_is_rebuilt_only_after_a_conflict(self):

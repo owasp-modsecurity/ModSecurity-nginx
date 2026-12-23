@@ -1,34 +1,97 @@
 name: Quality Assurance
 
 on:
-  push:
   pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
 
-  # Default: none
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded pull request runs only: every push to master and every
+  # manual run keeps its run, so each merge commit gets a finished result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Default: none
 permissions: {}
 
 jobs:
   build-linux:
+    name: ${{ matrix.os }}-${{ matrix.compiler }}-nginx-${{ matrix.nginx_version }}${{ matrix.pcre == 'pcre1' && '-pcre1' || '' }}${{ matrix.libs == 'pinned' && '-pinned' || '' }}
     permissions:
       contents: read
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-22.04]
+        # The Ubuntu releases to build on, one per line, like nginx_version.
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+          - ubuntu-26.04
         compiler: [gcc, clang]
+        # The nginx versions to build against, one per line. build-windows uses
+        # the same list (*nginx_versions). Add a line to build against another
+        # version, comment one out to skip it. Only "X.Y.x", "release-X.Y.Z"
+        # and "master" are accepted by resolve-nginx-ref.sh. "X.Y.x"
+        # resolves to the newest release-X.Y.N tag; the other forms are used
+        # as they are. The resolved ref also selects the OpenSSL version for
+        # the pinned builds: OpenSSL 4 for the pinned Linux job (master) and
+        # for newer releases on Windows, OpenSSL 3 for older releases on Windows.
+        nginx_version: &nginx_versions
+          - "master"  # development tip: catches upstream API changes before a release
+          - "1.31.x"  # mainline
+          - "1.30.x"  # stable
+          - "1.29.x"
+          - "1.28.x"
+        pcre: [pcre2]
+        # nginx is built against the distribution's PCRE2, zlib and OpenSSL
+        # (apt), as most users run the connector.
+        libs: [apt]
+        include:
+          # Build the module's "#if !(NGX_PCRE2)" pcre_malloc workaround with
+          # both compilers, against a stable nginx release and master.
+          # Use 24.04: Ubuntu 26.04 no longer ships PCRE1 (libpcre3-dev).
+          - os: ubuntu-24.04
+            compiler: gcc
+            nginx_version: "1.30.x"
+            pcre: pcre1
+            libs: apt
+          # nginx master can drop or break its PCRE1 support at any time. This
+          # job then fails in every pull request without a change of its own:
+          # switch it to the mainline "X.Y.x" (today "1.31.x") and open an issue.
+          - os: ubuntu-24.04
+            compiler: clang
+            nginx_version: "master"
+            pcre: pcre1
+            libs: apt
+          # nginx master once more, built from the pinned PCRE2, zlib and
+          # OpenSSL sources that the Windows jobs use (see resolve-nginx-ref.sh).
+          - os: ubuntu-26.04
+            compiler: gcc
+            nginx_version: "master"
+            pcre: pcre2
+            libs: pinned
     env:
+        NGINX_VERSION: ${{ matrix.nginx_version }}
         CC: "/usr/bin/${{ matrix.compiler }}"
         CXX: "/usr/bin/${{ matrix.compiler == 'gcc' && 'g' || 'clang' }}++"
         COMPDEPS: "${{ matrix.compiler == 'gcc' && 'gcc g++' || 'clang' }}"
+        PCREDEPS: "${{ matrix.pcre == 'pcre1' && 'libpcre3-dev' || '' }}"
+        NGINX_PCRE: ${{ matrix.pcre }}
+        NGINX_LIBS: ${{ matrix.libs }}
     steps:
       - name: Setup Dependencies
         run: |
-          sudo dpkg --add-architecture i386
           sudo apt-get update -y -qq
-          sudo apt-get install -y make autoconf automake make libyajl-dev libxml2-dev libmaxminddb-dev libcurl4-gnutls-dev $COMPDEPS
+          sudo apt-get install -y make autoconf automake pcre2-utils libpcre2-dev zlib1g-dev libssl-dev openssl libyajl-dev libxml2-dev libmaxminddb-dev libcurl4-gnutls-dev $COMPDEPS $PCREDEPS
+          # HTTP/3 tests: CryptX for the Test::Nginx::HTTP3 client.
+          # SSL tests: IO::Socket::SSL for Test::Nginx's socket_ssl check.
+          sudo apt-get install -y libcryptx-perl libio-socket-ssl-perl
       - name: Get libModSecurity source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
           repository: owasp-modsecurity/ModSecurity
           path: ModSecurity
           submodules: recursive
@@ -40,40 +103,115 @@ jobs:
           ./configure --without-lmdb --prefix=/usr
           make -j $(nproc)
           sudo make install
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           path: ModSecurity-nginx
           fetch-depth: 1
+      - name: Run runtime regressions
+        working-directory: ModSecurity-nginx
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests -p 'test_*_runtime.py' -v
+      - name: Resolve latest Nginx version
+        id: nginx_ref
+        shell: bash
+        # Also sets PCRE2_VERSION, ZLIB_VERSION and OPENSSL_VERSION (with their
+        # SHA-256 sums) for this nginx version, for the pinned build below.
+        run: bash ModSecurity-nginx/.github/scripts/resolve-nginx-ref.sh
+
       - name: Get Nginx source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
           repository: nginx/nginx
+          ref: ${{ steps.nginx_ref.outputs.ref }}
           path: nginx
           fetch-depth: 1
+
+      - name: Show Nginx source version
+        working-directory: nginx
+        shell: bash
+        run: |
+          echo "Requested NGINX_VERSION=${NGINX_VERSION}"
+          echo "Resolved ref=${{ steps.nginx_ref.outputs.ref }}"
+          echo "Commit=$(git rev-parse HEAD)"
+          echo "Describe=$(git describe --tags --always)"
+          grep '#define NGINX_VERSION' src/core/nginx.h || true
+
+      - name: Get PCRE2, zlib and OpenSSL sources
+        if: ${{ matrix.libs == 'pinned' }}
+        run: bash ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh nginx/objs/lib
+
       - name: Get Nginx tests
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
           repository: nginx/nginx-tests
           path: nginx/test
           fetch-depth: 1
+
+      - name: Show Nginx tests version
+        working-directory: nginx/test
+        shell: bash
+        run: |
+          echo "Commit=$(git rev-parse HEAD)"
+          echo "Describe=$(git describe --tags --always)"
+          git log -1 --oneline
       - name: Copy ModSecurity-nginx tests to nginx/test
         run: |
-          cp ModSecurity-nginx/tests/* nginx/test
+          cp -r ModSecurity-nginx/tests/* nginx/test
       - name: Build nginx with ModSecurity-nginx module
         working-directory: nginx
         run: |
-          ./auto/configure --with-ld-opt="-Wl,-rpath,/usr/local/lib" --without-pcre2 --with-http_v2_module --with-http_auth_request_module --add-module=../ModSecurity-nginx
-          make
+          if [ "${NGINX_LIBS}" = pinned ]; then
+            # PCRE2, zlib and OpenSSL built from the pinned sources
+            lib_opts=(
+              "--with-pcre=objs/lib/pcre2-${PCRE2_VERSION}"
+              "--with-zlib=objs/lib/zlib-${ZLIB_VERSION}"
+              "--with-openssl=objs/lib/openssl-${OPENSSL_VERSION}"
+            )
+          elif [ "${NGINX_PCRE}" = pcre1 ]; then
+            # the distribution's PCRE1 (libpcre3-dev), zlib and OpenSSL
+            lib_opts=(--without-pcre2)
+          else
+            # the distribution's PCRE2, zlib and OpenSSL
+            lib_opts=()
+          fi
+          ./auto/configure --with-ld-opt="-Wl,-rpath,/usr/local/lib" "${lib_opts[@]}" \
+            --with-http_ssl_module --with-http_v2_module --with-http_v3_module \
+            --with-http_auth_request_module --add-module=../ModSecurity-nginx \
+            --add-dynamic-module=../ModSecurity-nginx/tests/modules/access
+          make -j"$(nproc)"
           make modules
           sudo make install
+      - name: Check the libraries nginx was built with
+        working-directory: nginx
+        run: |
+          objs/nginx -V
+          if grep -q '^#define NGX_PCRE2 ' objs/ngx_auto_config.h; then
+            built=pcre2
+          else
+            built=pcre1
+          fi
+          echo "nginx was built with ${built}, expected ${NGINX_PCRE}"
+          [ "${built}" = "${NGINX_PCRE}" ]
+          if [ "${NGINX_LIBS}" = pinned ]; then
+            expected="OpenSSL ${OPENSSL_VERSION}"
+          else
+            # the distribution's OpenSSL, the one its openssl command reports
+            expected="$(openssl version | cut -d' ' -f1-2)"
+          fi
+          objs/nginx -V 2>&1 | grep -F "built with ${expected} "
       - name: Run ModSecurity-nginx tests
         working-directory: nginx/test
         run: |
           TEST_NGINX_BINARY=../objs/nginx prove modsecurity*.t
       - name: Start Nginx
         run: |
-          sudo cp /home/runner/work/ModSecurity-nginx/ModSecurity-nginx/ModSecurity-nginx/.github/nginx/docs/* /usr/local/nginx/html/
-          sudo /usr/local/nginx/sbin/nginx -c /home/runner/work/ModSecurity-nginx/ModSecurity-nginx/ModSecurity-nginx/.github/nginx/nginx.conf
+          sudo mkdir -p /usr/local/nginx/html
+          sudo cp "${{ github.workspace }}/ModSecurity-nginx/.github/nginx/docs/"* /usr/local/nginx/html/
+          sudo /usr/local/nginx/sbin/nginx -c "${{ github.workspace }}/ModSecurity-nginx/.github/nginx/nginx.conf"
       - name: Run attack test vhost 1
         run: |
           status=$(curl -sSo /dev/null -w %{http_code} -I -X GET -H "Host: modsectest1" "http://localhost/?q=attack")
@@ -165,7 +303,7 @@ jobs:
       - name: Start Nginx with redir
         run: |
           sudo killall nginx
-          sudo /usr/local/nginx/sbin/nginx -c /home/runner/work/ModSecurity-nginx/ModSecurity-nginx/ModSecurity-nginx/.github/nginx/nginx.conf.redir
+          sudo /usr/local/nginx/sbin/nginx -c "${{ github.workspace }}/ModSecurity-nginx/.github/nginx/nginx.conf.redir"
       - name: Run attack test vhost 1
         run: |
           status=$(curl -sSo /dev/null -w %{http_code} -I -X GET -H "Host: modsectest1" "http://localhost/?q=attack")
@@ -237,7 +375,26 @@ jobs:
 
 
   build-windows:
+    name: windows-nginx-${{ matrix.nginx_version }}
+    # Kept on the runner image that builds the prebuilt libModSecurity packages
+    # (release-windows.yml in owasp-modsecurity/ModSecurity); not a requirement.
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        # The same nginx versions as build-linux: edit the list there.
+        nginx_version: *nginx_versions
+    env:
+      NGINX_VERSION: ${{ matrix.nginx_version }}
+      # The libModSecurity release whose prebuilt Windows package (x64, Release)
+      # the module is built and tested against, instead of building
+      # libModSecurity from source in every job. Raise it after each
+      # libModSecurity v3 release; the Linux jobs build v3/master.
+      LIBMODSECURITY_VERSION: v3.0.18
+      # Options for the OpenSSL that nginx builds (--with-openssl-opt); part of
+      # the OpenSSL build cache key. no-tests skips OpenSSL's own test programs
+      # and no-makedepend its dependency scan, as nginx's misc/GNUmakefile does.
+      OPENSSL_OPT: no-asm no-tests no-makedepend
     defaults:
       run:
         shell: msys2 {0}
@@ -249,88 +406,113 @@ jobs:
         with:
           msystem: UCRT64
           path-type: inherit
-      - name: Get Nginx source
-        uses: actions/checkout@v4
+      - name: Get ModSecurity-nginx workflow scripts
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
+          path: ModSecurity-nginx
+          fetch-depth: 1
+      - name: Run runtime regressions
+        working-directory: ModSecurity-nginx
+        shell: cmd
+        env:
+          CC: cl
+          PYTHONDONTWRITEBYTECODE: "1"
+        # cmd does not expand wildcards, so the pattern needs no quotes
+        run: python -m unittest discover -s tests -p test_*_runtime.py -v
+      - name: Resolve latest Nginx version
+        id: nginx_ref
+        shell: bash
+        # Also sets PCRE2_VERSION, ZLIB_VERSION and OPENSSL_VERSION (with their
+        # SHA-256 sums) for this nginx version, for the steps below.
+        run: bash ModSecurity-nginx/.github/scripts/resolve-nginx-ref.sh
+
+      - name: Get Nginx source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
           repository: nginx/nginx
+          ref: ${{ steps.nginx_ref.outputs.ref }}
           path: nginx
           fetch-depth: 1
+
+      - name: Show Nginx source version
+        working-directory: nginx
+        shell: bash
+        run: |
+          echo "Requested NGINX_VERSION=${NGINX_VERSION}"
+          echo "Resolved ref=${{ steps.nginx_ref.outputs.ref }}"
+          echo "Commit=$(git rev-parse HEAD)"
+          echo "Describe=$(git describe --tags --always)"
+          grep '#define NGINX_VERSION' src/core/nginx.h || true
+
       - name: Get Nginx tests
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
           repository: nginx/nginx-tests
           path: nginx/test
           fetch-depth: 1
-      - name: Set up third-party libraries
-        working-directory: nginx
+
+      - name: Show Nginx tests version
+        working-directory: nginx/test
+        shell: bash
         run: |
-          mkdir objs
-          mkdir objs/lib
-          cd objs/lib
-          # Download to a file before extracting, rather than piping straight
-          # into tar: a retried download restarts from byte 0, which a pipe
-          # that tar already consumed can't rewind. The retry loop is at the
-          # shell level (one wget attempt per iteration, partial file removed
-          # in between) because wget's own --tries neither retries HTTP 5xx /
-          # DNS failures nor rewrites a partial -O file: it sends a Range
-          # request and appends, which corrupts the archive when the server
-          # ignores Range. -nv keeps wget's errors and one-line summary
-          # without the dot progress meter.
-          for url in \
-            https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.39/pcre2-10.39.tar.gz \
-            https://www.zlib.net/fossils/zlib-1.3.tar.gz \
-            https://www.openssl.org/source/openssl-3.0.13.tar.gz \
-          ; do
-            archive="$(basename "$url")"
-            for attempt in 1 2 3; do
-              rm -f "$archive"
-              if wget -nv --tries=1 --timeout=60 -O "$archive" "$url" \
-                 && tar -xzf "$archive"; then
-                break
-              fi
-              if [ "$attempt" -eq 3 ]; then
-                echo "::error::failed to fetch $url after $attempt attempts"
-                exit 1
-              fi
-              echo "fetching $url failed (attempt $attempt), retrying in 5s"
-              sleep 5
-            done
-            rm -f "$archive"
-          done
-      - name: Get libModSecurity source
-        uses: actions/checkout@v4
+          echo "Commit=$(git rev-parse HEAD)"
+          echo "Describe=$(git describe --tags --always)"
+          git log -1 --oneline
+      - name: Get PCRE2, zlib and OpenSSL sources
+        run: bash ModSecurity-nginx/.github/scripts/fetch-nginx-libs.sh nginx/objs/lib
+      # Building OpenSSL takes most of the job (10-15 minutes), and its result
+      # depends only on the OpenSSL source, the compiler and how nginx builds
+      # it: keep the installed OpenSSL (the openssl directory that
+      # nginx's makefile.msvc installs into) for the next runs. The source is
+      # still fetched and checked above, as nginx's configure expects it.
+      - name: "OpenSSL build cache: key"
+        id: openssl-cache-key
+        run: |
+          set -e
+          rules='${{ hashFiles('nginx/auto/lib/openssl/make', 'nginx/auto/lib/openssl/makefile.msvc') }}'
+          test -n "$VCToolsVersion" && test -n "$OPENSSL_VERSION" && test -n "$OPENSSL_SHA256"
+          # the target of the MSVC environment, which nginx builds OpenSSL for
+          # (VC-WIN64A, VC-WIN64-ARM or VC-WIN32), not the runner's architecture
+          test -n "$ImageOS" && test -n "$VSCMD_ARG_TGT_ARCH" && test -n "$rules"
+          {
+            echo "path=nginx/objs/lib/openssl-${OPENSSL_VERSION}/openssl"
+            echo "key=${ImageOS}-${VSCMD_ARG_TGT_ARCH}-openssl-${OPENSSL_VERSION}-${OPENSSL_SHA256:0:16}-msvc-${VCToolsVersion}-${OPENSSL_OPT// /_}-${rules:0:16}"
+          } >> "$GITHUB_OUTPUT"
+      - name: "OpenSSL build cache: restore"
+        id: openssl-cache
+        uses: actions/cache/restore@v6
         with:
-          repository: owasp-modsecurity/ModSecurity
-          submodules: recursive
-          path: nginx/objs/lib/ModSecurity
-          fetch-depth: 1
-      - name: Setup Conan
-        shell: cmd
-        run: |
-          pip3 install conan --upgrade
-          conan profile detect
-      - name: Retry rate-limited Conan downloads
+          path: ${{ steps.openssl-cache-key.outputs.path }}
+          key: ${{ steps.openssl-cache-key.outputs.key }}
+      - name: Get prebuilt libModSecurity
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # Conan builds the dependencies without a prebuilt binary from source, and the lmdb
-          # sources come from git.openldap.org, which rate limits CI runners with HTTP 429.
-          # By default Conan gives up after 2 retries, 5 seconds apart.
-          $conf = Join-Path (conan config home) "global.conf"
-          Add-Content $conf "tools.files.download:retry=10"
-          Add-Content $conf "tools.files.download:retry_wait=30"
-      - name: Build libModSecurity
-        working-directory: nginx/objs/lib/ModSecurity
-        shell: cmd
-        run: |
-          vcbuild.bat
+          $name = "libmodsecurity-$env:LIBMODSECURITY_VERSION-windows-x64"
+          gh release download $env:LIBMODSECURITY_VERSION -R owasp-modsecurity/ModSecurity -p "$name.zip" -D download
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # the package must come from the release workflow of that tag
+          gh attestation verify "download\$name.zip" -R owasp-modsecurity/ModSecurity `
+            --signer-workflow owasp-modsecurity/ModSecurity/.github/workflows/release-windows.yml `
+            --source-ref "refs/tags/$env:LIBMODSECURITY_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive "download\$name.zip" -DestinationPath download
+          Move-Item "download\$name" nginx\objs\lib\ModSecurity
+          Get-ChildItem -Recurse nginx\objs\lib\ModSecurity\bin, nginx\objs\lib\ModSecurity\lib |
+            Select-Object -ExpandProperty FullName
       - name: Get ModSecurity-nginx source code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
           path: nginx/objs/lib/ModSecurity-nginx
       - name: Copy ModSecurity-nginx tests to nginx/test
         working-directory: nginx/test
         run: |
-          cp ../objs/lib/ModSecurity-nginx/tests/* .
+          cp -r ../objs/lib/ModSecurity-nginx/tests/* .
       - name: Remove /usr/bin/link conflicting with MSVC link.exe
         run: |
           set -ex
@@ -338,14 +520,16 @@ jobs:
           rm /usr/bin/link
       - name: Build nginx w/ModSecurity-nginx module
         working-directory: nginx
+        env:
+          OPENSSL_CACHE_HIT: ${{ steps.openssl-cache.outputs.cache-hit }}
         run: |
           : # Windows native version of Perl is required by nginx build
           export PATH=/c/Strawberry/perl/bin:$PATH
           : # Set env variables to point to libModSecurity v3 include & lib directories
-          export MODSECURITY_INC=objs/lib/ModSecurity/headers
-          export MODSECURITY_LIB=objs/lib/ModSecurity/build/win32/build/Release
+          export MODSECURITY_INC=objs/lib/ModSecurity/include
+          export MODSECURITY_LIB=objs/lib/ModSecurity/lib
           : # Copy libModSecurity.dll to objs dir (to be able to run nginx later)
-          cp $MODSECURITY_LIB/libModSecurity.dll objs
+          cp objs/lib/ModSecurity/bin/libModSecurity.dll objs
           : # Configure nginx build w/ModSecurity-nginx module
           auto/configure \
               --with-cc=cl \
@@ -362,20 +546,47 @@ jobs:
               --http-scgi-temp-path=temp/scgi_temp \
               --http-uwsgi-temp-path=temp/uwsgi_temp \
               --with-cc-opt=-DFD_SETSIZE=1024 \
-              --with-pcre=objs/lib/pcre2-10.39 \
-              --with-zlib=objs/lib/zlib-1.3 \
-              --with-openssl=objs/lib/openssl-3.0.13 \
-              --with-openssl-opt=no-asm \
+              --with-pcre=objs/lib/pcre2-${PCRE2_VERSION} \
+              --with-zlib=objs/lib/zlib-${ZLIB_VERSION} \
+              --with-openssl=objs/lib/openssl-${OPENSSL_VERSION} \
+              --with-openssl-opt="${OPENSSL_OPT}" \
               --with-http_ssl_module \
               --with-http_v2_module \
               --with-http_auth_request_module \
               --add-module=objs/lib/ModSecurity-nginx
+          if [ "$OPENSSL_CACHE_HIT" = true ]; then
+            : # OpenSSL comes from the cache. nginx rebuilds it when ssl.h is
+            : # older than objs/Makefile, which configure has just written.
+            openssl=objs/lib/openssl-${OPENSSL_VERSION}/openssl
+            for f in include/openssl/ssl.h lib/libssl.lib lib/libcrypto.lib; do
+              test -f $openssl/$f || { echo "::error::cached OpenSSL lacks $f"; exit 1; }
+            done
+            touch $openssl/include/openssl/ssl.h
+          fi
           nmake
+      # saved right after the build, so that a failure in a later step keeps it
+      - name: "OpenSSL build cache: save"
+        if: steps.openssl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.openssl-cache-key.outputs.path }}
+          key: ${{ steps.openssl-cache-key.outputs.key }}
+      - name: Check the OpenSSL version nginx was built with
+        working-directory: nginx
+        run: |
+          objs/nginx.exe -V
+          objs/nginx.exe -V 2>&1 | grep -F "built with OpenSSL ${OPENSSL_VERSION} "
+      # One file at a time, each with a time limit (TEST_FILE_TIMEOUT seconds),
+      # so that a file that does not finish is named in the log and killed
+      # with its nginx, and the other files still run; see the script.
       - name: Run ModSecurity-nginx tests
+        timeout-minutes: 10
         working-directory: nginx/test
         shell: cmd  # tests need to run on a "windows" shell
+        env:
+          TEST_FILE_TIMEOUT: "120"
         run: |
           md temp
           set TEMP=temp
           set TEST_NGINX_BINARY=..\objs\nginx.exe
-          prove modsecurity*.t
+          perl %GITHUB_WORKSPACE%\ModSecurity-nginx\.github\scripts\run-windows-tests.pl modsecurity*.t

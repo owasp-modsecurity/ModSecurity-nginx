@@ -25,6 +25,9 @@ select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_v2 proxy auth_request/);
 
+plan(skip_all => 'no "http2" directive before nginx 1.25.1')
+	unless $t->has_version('1.25.1');
+
 $t->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -45,7 +48,8 @@ http {
     }
 
     server {
-        listen       127.0.0.1:8080 http2;
+        listen       127.0.0.1:8080;
+        http2 on;
         server_name  localhost;
 
         modsecurity on;
@@ -92,6 +96,21 @@ http {
             proxy_pass http://127.0.0.1:8081;
         }
 
+        # an internal redirect, as on an error_page pass
+        location = /internalbody {
+            error_page 404 = @internalbody;
+            return 404;
+        }
+
+        location @internalbody {
+            modsecurity_rules '
+                SecRuleEngine On
+                SecRequestBodyAccess On
+                SecRule REQUEST_BODY "@rx BAD BODY" "id:51,phase:request,deny,log,status:403"
+            ';
+            proxy_pass http://127.0.0.1:8081;
+        }
+
         location = /auth {
             return 200;
         }
@@ -111,7 +130,7 @@ EOF
 
 $t->run();
 
-$t->plan(36);
+$t->plan(37);
 
 ###############################################################################
 
@@ -185,7 +204,7 @@ is($frame->{headers}->{':status'}, 403, "${method} request body limit process pa
 }
 
 TODO: {
-# https://github.com/SpiderLabs/ModSecurity-nginx/issues/163
+# https://github.com/owasp-modsecurity/ModSecurity-nginx/issues/163
 # https://github.com/nginx/nginx/commit/6c89d752c8ab3a3cc0832927484808b68153f8c4
 local $TODO = 'not yet' unless $t->has_version('1.19.3');
 
@@ -220,5 +239,30 @@ $frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
 like($frame->{data}, qr/TEST-OK-IF-YOU-SEE-THIS/, "POST with auth_request (request size > client_header_buffer_size), no preread");
 
 }
+
+# nginx rejects "Transfer-Encoding: chunked" together with a Content-Length
+# over HTTP/2 with 400 from 1.21.1 to 1.28.0 and in 1.29.0 (through
+# ngx_http_process_request_header()), and any Transfer-Encoding header
+# since 1.31.0; 1.28.1 and later 1.28.x, and 1.29.1 to 1.30.x accept it
+# and read the body by its Content-Length: the body is inspected, also on
+# an internal redirect
+
+my $te_rejected = $t->has_version('1.31.0')
+	|| ($t->has_version('1.21.1') && !$t->has_version('1.28.1'))
+	|| ($t->has_version('1.29.0') && !$t->has_version('1.29.1'));
+
+$s = Test::Nginx::HTTP2->new();
+$sid = $s->new_stream({ headers => [
+	{ name => ':method', value => 'POST' },
+	{ name => ':scheme', value => 'http' },
+	{ name => ':path', value => '/internalbody' },
+	{ name => ':authority', value => 'localhost' },
+	{ name => 'content-length', value => '13' },
+	{ name => 'transfer-encoding', value => 'chunked' }], 'body_more' => 1 });
+$s->h2_body('VERY BAD BODY');
+$frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
+($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
+is($frame->{headers}->{':status'}, $te_rejected ? 400 : 403,
+	'Transfer-Encoding with Content-Length: body inspected');
 
 ###############################################################################

@@ -110,7 +110,7 @@ typedef struct {
     unsigned response_body_processed:1;
     ngx_int_t intervention_status;
 } ngx_http_modsecurity_ctx_t;
-typedef struct { ngx_int_t use_error_log; } ngx_http_modsecurity_conf_t;
+typedef struct { ngx_int_t use_error_log; ngx_uint_t phase4_mode; } ngx_http_modsecurity_conf_t;
 struct ngx_http_request_s {
     ngx_pool_t *pool;
     ngx_connection_t *connection;
@@ -127,6 +127,9 @@ struct ngx_http_request_s {
 #define NGX_ERROR (-1)
 #define NGX_LOG_ERR 4
 #define NGX_HTTP_INTERNAL_SERVER_ERROR 500
+#define NGX_HTTP_MODSECURITY_PHASE4_OFF 0
+#define NGX_HTTP_MODSECURITY_PHASE4_SAFE 1
+#define NGX_HTTP_MODSECURITY_PHASE4_STRICT 2
 #define ngx_inline inline
 #define ngx_http_modsecurity_module 0
 #define ngx_http_get_module_ctx(r, module) ((r)->ctx)
@@ -370,6 +373,69 @@ int main(int argc, char **argv)
         CHECK(strstr(last_error, "(not enforced: nginx did not accept the request line)") != NULL);
         CHECK(!ctx.intervention_triggered && !ctx.intervention_redirect && !request.error_page);
         NO_ACTION();
+    } else if (strcmp(name, "phase4-safe") == 0) {
+        /* a phase 4 rule after the header: logged, not enforced */
+        int redirect;
+        conf.phase4_mode = NGX_HTTP_MODSECURITY_PHASE4_SAFE;
+        ctx.response_body_processed = 1;
+        request.header_sent = 1;
+        for (redirect = 0; redirect <= 1; ++redirect) {
+            reset_counters();
+            arm(redirect ? 302 : 403, redirect ? target : NULL, message);
+            result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
+            CHECK(result == 0 && free_calls == 1 + redirect);
+            CHECK(log_calls == 0 && error_calls == 1);
+            CHECK(strncmp(last_error, message, strlen(message)) == 0);
+            CHECK(strstr(last_error, "(not enforced: the response header has already been sent)") != NULL);
+            CHECK(!ctx.intervention_triggered && ctx.intervention_status == 0);
+            CHECK(!ctx.intervention_redirect && !request.error_page);
+            NO_ACTION();
+        }
+        reset_counters();
+        conf.use_error_log = 0;
+        arm(403, NULL, message);
+        result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
+        CHECK(result == 0 && log_calls == 0 && error_calls == 0 && free_calls == 1);
+        NO_ACTION();
+    } else if (strcmp(name, "phase4-safe-enforced") == 0) {
+        /* everything else is enforced in "safe" as well */
+        conf.phase4_mode = NGX_HTTP_MODSECURITY_PHASE4_SAFE;
+        /* the limit on the size of the body: the phase has not run yet */
+        request.header_sent = 1;
+        arm(403, NULL, message);
+        result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
+        CHECK(result == NGX_ERROR && log_calls == 1 && error_calls == 0);
+        /* no valid result */
+        ctx.response_body_processed = 1;
+        lib_return = -1;
+        result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
+        CHECK(result == NGX_ERROR && error_calls == 1);
+        lib_return = NO_OVERRIDE;
+        /* the pass of a post_action */
+        request.post_action = 1;
+        arm(403, NULL, message);
+        result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
+        CHECK(result == 403 && ctx.intervention_triggered);
+        /* the header has not been sent yet */
+        ctx.intervention_triggered = 0;
+        request.post_action = 0;
+        request.header_sent = 0;
+        arm(403, NULL, message);
+        result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
+        CHECK(result == 403 && ctx.intervention_triggered && ctx.intervention_status == 403);
+    } else if (strcmp(name, "phase4-off-strict") == 0) {
+        const ngx_uint_t modes[] = {NGX_HTTP_MODSECURITY_PHASE4_OFF, NGX_HTTP_MODSECURITY_PHASE4_STRICT};
+        size_t i;
+        ctx.response_body_processed = 1;
+        request.header_sent = 1;
+        for (i = 0; i < 2; ++i) {
+            reset_counters();
+            conf.phase4_mode = modes[i];
+            arm(403, NULL, message);
+            result = ngx_http_modsecurity_process_intervention(&transaction, &request, 0);
+            CHECK(result == NGX_ERROR && log_calls == 1 && error_calls == 0);
+            CHECK(status_calls == 1 && updated_status == 403);
+        }
     } else if (strcmp(name, "deny-committed") == 0) {
         request.header_sent = 1;
         arm(403, NULL, message);
@@ -719,6 +785,7 @@ def case_test(name: str):
 
 for case in (
     "no-intervention", "deny-precommit", "log-only", "deny-committed",
+    "phase4-safe", "phase4-safe-enforced", "phase4-off-strict",
     "deny-post-action", "redirect-post-action", "status-200",
     "nondisruptive-result", "no-result-owned-outputs", "invalid-native-results",
     "redirect-owned", "redirect-status", "redirect-encoded-crlf",

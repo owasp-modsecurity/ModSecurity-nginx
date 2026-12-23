@@ -24,7 +24,8 @@ The nginx integration tests deliberately cover all supported HTTP versions:
   the protocol version the connector passes to libmodsecurity.
 - **HTTP/2:** the `modsecurity-h2*.t`, `modsecurity-proxy-h2.t`,
   `modsecurity-request-body-h2.t`, `modsecurity-incomplete-request-line.t`,
-  response-header and response-location suites use
+  `modsecurity-phase4-mode-h2.t`, response-header and response-location
+  suites use
   `listen 127.0.0.1:PORT;` with `http2 on;` in the relevant server. The
   `http2` directive exists since nginx 1.25.1 (our CI starts at 1.28);
   with an older nginx these suites are skipped.
@@ -36,12 +37,13 @@ The nginx integration tests deliberately cover all supported HTTP versions:
   client. Along with response headers, it covers the request protocol,
   phase-1 and phase-2 decisions, GET/POST handling, request-body
   inspection (with an upstream that echoes the body it received), and
-  redirects. It requires
-  nginx built with `http_v3` (and the default proxy and rewrite modules),
-  the CryptX Perl module, and the `openssl` command.
+  redirects. `modsecurity-phase4-mode-h3.t` covers interventions that come
+  after the response header has been sent. They require
+  nginx built with `http_v3` (and the default proxy, rewrite and ssi
+  modules), the CryptX Perl module, and the `openssl` command.
 - **Native Windows:** nginx for Windows accepts only TCP connections, so it
   cannot serve a QUIC listener, and the Windows CI builds nginx without
-  `http_v3`. The HTTP/3 suite therefore skips there; the HTTP/1.0,
+  `http_v3`. The HTTP/3 suites therefore skip there; the HTTP/1.0,
   HTTP/1.1 and HTTP/2 tests still run.
   A skip is not evidence that HTTP/3 works on Windows.
 
@@ -64,3 +66,12 @@ On Windows, run it from a Visual Studio Developer Command Prompt:
 
     set CC=cl
     python -m unittest discover -s tests -p test_native_intervention_runtime.py -v
+
+## Response body phase regressions
+
+test_response_body_phase_runtime.py compiles
+ngx_http_modsecurity_body_filter() in the same way. It covers what the body
+filter does with an intervention or a failed phase, before and after the
+response header has been sent:
+
+    CC=gcc python3 -m unittest discover -s tests -p 'test_response_body_phase_runtime.py' -v

@@ -62,7 +62,7 @@ typedef struct { ngx_uint_t hash; ngx_str_t key; ngx_str_t value; } ngx_table_el
 typedef struct { ngx_table_elt_t *elts; ngx_uint_t nelts; } ngx_list_t;
 typedef struct { ngx_log_t *log; int error; } ngx_connection_t;
 typedef struct ngx_http_request_s ngx_http_request_t;
-typedef struct { int use_error_log; } ngx_http_modsecurity_conf_t;
+typedef struct { int use_error_log; ngx_uint_t phase4_mode; } ngx_http_modsecurity_conf_t;
 """
 
 DOUBLES = r"""
@@ -87,6 +87,8 @@ struct ngx_http_request_s {
 #define NGX_LOG_WARN 5
 #define NGX_HTTP_SWITCHING_PROTOCOLS 101
 #define NGX_HTTP_INTERNAL_SERVER_ERROR 500
+#define NGX_HTTP_MODSECURITY_PHASE4_OFF 0
+#define NGX_HTTP_MODSECURITY_PHASE4_SAFE 1
 #define dd(...) ((void) 0)
 #define ngx_string(str) { sizeof(str) - 1, (u_char *) str }
 #define ngx_str_set(str, text) \
@@ -258,7 +260,7 @@ run_logging(const char *scenario, int parameter)
 {
     ngx_pool_t pool = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t conf = {1};
+    ngx_http_modsecurity_conf_t conf = {1, NGX_HTTP_MODSECURITY_PHASE4_OFF};
     ngx_http_modsecurity_ctx_t ctx;
     ngx_http_request_t request = {0};
     ngx_int_t result;
@@ -298,7 +300,7 @@ run_late_body(const char *scenario, int parameter)
 {
     ngx_pool_t pool = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t conf = {1};
+    ngx_http_modsecurity_conf_t conf = {1, NGX_HTTP_MODSECURITY_PHASE4_OFF};
     ngx_http_modsecurity_ctx_t ctx;
     ngx_http_request_t request = {0}, main_request = {0};
     ngx_int_t result;
@@ -371,7 +373,7 @@ run_nested_pool(void)
 #if TEST_PCRE1
     ngx_pool_t pool = {0}, outer = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t conf = {1};
+    ngx_http_modsecurity_conf_t conf = {1, NGX_HTTP_MODSECURITY_PHASE4_OFF};
     ngx_http_modsecurity_ctx_t ctx;
     ngx_http_request_t request = {0};
     ngx_pool_t *saved;
@@ -393,7 +395,7 @@ run_intervention(const char *scenario, int parameter)
 {
     ngx_pool_t pool = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t conf = {1};
+    ngx_http_modsecurity_conf_t conf = {1, NGX_HTTP_MODSECURITY_PHASE4_OFF};
     ngx_http_modsecurity_ctx_t ctx;
     ngx_http_request_t request = {0};
     int result, early = 1, expected = 403, logged_early = 1;

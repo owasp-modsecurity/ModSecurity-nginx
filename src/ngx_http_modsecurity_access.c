@@ -762,7 +762,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
         const char *client_addr = ngx_str_to_char(addr_text, r->pool);
         if (client_addr == (char*)-1 || client_addr == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return ngx_http_modsecurity_internal_error(r, ctx);
         }
 
 #if defined(MODSECURITY_CHECK_VERSION)
@@ -793,7 +793,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         if (hostname.len > 0) {
             const char *host_name = ngx_str_to_char(hostname, r->pool);
             if (host_name == (char*)-1 || host_name == NULL) {
-                return NGX_HTTP_INTERNAL_SERVER_ERROR;
+                return ngx_http_modsecurity_internal_error(r, ctx);
             }
             else {
                 // set the hostname in the transaction
@@ -809,12 +809,12 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         s.len = NGX_SOCKADDR_STRLEN;
         s.data = addr;
         if (ngx_connection_local_sockaddr(r->connection, &s, 0) != NGX_OK) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return ngx_http_modsecurity_internal_error(r, ctx);
         }
 
         const char *server_addr = ngx_str_to_char(s, r->pool);
         if (server_addr == (char*)-1 || server_addr == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return ngx_http_modsecurity_internal_error(r, ctx);
         }
 
         old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
@@ -875,7 +875,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
                 /* also a post_action request, see above */
                 char *protocol = ngx_str_to_char(r->http_protocol, r->pool);
                 if (protocol == (char*)-1) {
-                    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+                    return ngx_http_modsecurity_internal_error(r, ctx);
                 }
                 if ((protocol != NULL) && (strlen(protocol) > 5) && (!strncmp("HTTP/", protocol, 5))) {
                     /*
@@ -942,7 +942,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         const char *n_uri = ngx_str_to_char(r->unparsed_uri, r->pool);
         const char *n_method = ngx_str_to_char(method, r->pool);
         if (n_uri == (char*)-1 || n_method == (char*)-1) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return ngx_http_modsecurity_internal_error(r, ctx);
         }
         /*
          * nginx can reject a request (400, 414, 505, ...) before it has

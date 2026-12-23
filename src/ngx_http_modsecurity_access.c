@@ -234,6 +234,36 @@ ngx_http_modsecurity_body_refused(ngx_http_request_t *r)
 }
 
 
+#if (NGX_HAVE_INET6)
+/*
+ * A socket that listens on [::] with ipv6only=off gets IPv4 clients as
+ * IPv4-mapped IPv6 addresses (::ffff:192.0.2.1).  Give the rules the IPv4
+ * address, as nginx does for allow, deny and geo: "@ipMatch 192.0.2.0/24"
+ * would not match otherwise.
+ */
+static void
+ngx_http_modsecurity_unmap_addr(struct sockaddr *sockaddr, ngx_str_t *addr)
+{
+    static const size_t   prefix = sizeof("::ffff:") - 1;
+    struct sockaddr_in6  *sin6;
+
+    if (sockaddr->sa_family != AF_INET6) {
+        return;
+    }
+
+    sin6 = (struct sockaddr_in6 *) sockaddr;
+
+    if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)
+        && addr->len > prefix
+        && ngx_strncasecmp(addr->data, (u_char *) "::ffff:", prefix) == 0)
+    {
+        addr->data += prefix;
+        addr->len -= prefix;
+    }
+}
+#endif
+
+
 /*
  * ngx_http_modsecurity_process_intervention() for phases 1 and 2: logs, but
  * does not enforce, an intervention for a request line nginx rejected.
@@ -760,6 +790,10 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         int client_port = ngx_inet_get_port(connection->sockaddr);
         int server_port = ngx_inet_get_port(connection->local_sockaddr);
 
+#if (NGX_HAVE_INET6)
+        ngx_http_modsecurity_unmap_addr(connection->sockaddr, &addr_text);
+#endif
+
         const char *client_addr = ngx_str_to_char(addr_text, r->pool);
         if (client_addr == (char*)-1 || client_addr == NULL) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
@@ -811,6 +845,10 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         if (ngx_connection_local_sockaddr(r->connection, &s, 0) != NGX_OK) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
+
+#if (NGX_HAVE_INET6)
+        ngx_http_modsecurity_unmap_addr(connection->local_sockaddr, &s);
+#endif
 
         const char *server_addr = ngx_str_to_char(s, r->pool);
         if (server_addr == (char*)-1 || server_addr == NULL) {

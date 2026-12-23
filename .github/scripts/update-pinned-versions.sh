@@ -12,7 +12,9 @@
 # Each pinned file is a GitHub release asset. It is pinned with its SHA-256
 # sum (except the Conan link, which has none), the "digest" GitHub shows for
 # it. The asset is downloaded and checked against it; a source archive must
-# also hold the directory the build uses (pcre2-X.Y, zlib-X.Y, openssl-X.Y.Z).
+# also hold the directory the build uses (pcre2-X.Y, zlib-X.Y, openssl-X.Y.Z),
+# and the libModSecurity package must have the build provenance attestation
+# that test.yml requires as well.
 #
 # Writes one Markdown list item per update to the file given as the first
 # argument ("- PCRE2 10.48 → 10.49 (<release URL>)"), for the pull request
@@ -348,6 +350,17 @@ for entry in "${pin_list[@]}"; do
   fi
   if ! echo "${sha256}  $work/$asset" | sha256sum -c --quiet -; then
     echo "::error::$url does not match the digest of its release asset"
+    failed=1
+    continue
+  fi
+  # The digest only shows that this is the file of the release, not that the
+  # release workflow of the tag has built it (v3.0.19 has no attestation).
+  if [[ "$var" == MODSEC ]] \
+     && ! gh attestation verify "$work/$asset" -R "$repo" \
+            --signer-workflow "${repo}/.github/workflows/release-windows.yml" \
+            --source-ref "refs/tags/${tag}"; then
+    echo "::error::$url has no build provenance attestation of the release workflow for ${tag}"
+    rm -f "$work/$asset" || true
     failed=1
     continue
   fi

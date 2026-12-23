@@ -125,14 +125,17 @@ ARG NGINX_LIBS_DIR=${NGINX_DIR}\objs\lib
 # dependencies from source takes about half an hour. build-nginx.sh uses
 # include and lib of the package, and nginx.exe starts only with the DLL next
 # to it, in objs.
+# Use the release of LIBMODSECURITY_VERSION in test.yml, whose package has a
+# build provenance attestation: update-pinned-versions.yml checks that for a
+# newer release, this build only the SHA-256 sum. (v3.0.19 has none.)
 #
 
 WORKDIR ${NGINX_LIBS_DIR}
 
-ARG MOD_SECURITY_VERSION=3.0.19
+ARG MOD_SECURITY_VERSION=3.0.18
 ARG MOD_SECURITY_PACKAGE=libmodsecurity-v${MOD_SECURITY_VERSION}-windows-x64
 ARG MOD_SECURITY_URL=https://github.com/owasp-modsecurity/ModSecurity/releases/download/v${MOD_SECURITY_VERSION}/${MOD_SECURITY_PACKAGE}.zip
-ARG MOD_SECURITY_SHA256=abd1d41b9a392a8ba740c1080561a8797d384641344c5c4ff215fba006e41837
+ARG MOD_SECURITY_SHA256=7e2b9cbe807d6a723b64f3f396b04ce3b9f4f1308457242d5e983668ef490442
 
 ARG INSTALLER=C:\TEMP\${MOD_SECURITY_PACKAGE}.zip
 ADD ${MOD_SECURITY_URL} ${INSTALLER}

@@ -188,6 +188,10 @@ case "$UPDATE" in
     title="ci: update the pinned versions to $(updates < "$list" | join)"
     intro="Newer releases of the pinned libraries and tools: the PCRE2, zlib and OpenSSL sources in \`.github/scripts/resolve-nginx-ref.sh\`, which the Windows jobs and the pinned Linux job build nginx with; the build tools and the prebuilt libModSecurity package of the Windows Docker image in \`win32/docker/Dockerfile\`; and the installer links in \`win32/README.md\` (\`win32-readme.yml\` installs the Conan version of its link):"
     notes="Each SHA-256 sum is the digest GitHub shows for the release asset; the workflow downloaded the asset and checked it against that digest. (The Conan link has no sum in the repository.)"
+    # The bot never edits workflow files.
+    if grep -q '^- libModSecurity ' "$list"; then
+      notes+=" For the libModSecurity package, it also checked the build provenance attestation."$'\n\n'"**To do by hand:** raise \`LIBMODSECURITY_VERSION\` in \`.github/workflows/test.yml\` to the same release. The workflow cannot change that file, and the Windows jobs there would go on testing the older libModSecurity."
+    fi
     checks="Quality Assurance and the path-specific win32-docker/win32-readme checks"
     ;;
   *)

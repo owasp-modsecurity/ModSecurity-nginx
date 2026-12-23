@@ -90,6 +90,9 @@ elif args[0] == "api":
         output(json.loads((root / "events.json").read_text()))
     else:
         raise SystemExit("unexpected API request " + repr(args))
+elif args[:2] == ["attestation", "verify"]:
+    if not Path(args[2]).is_file() or (root / "fail-attestation").exists():
+        raise SystemExit(1)
 elif args[:2] == ["pr", "create"]:
     print("https://example.invalid/local-test/pull/17")
 else:
@@ -343,8 +346,28 @@ class PinnedAutomationTests(unittest.TestCase):
             "ARG MOD_SECURITY_VERSION=3.99.0", "ARG MOD_SECURITY_SHA256=" + sha]})
         self.assertRegex(self.changes.read_text(), r"^- libModSecurity [0-9.]+ → 3\.99\.0 "
                          r"\(https://github\.com/owasp-modsecurity/ModSecurity/releases/tag/v3\.99\.0\)\n$")
+        verified = [call for call in self._calls() if call[0] == "attestation"]
+        self.assertEqual([[Path(call[2]).name, *call[3:]] for call in verified], [[
+            package, "-R", "owasp-modsecurity/ModSecurity",
+            "--signer-workflow", "owasp-modsecurity/ModSecurity/.github/workflows/release-windows.yml",
+            "--source-ref", "refs/tags/v3.99.0"]])
         self._publish(outcome="failure")
         self.assertTrue(self._created())
+        self.assertIn("raise `LIBMODSECURITY_VERSION`", (self.runner_temp / "body.md").read_text())
+
+    def test_libmodsecurity_package_without_an_attestation_is_rejected(self):
+        self._git()
+        package = "libmodsecurity-v3.99.0-windows-x64.zip"
+        self._fixture("ModSecurity-releases.json", [self._published("v3.99.0", {package: self._asset(package)})])
+        (self.fixtures / "fail-attestation").touch()
+        result = self._update()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("has no build provenance attestation of the release workflow for v3.99.0", result.stdout)
+        # the other updates are still proposed, without the note for test.yml
+        self.assertEqual(list(self._changed_lines()), [str(PINS)])
+        self.assertNotIn("libModSecurity", self.changes.read_text())
+        self._publish(outcome="failure")
+        self.assertNotIn("LIBMODSECURITY_VERSION", (self.runner_temp / "body.md").read_text())
 
     def test_conan_link_without_a_sum_in_the_repository(self):
         self._git()

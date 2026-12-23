@@ -59,7 +59,7 @@ Further information about building nginx third-party modules is available [here]
 # Usage
 
 ModSecurity for nginx extends your nginx configuration directives.
-It adds six new directives and they are:
+It adds nine new directives and they are:
 
 modsecurity
 -----------
@@ -456,6 +456,92 @@ example) has no transaction.
 
 On nginx versions before 1.29.0, and on freenginx, which has no Early
 Hints, the directive is accepted and has no effect.
+
+modsecurity_phase4_mode
+-----------------------
+**syntax:** *modsecurity_phase4_mode off | safe | strict*
+
+**context:** *http, server, location*
+
+**default:** *off*
+
+Sets what happens when a phase 4 (`RESPONSE_BODY`) rule denies or redirects a
+response whose header nginx has already sent. nginx sends the header before
+the body reaches phase 4, so this is the normal case for a phase 4 rule: the
+client has already got the original status, and maybe part of the body.
+
+- `off`: the response is ended where it is. Over HTTP/1.x the connection is
+  closed, over HTTP/2 and HTTP/3 the stream is reset. What has been sent
+  before stays with the client; for a proxied response that can be the whole
+  body, because phase 4 runs at the end of the response. After a deny, the
+  audit log has the status of the rule, not the one the client got.
+- `safe`: the response is not ended. The client gets all of it, **including
+  what the rule matched**, and the intervention is only logged: in the nginx
+  error log with the note `(not enforced: the response header has already been
+  sent)`, unless `modsecurity_use_error_log` is off, and in the audit log with
+  the status the client got. This is for sites that use phase 4 rules to
+  detect leaks and do not want responses cut short.
+- `strict`: the response is ended, as with `off`. Set it to ask for this
+  explicitly.
+
+`safe` can also send a response that the client would not get at all
+otherwise. Over HTTP/1.x, nginx holds the header of a response it passes on in
+one piece, such as a small static file, until the body follows: `off` and
+`strict` then send nothing and close the connection, `safe` sends all of it.
+
+`off` does not turn off phase 4: the rules run in all modes, and their
+interventions are logged. The mode is the one of the location that sends the
+response. All modes have in common:
+
+- If the response header has not been sent yet, the client gets the status or
+  the redirect of the rule.
+- `SecResponseBodyLimitAction Reject` ends a response over the limit, and so
+  does a failed response body phase. With `safe`, use
+  `SecResponseBodyLimitAction ProcessPartial` if large responses must not be
+  cut short.
+- If the response was cut short, because the client or the proxied server
+  closed the connection, phase 4 runs when the request is logged, and its
+  interventions are only logged.
+
+modsecurity_phase4_log
+----------------------
+**syntax:** *modsecurity_phase4_log file | off*
+
+**context:** *http, server, location*
+
+**default:** *off*
+
+Writes a line of JSON to the file for every phase 4 (`RESPONSE_BODY`) rule
+that denies or redirects a response, with what became of the response:
+
+```json
+{"time":"2026-12-22T08:32:30+00:00","client":"192.0.2.1","method":"GET","uri":"/report","status":200,"result":"logged","action":"deny","rule_status":403,"rule_id":"1234"}
+```
+
+- `method`, `uri`: the method and the path of the request as the client sent
+  them, without the arguments. Quotes, backslashes and bytes that are not
+  printable ASCII are percent-encoded.
+- `status`: the status the client got.
+- `result`: `aborted` if the response was ended where it was, `logged` if the
+  client got the rest of it or it had already ended (see
+  `modsecurity_phase4_mode`), and `replaced` if the client got the status or
+  the redirect of the rule instead of the response.
+- `action`, `rule_status`: what the rule asked for, `deny` or `redirect`, and
+  its status.
+- `rule_id`: the ID of the rule. With libModSecurity before 3.0.18, it is
+  empty if the decoded path of the request, the `msg` of the rule or the
+  matched part of the response contains `[id "`, because the ID cannot be told
+  for sure then. **A client can cause this** for its own requests, for example
+  with `/%5Bid%20%22`. libModSecurity 3.0.18 and later escape the quotes.
+
+The line has no part of the response body; the audit log has the details. It
+does not depend on `modsecurity_use_error_log`. `SecResponseBodyLimitAction
+Reject` is not a rule and has no line.
+
+As with nginx's own logs, a relative name starts at the prefix of nginx, and
+nginx opens the file again on the `USR1` signal, for log rotation. The name
+cannot contain variables. If a line cannot be written, the error log says so,
+and the response is not affected.
 
 ## Compressed responses
 

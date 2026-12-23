@@ -53,6 +53,7 @@ typedef intptr_t ngx_int_t;
 typedef uintptr_t ngx_uint_t;
 typedef struct { size_t len; u_char *data; } ngx_str_t;
 typedef struct { int unused; } ngx_log_t;
+typedef struct { int unused; } ngx_open_file_t;
 typedef struct { int unused; } ngx_pool_t;
 typedef struct { int unused; } Transaction;
 typedef struct {
@@ -62,7 +63,7 @@ typedef struct { ngx_uint_t hash; ngx_str_t key; ngx_str_t value; } ngx_table_el
 typedef struct { ngx_table_elt_t *elts; ngx_uint_t nelts; } ngx_list_t;
 typedef struct { ngx_log_t *log; int error; } ngx_connection_t;
 typedef struct ngx_http_request_s ngx_http_request_t;
-typedef struct { int use_error_log; } ngx_http_modsecurity_conf_t;
+typedef struct { int use_error_log; ngx_uint_t phase4_mode; } ngx_http_modsecurity_conf_t;
 """
 
 DOUBLES = r"""
@@ -87,6 +88,8 @@ struct ngx_http_request_s {
 #define NGX_LOG_WARN 5
 #define NGX_HTTP_SWITCHING_PROTOCOLS 101
 #define NGX_HTTP_INTERNAL_SERVER_ERROR 500
+#define NGX_HTTP_MODSECURITY_PHASE4_OFF 0
+#define NGX_HTTP_MODSECURITY_PHASE4_SAFE 1
 #define dd(...) ((void) 0)
 #define ngx_string(str) { sizeof(str) - 1, (u_char *) str }
 #define ngx_str_set(str, text) \
@@ -107,6 +110,7 @@ static ngx_http_request_t *active_request;
 static int log_result = 1, log_calls, log_reenter, error_calls, failure_messages;
 static int body_calls, body_reenter, body_log_calls, rule_messages, not_applied_messages;
 static int intervention_status, update_calls, updated_status;
+static int event_calls, event_valid;
 static const char *intervention_url;
 static ngx_int_t nested_log_result = 12345;
 
@@ -139,6 +143,18 @@ ngx_log_error(ngx_uint_t level, ngx_log_t *log, int err, const char *fmt, ...)
     {
         ++failure_messages;
     }
+}
+
+static void
+ngx_http_modsecurity_phase4_event(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, const ModSecurityIntervention *intervention,
+    ngx_int_t status)
+{
+    (void) r; (void) ctx;
+    ++event_calls;
+    event_valid = status == 0 && intervention->status == intervention_status
+        && (intervention->url != NULL) == (intervention_url != NULL)
+        && intervention->log != NULL;
 }
 
 static void *ngx_list_push(ngx_list_t *list) { (void) list; return &pushed_header; }
@@ -258,7 +274,7 @@ run_logging(const char *scenario, int parameter)
 {
     ngx_pool_t pool = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t conf = {1};
+    ngx_http_modsecurity_conf_t conf = {1, NGX_HTTP_MODSECURITY_PHASE4_OFF};
     ngx_http_modsecurity_ctx_t ctx;
     ngx_http_request_t request = {0};
     ngx_int_t result;
@@ -298,7 +314,7 @@ run_late_body(const char *scenario, int parameter)
 {
     ngx_pool_t pool = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t conf = {1};
+    ngx_http_modsecurity_conf_t conf = {1, NGX_HTTP_MODSECURITY_PHASE4_OFF};
     ngx_http_modsecurity_ctx_t ctx;
     ngx_http_request_t request = {0}, main_request = {0};
     ngx_int_t result;
@@ -358,6 +374,8 @@ run_late_body(const char *scenario, int parameter)
     CHECK(update_calls == 0 && request.headers_out.location == NULL);
     CHECK(rule_messages == (intervention_status != 0 && ctx.use_error_log));
     CHECK(not_applied_messages == (intervention_status != 0));
+    /* the phase 4 event does not depend on modsecurity_use_error_log */
+    CHECK(event_calls == (intervention_status != 0) && event_valid == event_calls);
     CHECK(pcre_restored() == 0);
     /* a repeated call runs neither phase again */
     CHECK(ngx_http_modsecurity_log_handler(&request) == result);
@@ -371,7 +389,7 @@ run_nested_pool(void)
 #if TEST_PCRE1
     ngx_pool_t pool = {0}, outer = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t conf = {1};
+    ngx_http_modsecurity_conf_t conf = {1, NGX_HTTP_MODSECURITY_PHASE4_OFF};
     ngx_http_modsecurity_ctx_t ctx;
     ngx_http_request_t request = {0};
     ngx_pool_t *saved;
@@ -393,7 +411,7 @@ run_intervention(const char *scenario, int parameter)
 {
     ngx_pool_t pool = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t conf = {1};
+    ngx_http_modsecurity_conf_t conf = {1, NGX_HTTP_MODSECURITY_PHASE4_OFF};
     ngx_http_modsecurity_ctx_t ctx;
     ngx_http_request_t request = {0};
     int result, early = 1, expected = 403, logged_early = 1;
@@ -437,6 +455,8 @@ run_intervention(const char *scenario, int parameter)
     CHECK(result == (parameter == 1 ? NGX_OK : NGX_ERROR));
     CHECK(log_calls == 1 && ctx.logged && (ctx.native_logging_failed != 0) == (parameter != 1));
     CHECK(failure_messages == (parameter != 1));
+    /* the response body phase has not run: these are not phase 4 rules */
+    CHECK(event_calls == 0);
     return pcre_restored();
 }
 

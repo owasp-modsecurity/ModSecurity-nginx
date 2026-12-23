@@ -844,13 +844,13 @@ ngx_http_modsecurity_response_encoding(ngx_http_request_t *r)
 
 
 /*
- * Pass a main request's response header on, and record whether nginx sends
- * a body after it. The core, HTTP/2 and HTTP/3 header filters run inside
+ * Pass a main request's response header on, and record its status and whether
+ * nginx sends a body after it. The core, HTTP/2 and HTTP/3 header filters run inside
  * this call and set r->header_only for HEAD, 204 and 304 as they see fit
  * (HTTP/1 not for a 204 or 304 that carries a status line), so the log
  * phase uses what they decided. ngx_http_send_header() returns before the
- * header filters for a post_action, so the value of the response the
- * client got stays.
+ * header filters for a post_action, so the values of the response the
+ * client got stay.
  */
 static ngx_int_t
 ngx_http_modsecurity_next_header_filter_main(ngx_http_request_t *r,
@@ -862,6 +862,8 @@ ngx_http_modsecurity_next_header_filter_main(ngx_http_request_t *r,
 
     ctx->no_response_body = r->header_only
         || r->headers_out.status == NGX_HTTP_SWITCHING_PROTOCOLS;
+    ctx->response_status = r->err_status ? r->err_status
+                                         : r->headers_out.status;
 
     return rc;
 }
@@ -1000,6 +1002,7 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
 
     mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
     ctx->use_error_log = mcf->use_error_log;
+    ctx->phase4_log = mcf->phase4_log;
     /*
      *
      * Assuming ModSecurity module is running immediately before the

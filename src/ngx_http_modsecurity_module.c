@@ -219,7 +219,8 @@ ngx_http_modsecurity_redirect_failed(ngx_http_request_t *r,
  * request with: the status of the rule, or 500 when the intervention cannot
  * be processed.  Once the response header is sent neither can be applied,
  * and NGX_ERROR is returned instead.  A negative value therefore means
- * r->header_sent is set.
+ * r->header_sent is set.  With "modsecurity_phase4_mode safe" the
+ * intervention of a phase 4 rule is then only logged, and 0 is returned.
  *
  * A post_action runs the request through the phases again after its
  * response, with r->header_sent still set from that response.  Nothing is
@@ -235,6 +236,7 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
     int                           rc;
     int                           status;
     ngx_uint_t                    header_sent;
+    const char                   *not_enforced;
     size_t                        len;
     u_char                       *url;
     ngx_table_elt_t              *location;
@@ -296,12 +298,31 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
         goto done;
     }
 
+    not_enforced = NULL;
+
+    if (ctx->log_interventions_only) {
+        /* see ngx_http_modsecurity_access_process_intervention() */
+        not_enforced = "nginx did not accept the request line";
+
+    } else if (header_sent && ctx->response_body_processed
+               && mcf->phase4_mode == NGX_HTTP_MODSECURITY_PHASE4_SAFE)
+    {
+        /*
+         * A phase 4 rule: before the response body phase has run,
+         * libModSecurity only has the intervention of
+         * SecResponseBodyLimitAction Reject for the body filter, which is
+         * no rule and is enforced in every mode.
+         */
+        not_enforced = "the response header has already been sent";
+    }
+
     // logging to nginx error log can be disable by setting `modsecurity_use_error_log` to off
-    if (mcf->use_error_log && ctx->log_interventions_only) {
+    if (mcf->use_error_log && not_enforced != NULL) {
         ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0,
-                      "%s (not enforced: nginx did not accept the request line)",
+                      "%s (not enforced: %s)",
                       intervention.log != NULL
-                      ? intervention.log : "(no log message was specified)");
+                      ? intervention.log : "(no log message was specified)",
+                      not_enforced);
 
     } else if (mcf->use_error_log) {
         ngx_log_error(NGX_LOG_ERR, (ngx_log_t *)r->connection->log, 0, "%s",
@@ -309,11 +330,10 @@ ngx_http_modsecurity_process_intervention (Transaction *transaction, ngx_http_re
                       ? intervention.log : "(no log message was specified)");
     }
 
-    if (ctx->log_interventions_only) {
+    if (not_enforced != NULL) {
         /*
-         * See ngx_http_modsecurity_access_process_intervention(): logged
-         * above, not enforced.  The transaction keeps the status of the
-         * response nginx sends, for the audit log.
+         * Logged above, not enforced.  The transaction keeps the status of
+         * the response nginx sends, for the audit log.
          */
         status = 0;
         goto done;
@@ -461,6 +481,10 @@ done:
 
     if (status > 0) {
         ctx->intervention_status = status;
+    }
+
+    if (rc == 1 && intervention.disruptive && ctx->response_body_processed) {
+        ngx_http_modsecurity_phase4_event(r, ctx, &intervention, status);
     }
 
     /*
@@ -846,6 +870,41 @@ static ngx_conf_enum_t ngx_http_modsecurity_early_hints[] = {
 };
 
 
+static ngx_conf_enum_t ngx_http_modsecurity_phase4_mode[] = {
+    { ngx_string("off"), NGX_HTTP_MODSECURITY_PHASE4_OFF },
+    { ngx_string("safe"), NGX_HTTP_MODSECURITY_PHASE4_SAFE },
+    { ngx_string("strict"), NGX_HTTP_MODSECURITY_PHASE4_STRICT },
+    { ngx_null_string, 0 }
+};
+
+
+static char *
+ngx_http_modsecurity_set_phase4_log(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_str_t                    *value;
+    ngx_http_modsecurity_conf_t  *mcf = conf;
+
+    if (mcf->phase4_log != NGX_CONF_UNSET_PTR) {
+        return "is duplicate";
+    }
+
+    value = cf->args->elts;
+
+    if (ngx_strcmp(value[1].data, "off") == 0) {
+        mcf->phase4_log = NULL;
+        return NGX_CONF_OK;
+    }
+
+    mcf->phase4_log = ngx_conf_open_file(cf->cycle, &value[1]);
+    if (mcf->phase4_log == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    return NGX_CONF_OK;
+}
+
+
 static ngx_command_t ngx_http_modsecurity_commands[] =  {
   {
     ngx_string("modsecurity"),
@@ -902,6 +961,22 @@ static ngx_command_t ngx_http_modsecurity_commands[] =  {
     NGX_HTTP_LOC_CONF_OFFSET,
     offsetof(ngx_http_modsecurity_conf_t, early_hints),
     &ngx_http_modsecurity_early_hints
+  },
+  {
+    ngx_string("modsecurity_phase4_mode"),
+    NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
+    ngx_conf_set_enum_slot,
+    NGX_HTTP_LOC_CONF_OFFSET,
+    offsetof(ngx_http_modsecurity_conf_t, phase4_mode),
+    &ngx_http_modsecurity_phase4_mode
+  },
+  {
+    ngx_string("modsecurity_phase4_log"),
+    NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
+    ngx_http_modsecurity_set_phase4_log,
+    NGX_HTTP_LOC_CONF_OFFSET,
+    0,
+    NULL
   },
   ngx_null_command
 };
@@ -1219,6 +1294,8 @@ ngx_http_modsecurity_create_conf(ngx_conf_t *cf)
     conf->transaction_id = NGX_CONF_UNSET_PTR;
     conf->use_error_log = NGX_CONF_UNSET;
     conf->early_hints = NGX_CONF_UNSET_UINT;
+    conf->phase4_mode = NGX_CONF_UNSET_UINT;
+    conf->phase4_log = NGX_CONF_UNSET_PTR;
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     conf->sanity_checks_enabled = NGX_CONF_UNSET;
 #endif
@@ -1318,6 +1395,9 @@ ngx_http_modsecurity_merge_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(c->enable_in_location, p->enable_in_location, 0);
     ngx_conf_merge_ptr_value(c->transaction_id, p->transaction_id, NULL);
     ngx_conf_merge_value(c->use_error_log, p->use_error_log, 1);
+    ngx_conf_merge_uint_value(c->phase4_mode, p->phase4_mode,
+                              NGX_HTTP_MODSECURITY_PHASE4_OFF);
+    ngx_conf_merge_ptr_value(c->phase4_log, p->phase4_log, NULL);
 
     /*
      * the http{} level is never merged itself: an unset value there is the

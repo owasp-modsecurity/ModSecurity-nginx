@@ -30,7 +30,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(15);
+my $t = Test::Nginx->new()->has(qw/http/)->plan(17);
 
 $t->write_file('error.log', '');
 
@@ -121,7 +121,8 @@ EOF
 my %empty = (
 	'empty-rules.conf' => "modsecurity_rules ''",
 	'empty-file.conf' => "modsecurity_rules_file ''",
-	'empty-remote.conf' => "modsecurity_rules_remote '' ''",
+	'empty-key.conf' => "modsecurity_rules_remote '' http://127.0.0.1:1/",
+	'empty-url.conf' => "modsecurity_rules_remote key ''",
 );
 
 $t->write_file_expand($_, <<"EOF") for keys %empty;
@@ -207,9 +208,15 @@ isnt($rc, 0, 'empty name of a rules file rejected');
 like($out, qr/\[emerg\] "modsecurity_rules_file" directive .*test failed/s,
 	'empty name of a rules file - no abort');
 
-($rc, $out) = nginx_t($t, 'empty-remote.conf');
-isnt($rc, 0, 'empty key and URL of remote rules rejected');
-like($out, qr/\[emerg\] "modsecurity_rules_remote" directive .*test failed/s,
-	'empty key and URL of remote rules - no abort');
+# rejected before the rules are asked for
+
+foreach my $arg (qw/key URL/) {
+	my $file = 'empty-' . lc($arg) . '.conf';
+
+	($rc, $out) = nginx_t($t, $file);
+	isnt($rc, 0, "empty $arg of remote rules rejected");
+	like($out, qr/\[emerg\].*empty $arg in "modsecurity_rules_remote" directive in \S*$file:\d+$/m,
+		"empty $arg of remote rules - message");
+}
 
 ###############################################################################

@@ -793,8 +793,22 @@ ngx_conf_set_rules_remote(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_http_modsecurity_main_conf_t  *mmcf;
 
     value = cf->args->elts;
-    rules_remote_key = ngx_http_modsecurity_conf_arg(cf, &value[1]);
-    rules_remote_server = ngx_http_modsecurity_conf_arg(cf, &value[2]);
+
+    /* the rules would be asked for without a key, which nobody would notice */
+    if (value[1].len == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "empty key in \"%V\" directive", &cmd->name);
+        return NGX_CONF_ERROR;
+    }
+
+    if (value[2].len == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "empty URL in \"%V\" directive", &cmd->name);
+        return NGX_CONF_ERROR;
+    }
+
+    rules_remote_key = ngx_str_to_char(value[1], cf->pool);
+    rules_remote_server = ngx_str_to_char(value[2], cf->pool);
 
     if (rules_remote_server == (char *)-1) {
         return NGX_CONF_ERROR;

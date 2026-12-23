@@ -22,7 +22,12 @@ use Test::Nginx::HTTP2;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http http_v2 proxy/)->plan(23);
+my $t = Test::Nginx->new()->has(qw/http http_v2 proxy/);
+
+plan(skip_all => 'no "http2" directive before nginx 1.25.1')
+	unless $t->has_version('1.25.1');
+
+$t->plan(23);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -37,7 +42,8 @@ http {
     %%TEST_GLOBALS_HTTP%%
 
     server {
-        listen       127.0.0.1:8080 http2;
+        listen       127.0.0.1:8080;
+        http2 on;
         server_name  localhost;
 
         location / {

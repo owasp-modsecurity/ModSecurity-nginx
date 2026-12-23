@@ -91,6 +91,8 @@ if [[ "$outcome" == rejected ]]; then
     echo "::error::Could not look up the closed pull requests for ${BRANCH}."
     exit 1
   fi
+  # (in a variable: bash ignores the status of a process substitution)
+  unmerged=$(jq -r '.[] | select(.merged_at == null) | .number' <<< "$closed")
   : > "$list.part"
   while read -r previous; do
     [[ -n "$previous" ]] || continue
@@ -116,7 +118,7 @@ if [[ "$outcome" == rejected ]]; then
       fi
     fi
     updates <<< "$body" >> "$list.part"
-  done < <(jq -r '.[] | select(.merged_at == null) | .number' <<< "$closed")
+  done <<< "$unmerged"
   sort -u "$list.part" > "$list"
   rm -f "$list.part"
   if [[ -s "$list" ]]; then
@@ -251,7 +253,8 @@ case "$UPDATE" in
 esac
 malformed=$(grep -cvE "$form" "$list") || true
 lines=$(grep -c '' "$list") || true
-others=$(git diff --name-only | grep -cvxF -f <(printf '%s\n' "${files[@]}")) || true
+changed=$(git diff --name-only)
+others=$(grep -cvxF -f <(printf '%s\n' "${files[@]}") <<< "$changed") || true
 if [[ "$malformed" != 0 ]] || [[ "${lines:-0}" -eq 0 ]] || [[ "$found" != "$listed" ]] \
    || [[ "$others" != 0 ]]; then
   echo "::error::The change list (${lines:-no} lines, ${malformed:-?} malformed; ${listed}) does not match the changes (${found}; ${others:-?} other files): not committing."
@@ -301,7 +304,9 @@ if [[ -n "$pr" ]]; then
   # an update whose check failed this time is missing in the list; one with a
   # newer version is not
   if [[ "$outcome" != success ]]; then
-    missing=$(LC_ALL=C comm -23 <(jq -r '.body // ""' <<< "$info" | topics) <(topics < "$list"))
+    proposed=$(jq -r '.body // ""' <<< "$info" | topics)
+    current=$(topics < "$list")
+    missing=$(LC_ALL=C comm -23 <(echo "$proposed") <(echo "$current"))
     if [[ -n "$missing" ]]; then
       echo "::notice::A check failed, and pull request #${pr} also proposes ${missing//$'\n'/, }: leaving it alone"
       exit 0

@@ -445,16 +445,68 @@ ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
 
 
 /*
+ * The client sends a request body.  An HTTP/2 request may have one without
+ * a Content-Length, which older nginx versions do not mark as chunked.
+ */
+static ngx_uint_t
+ngx_http_modsecurity_has_body(ngx_http_request_t *r)
+{
+    if (r->headers_in.content_length_n > 0 || r->headers_in.chunked) {
+        return 1;
+    }
+
+#if (NGX_HTTP_V2)
+    if (r->stream && r->headers_in.content_length_n < 0
+        && !r->stream->in_closed)
+    {
+        return 1;
+    }
+#endif
+
+    return 0;
+}
+
+
+/*
+ * The transaction did not get the request body ("modsecurity_request_body
+ * off"), and an internal redirect brought the request into a location that
+ * inspects it.  A location that has read the body unbuffered
+ * ("proxy_request_buffering off", grpc_pass) may have sent all of it on:
+ * nothing is left then that this location could get, or inspect.
+ */
+static ngx_uint_t
+ngx_http_modsecurity_body_uninspected(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_http_modsecurity_conf_t *mcf)
+{
+    if (!ctx->request_body_skipped || !mcf->request_body) {
+        return 0;
+    }
+
+#if defined(nginx_version) && nginx_version >= 1007011
+    if (r->request_body != NULL && r->request_body_no_buffering
+        && r->request_body->bufs == NULL)
+    {
+        return 0;
+    }
+#endif
+
+    return 1;
+}
+
+
+/*
  * An internal redirect brought the request into a location whose rules
- * differ from the ones the transaction was created with, and the
- * transaction can still be replaced by one with the rules of this location:
- * see ngx_http_modsecurity_request_phases().
+ * differ from the ones the transaction was created with, or that inspects
+ * the request body the transaction did not get, and the transaction can
+ * still be replaced by one with the settings of this location: see
+ * ngx_http_modsecurity_request_phases().
  */
 static ngx_uint_t
 ngx_http_modsecurity_rules_changed(ngx_http_request_t *r,
     ngx_http_modsecurity_ctx_t *ctx, ngx_http_modsecurity_conf_t *mcf)
 {
-    return ctx->rules_origin != mcf->rules_origin
+    return (ctx->rules_origin != mcf->rules_origin
+            || ngx_http_modsecurity_body_uninspected(r, ctx, mcf))
            && !ctx->intervention_triggered
            && !r->header_sent;
 }
@@ -650,6 +702,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 {
 
     ngx_int_t                     rc;
+    ngx_uint_t                    skip_body;
     ngx_pool_t                   *old_pool;
     ngx_http_modsecurity_ctx_t   *ctx;
     ngx_http_modsecurity_conf_t  *mcf;
@@ -696,9 +749,11 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         /*
          * An internal redirect (try_files, index, X-Accel-Redirect,
          * error_page) brought the request into a location whose rules
-         * differ from the ones the transaction was created with: start a
-         * new transaction with the rules of this location.  The request
-         * body was already read and is inspected again.  The rules both
+         * differ from the ones the transaction was created with, or from
+         * one with "modsecurity_request_body off" into one that inspects
+         * the body: start a new transaction with the rules of this
+         * location.  A request body already read is inspected again, one
+         * that was skipped is read now if nobody has.  The rules both
          * locations inherit are evaluated once in each transaction.
          *
          * The old transaction is finished first: its audit log record is
@@ -1166,8 +1221,15 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         ctx->waiting_more_body = 0;
     }
 
-    if (ctx->body_requested == 0)
-    {
+    /* a body this transaction has asked for is inspected in any case */
+    skip_body = !mcf->request_body && !ctx->body_requested;
+
+    if (skip_body) {
+        dd("request body inspection disabled by modsecurity_request_body off");
+
+        ctx->request_body_skipped = ngx_http_modsecurity_has_body(r);
+
+    } else if (ctx->body_requested == 0) {
         ctx->body_requested = 1;
 
         dd("asking for the request body, if any. Count: %d",
@@ -1236,7 +1298,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
         r->write_event_handler = ngx_http_core_run_phases;
 
-        ngx_chain_t *chain = r->request_body != NULL
+        ngx_chain_t *chain = r->request_body != NULL && !skip_body
                              ? r->request_body->bufs : NULL;
 
         /**
@@ -1248,7 +1310,10 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
          * function.
          */
 
-        if (r->request_body == NULL) {
+        if (skip_body) {
+            dd("request body is not inspected");
+
+        } else if (r->request_body == NULL) {
             /*
              * ngx_http_read_client_request_body() returns NGX_OK without
              * allocating r->request_body while nginx is already discarding

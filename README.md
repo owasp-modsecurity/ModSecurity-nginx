@@ -59,7 +59,7 @@ Further information about building nginx third-party modules is available [here]
 # Usage
 
 ModSecurity for nginx extends your nginx configuration directives.
-It adds six new directives and they are:
+It adds the following directives:
 
 modsecurity
 -----------
@@ -321,7 +321,10 @@ not apply there (its request rules have already run before the redirect), and
 neither do rule exclusions and other tuning that only it has
 (`SecRuleRemoveById`, `SecRuleUpdateTargetById`, ...): a request that passes
 the location the transaction was started in can be blocked in the location it
-is redirected to. Exclusions that only that location has do apply there. Put
+is redirected to. Exclusions that only that location has do apply there. A
+redirect from a location with `modsecurity_request_body off` to one with `on`
+also starts a new transaction if the request has a body, even if the rules are
+the same. Put
 rules, exclusions and tuning for redirected requests in the location that
 serves the request, or at `server` or `http` level. No new transaction is
 started after an intervention or once the response headers were sent. Nor is
@@ -400,6 +403,75 @@ modsecurity_use_error_log
 **default:** *on*
 
 Turns on or off ModSecurity error log functionality.
+
+modsecurity_request_body
+------------------------
+**syntax:** *modsecurity_request_body on | off*
+
+**context:** *http, server, location*
+
+**default:** *on*
+
+Turns on or off the request body inspection.
+
+When turned off, the connector does not read and buffer the request body and
+does not feed it to ModSecurity, so `REQUEST_BODY`, `ARGS_POST`, `FILES` and
+the other body related variables are empty.  Phase 2 rules are still executed,
+hence rules matching on `ARGS`, `REQUEST_HEADERS` and friends keep working
+(with `SecRequestBodyAccess Off`, libmodsecurity 3.0.17 and earlier skip
+phase 2 entirely).  The request body is then read by the content handler with
+nginx's own settings, which means that directives such as
+`proxy_request_buffering off` are effective again.
+
+As no body reaches ModSecurity, `SecRequestBodyLimit`,
+`SecRequestBodyNoFilesLimit` and `SecRequestBodyLimitAction` are not enforced
+in such a location; only nginx's `client_max_body_size` limits the body size.
+
+With `SecRequestBodyAccess On`, the body processors still run, on an empty
+body.  The URLENCODED, MULTIPART and JSON processors accept it, but the XML
+processor fails to parse an empty document and sets `REQBODY_ERROR`, so with the recommended rules 200000 and
+200002 every XML request to such a location is rejected with 400.  Remove rule
+200000 there: `modsecurity_rules 'SecRuleRemoveById 200000';`.
+
+When an internal redirect (`try_files`, `index`, `error_page`,
+`X-Accel-Redirect`) takes a request with a body from a location with `off` to
+one with `on`, the request is inspected again, with its body, in a new
+transaction, as after a redirect into a location with other rules (see
+[Rules after an internal redirect](#modsecurity_rules)):
+
+- This also applies after the first location has passed the body to a backend,
+  for example when that backend answers with `X-Accel-Redirect`. The body can
+  then still be blocked, also by `SecRequestBodyLimit`. Set `off` in the
+  target location as well if it does not need the body.
+- A location that passes the body on unbuffered (`proxy_request_buffering
+  off`, `grpc_pass`) leaves only the part nginx has not sent yet. The location
+  after the redirect gets and inspects no more than that part, which the JSON,
+  XML and MULTIPART processors may reject as incomplete. If nothing is left,
+  the body alone is no reason for a new transaction.
+- A redirect from `on` to `off` does not undo the inspection already done.
+
+This is useful for locations handling large uploads, encrypted payloads, or
+for locations where `SecRequestBodyAccess Off` is already set: the connector
+does not see that setting and still has nginx read and buffer the whole body,
+which libmodsecurity 3.0.17 and earlier also copy.  Set this directive to `off`
+there to avoid that cost.
+
+This directive is a per-location opt-out.  It does not make the connector
+inspect the body while it is streamed to the backend: with `on`, the whole
+body is still buffered before inspection.
+
+```nginx
+server {
+    modsecurity on;
+    modsecurity_rules_file /etc/my_modsecurity_rules.conf;
+
+    location /upload {
+        modsecurity_request_body off;
+        proxy_request_buffering off;
+        proxy_pass http://backend;
+    }
+}
+```
 
 modsecurity_early_hints
 -----------------------

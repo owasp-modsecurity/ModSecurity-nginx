@@ -187,6 +187,11 @@ typedef struct {
      * entered a named location after intervention_status was set.
      */
     unsigned intervention_named:1;
+    /*
+     * The request has a body, and the location this transaction inspected
+     * it in has "modsecurity_request_body off": phase 2 ran without it.
+     */
+    unsigned request_body_skipped:1;
 } ngx_http_modsecurity_ctx_t;
 
 
@@ -241,6 +246,7 @@ typedef struct {
      */
     ngx_flag_t                 enable_in_location;
     ngx_flag_t                 use_error_log;
+    ngx_flag_t                 request_body;
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     ngx_flag_t                 sanity_checks_enabled;
 #endif

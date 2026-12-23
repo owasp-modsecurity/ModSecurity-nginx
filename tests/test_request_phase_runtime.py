@@ -85,11 +85,12 @@ typedef struct {
     unsigned response_body_processed:1;
     unsigned access_fallback:1;
     unsigned intervention_named:1;
+    unsigned request_body_skipped:1;
     void *rules_origin;
     ngx_int_t intervention_status;
 } ngx_http_modsecurity_ctx_t;
 typedef struct {
-    int enable, enable_in_location; void *rules_origin;
+    int enable, enable_in_location; void *rules_origin; int request_body;
 } ngx_http_modsecurity_conf_t;
 typedef struct { ngx_uint_t satisfy; } ngx_http_core_loc_conf_t;
 typedef struct { ngx_str_t server_name; } ngx_http_core_srv_conf_t;
@@ -110,6 +111,7 @@ struct ngx_http_request_s {
     ngx_http_request_body_t *request_body;
     int request_body_in_single_buf, request_body_in_persistent_file;
     int request_body_in_file_only, request_body_in_clean_file;
+    int request_body_no_buffering;
     void (*write_event_handler)(ngx_http_request_t *);
     ngx_http_modsecurity_ctx_t *ctx;
     ngx_http_modsecurity_conf_t *modsecurity_conf;
@@ -698,7 +700,7 @@ int main(int argc, char **argv)
 {
     ngx_pool_t pool = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t modsecurity_conf = {1, 0, NULL};
+    ngx_http_modsecurity_conf_t modsecurity_conf = {1, 0, NULL, 1};
     ngx_http_core_loc_conf_t core_conf = {NGX_HTTP_SATISFY_ALL};
     ngx_http_core_srv_conf_t core_srv_conf = {{sizeof(SERVER_NAME) - 1, (u_char *)SERVER_NAME}};
     u_char bytes[] = REQUEST_BODY;
@@ -1099,6 +1101,8 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_body_refused", "static ngx_uint_t"),
         ("ngx_http_modsecurity_access_process_intervention", "static int"),
         ("ngx_http_modsecurity_request_phase_failed", "static ngx_int_t"),
+        ("ngx_http_modsecurity_has_body", "static ngx_uint_t"),
+        ("ngx_http_modsecurity_body_uninspected", "static ngx_uint_t"),
         ("ngx_http_modsecurity_rules_changed", "static ngx_uint_t"),
         ("ngx_http_modsecurity_intervention_rc", "static ngx_int_t"),
         ("ngx_http_modsecurity_drop_unread_body", "static void"),

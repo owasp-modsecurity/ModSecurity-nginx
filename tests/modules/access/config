@@ -1,0 +1,13 @@
+# A test-only access module for tests/modsecurity-satisfy-access-module.t,
+# built as a dynamic module next to the ModSecurity connector:
+#
+#     --add-dynamic-module=/path/to/ModSecurity-nginx/tests/modules/access
+#
+# It is not part of the connector and must not be installed in production.
+
+ngx_addon_name=ngx_http_modsecurity_test_access_module
+ngx_module_type=HTTP
+ngx_module_name=ngx_http_modsecurity_test_access_module
+ngx_module_srcs="$ngx_addon_dir/ngx_http_modsecurity_test_access_module.c"
+
+. auto/module

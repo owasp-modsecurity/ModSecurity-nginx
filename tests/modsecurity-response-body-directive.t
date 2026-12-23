@@ -83,6 +83,17 @@ http {
             error_log %%TESTDIR%%/error-skip.log debug;
         }
 
+        location /encoded/ {
+            add_header Content-Encoding gzip;
+            error_log %%TESTDIR%%/error-encoded.log debug;
+        }
+
+        location /encoded-off/ {
+            add_header Content-Encoding gzip;
+            modsecurity_response_body off;
+            error_log %%TESTDIR%%/error-encoded-off.log debug;
+        }
+
         location /inherit/ {
             modsecurity_response_body off;
 
@@ -172,10 +183,10 @@ http {
 
 EOF
 
-for my $d (qw{inspect skip inherit inherit/nested ssi ssistatic incstatic auth deny on off}) {
+for my $d (qw{inspect skip encoded encoded-off inherit inherit/nested ssi ssistatic incstatic auth deny on off}) {
 	mkdir($t->testdir() . '/' . $d);
 }
-for my $d (qw{inspect skip inherit/nested auth on off}) {
+for my $d (qw{inspect skip encoded encoded-off inherit/nested auth on off}) {
 	$t->write_file("/$d/page", 'the body has a MARKER in it');
 }
 $t->write_file('/ssi/page', 'main <!--# include virtual="/include" --> end');
@@ -185,12 +196,16 @@ $t->write_file('/ssistatic/page',
 $t->write_file('/incstatic/file', 'included static file');
 
 $t->run();
-$t->plan(43);
+$t->plan(49);
 
 ###############################################################################
 
 like(http_get('/inspect/page'), qr/MARKER in it/, 'default: body delivered');
 like(http_get('/skip/page'), qr/MARKER in it/, 'off: body delivered intact');
+like(http_get('/encoded/page'), qr/MARKER in it/,
+	'compressed: body delivered');
+like(http_get('/encoded-off/page'), qr/MARKER in it/,
+	'off, compressed: body delivered intact');
 like(http_get('/inherit/nested/page'), qr/MARKER in it/,
 	'inherited off: body delivered intact');
 like(get_srvoff('/on/page'), qr/MARKER in it/,
@@ -240,23 +255,29 @@ like($auth, qr/\[id "41"\]/,
 	'auth_request into off: RESPONSE_BODY rule matched');
 like($auth, qr/\[id "42"\]/, 'auth_request into off: phase 4 ran');
 
-# the error page is served from a location left at the default "on" after the
-# header filter already ran for the "off" location.
+# the error page is served from a location left at the default "on"; the page
+# that answers an intervention is not inspected, whatever the setting is.
 like($deny, qr/\[id "43"\]/, 'off with error_page: phase 3 rule denied');
 unlike($deny, qr/\[id "41"\]/,
 	'off with error_page: error page body not fed to ModSecurity');
-like($deny, qr/\[id "42"\]/, 'off with error_page: phase 4 ran');
+unlike($deny, qr/\[id "42"\]/, 'off with error_page: phase 4 did not run');
 
 my %elog;
-for my $n (qw/inspect skip nested srv-on srv-off ssistatic/) {
+for my $n (qw/inspect skip encoded encoded-off nested srv-on srv-off ssistatic/) {
 	$elog{$n} = read_file($t->testdir() . "/error-$n.log");
 }
 
 # the per location error_log takes these requests out of the error.log that
 # Test::Nginx scans for alerts, so check them here as well.
-for my $n (qw/inspect skip nested srv-on srv-off ssistatic/) {
+for my $n (qw/inspect skip encoded encoded-off nested srv-on srv-off ssistatic/) {
 	unlike($elog{$n}, qr/\[alert\]|\[crit\]|\[emerg\]/, "$n: no alerts");
 }
+
+# with "off" the body is left out whatever its coding is.
+like($elog{'encoded'}, qr/response body not inspected/,
+	'compressed: body not inspected, logged');
+unlike($elog{'encoded-off'}, qr/response body not inspected/,
+	'off, compressed: nothing to log');
 
 SKIP: {
 skip 'needs --with-debug', 11 unless $t->has_module('--with-debug');

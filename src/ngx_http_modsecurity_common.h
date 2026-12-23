@@ -303,6 +303,7 @@ ngx_int_t ngx_http_modsecurity_log_handler(ngx_http_request_t *r);
 /* ngx_http_modsecurity_access.c */
 ngx_int_t ngx_http_modsecurity_access_handler(ngx_http_request_t *r);
 ngx_int_t ngx_http_modsecurity_rewrite_handler(ngx_http_request_t *r);
+ngx_int_t ngx_http_modsecurity_content_handler(ngx_http_request_t *r);
 #if defined(nginx_version) && nginx_version >= 1013004
 ngx_int_t ngx_http_modsecurity_precontent_handler(ngx_http_request_t *r);
 #endif

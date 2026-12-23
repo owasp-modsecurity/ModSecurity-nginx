@@ -1514,3 +1514,101 @@ ngx_http_modsecurity_precontent_handler(ngx_http_request_t *r)
 }
 
 #endif
+
+
+/*
+ * The dav module moves the file with the body of a PUT to its place, and
+ * answers with a 500 if the body is not in a file.  It asks nginx for the
+ * file in the content phase, but the access phase handler has already read
+ * the body, and a small one is in memory: write it to a file here, as
+ * ngx_http_write_request_body() does.
+ *
+ * This handler runs before the one of the dav module (nginx runs the handlers
+ * of a phase in the reverse order of their modules), and only if the location
+ * that serves the request, after try_files and other internal redirects, has
+ * no content handler: the body for proxy_pass and the like stays in memory,
+ * where $request_body finds it.  Whether the dav module or, with a 405, the
+ * static module serves the request is not known here.
+ *
+ * The file is not accessible to the group: the dav module sets the access of
+ * the file it moves.
+ */
+ngx_int_t
+ngx_http_modsecurity_content_handler(ngx_http_request_t *r)
+{
+    ssize_t                      n;
+    ngx_buf_t                   *b;
+    ngx_chain_t                 *cl;
+    ngx_temp_file_t             *tf;
+    ngx_http_request_body_t     *rb;
+    ngx_http_core_loc_conf_t    *clcf;
+    ngx_http_modsecurity_ctx_t  *ctx;
+
+    rb = r->request_body;
+
+    if (r->method != NGX_HTTP_PUT || rb == NULL || rb->temp_file != NULL) {
+        return NGX_DECLINED;
+    }
+
+    ctx = ngx_http_modsecurity_get_module_ctx(r);
+
+    if (ctx == NULL || !ctx->body_requested) {
+        return NGX_DECLINED;
+    }
+
+    tf = ngx_pcalloc(r->pool, sizeof(ngx_temp_file_t));
+    if (tf == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    tf->file.fd = NGX_INVALID_FILE;
+    tf->file.log = r->connection->log;
+    tf->path = clcf->client_body_temp_path;
+    tf->pool = r->pool;
+    tf->persistent = 1;
+    tf->clean = 1;
+
+    if (ngx_create_temp_file(&tf->file, tf->path, tf->pool, tf->persistent,
+                             tf->clean, tf->access)
+        != NGX_OK)
+    {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    /* not if there is only the buffer that marks the end of an empty body */
+
+    if (rb->bufs != NULL
+        && (ngx_buf_in_memory(rb->bufs->buf) || !rb->bufs->buf->last_buf))
+    {
+        n = ngx_write_chain_to_temp_file(tf, rb->bufs);
+        if (n == NGX_ERROR) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        tf->offset += n;
+    }
+
+    cl = NULL;
+
+    if (tf->file.offset != 0) {
+        b = ngx_calloc_buf(r->pool);
+        cl = ngx_alloc_chain_link(r->pool);
+        if (b == NULL || cl == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        b->in_file = 1;
+        b->file_last = tf->file.offset;
+        b->file = &tf->file;
+
+        cl->buf = b;
+        cl->next = NULL;
+    }
+
+    rb->bufs = cl;
+    rb->temp_file = tf;
+
+    return NGX_DECLINED;
+}

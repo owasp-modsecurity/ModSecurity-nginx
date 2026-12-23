@@ -1137,6 +1137,14 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
          * (error_page) does not start a new transaction
          */
         ctx->intervention_triggered = 1;
+
+        /*
+         * The dav module has set this for its response to a PUT.  The page
+         * that replaces the response would be sent without its body, but
+         * with the Content-Length.  For HEAD the next filters set it again.
+         */
+        r->header_only = 0;
+
         if (ctx->intervention_redirect) {
             rc = ngx_http_modsecurity_finalize_redirect(r, ret);
 

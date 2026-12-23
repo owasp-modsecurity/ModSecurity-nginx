@@ -5,6 +5,9 @@
 # "nginx -t" on configurations whose rules fail to load or merge.  The emerg
 # line must carry libmodsecurity's message complete and NUL-terminated.
 #
+# An empty argument is no reason to abort, which would end the master process
+# on a reload.
+#
 # The leak checks only have an effect on an ASan/LSan build with symbols for
 # libmodsecurity: they fail if LeakSanitizer reports a leaked block allocated
 # in msc_rules_*(), in the connector's ngx_conf_set_rules*() handlers or in
@@ -27,7 +30,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(9);
+my $t = Test::Nginx->new()->has(qw/http/)->plan(17);
 
 $t->write_file('error.log', '');
 
@@ -115,6 +118,36 @@ http {
 
 EOF
 
+my %empty = (
+	'empty-rules.conf' => "modsecurity_rules ''",
+	'empty-file.conf' => "modsecurity_rules_file ''",
+	'empty-key.conf' => "modsecurity_rules_remote '' http://127.0.0.1:1/",
+	'empty-url.conf' => "modsecurity_rules_remote key ''",
+);
+
+$t->write_file_expand($_, <<"EOF") for keys %empty;
+
+%%TEST_GLOBALS%%
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen       127.0.0.1:%%PORT_8080%%;
+        server_name  localhost;
+
+        location / {
+            modsecurity on;
+            $empty{$_};
+        }
+    }
+}
+
+EOF
+
 ###############################################################################
 
 # Run "nginx -t" on one of the configurations above, the way Test::Nginx's own
@@ -165,5 +198,25 @@ isnt($rc, 0, 'duplicated rule id rejected on merge');
 like($out, qr/Rule id: 7777 is duplicated\s+in \S*bad-merge\.conf:\d+$/m,
 	'merge error message intact');
 no_leak($out, 'merge error released');
+
+($rc, $out) = nginx_t($t, 'empty-rules.conf');
+is($rc, 0, 'empty rules accepted');
+like($out, qr/test is successful/, 'empty rules - no abort');
+
+($rc, $out) = nginx_t($t, 'empty-file.conf');
+isnt($rc, 0, 'empty name of a rules file rejected');
+like($out, qr/\[emerg\] "modsecurity_rules_file" directive .*test failed/s,
+	'empty name of a rules file - no abort');
+
+# rejected before the rules are asked for
+
+foreach my $arg (qw/key URL/) {
+	my $file = 'empty-' . lc($arg) . '.conf';
+
+	($rc, $out) = nginx_t($t, $file);
+	isnt($rc, 0, "empty $arg of remote rules rejected");
+	like($out, qr/\[emerg\].*empty $arg in "modsecurity_rules_remote" directive in \S*$file:\d+$/m,
+		"empty $arg of remote rules - message");
+}
 
 ###############################################################################

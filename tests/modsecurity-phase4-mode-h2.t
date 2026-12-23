@@ -88,6 +88,16 @@ http {
             ';
             proxy_pass http://127.0.0.1:8081/;
         }
+
+        # a request that nginx rejects keeps its method here
+        error_page 400 @rejected;
+
+        location @rejected {
+            modsecurity_phase4_log rejected.json;
+            rewrite ^ /leak.txt break;
+            proxy_method GET;
+            proxy_pass http://127.0.0.1:8081;
+        }
     }
 
     server {
@@ -119,8 +129,9 @@ $t->write_file('clean.txt', ('x' x $size) . 'NONE');
 $t->write_file('deny.txt', ('x' x $size) . 'LEAK');
 $t->write_file('redirect.txt', ('x' x $size) . 'MOVE');
 $t->write_file('small.txt', 'SEE-THIS');
+$t->write_file('leak.txt', 'LEAK');
 
-$t->run()->plan(20);
+$t->run()->plan(21);
 
 ###############################################################################
 
@@ -154,6 +165,15 @@ is($r->{'/safe/deny.txt'}{end}, 'complete', 'safe - response completed');
 $r = get($s, ['/small.txt'], []);
 is($r->{'/small.txt'}{body}, 'SEE-THIS', 'connection still usable');
 
+# the method is in the line of the log, whatever the client sends
+
+$s->read(all => [{ sid => $s->new_stream({ headers => [
+	{ name => ':path', value => '/method' },
+	{ name => ':scheme', value => 'http' },
+	{ name => ':authority', value => 'localhost' },
+	{ name => ':method', value => "GET\",\"rule_id\":\"9\\\xff" },
+]}), type => 'RST_STREAM' }], wait => 1);
+
 # or nginx waits for the client to close the connection
 
 undef $s;
@@ -172,6 +192,11 @@ is(join(', ', sort map { /"uri":"([^"]+)","status":(\d+),"result":"(\w+)"/
 	? "$1 $2 $3" : $_ } split /\n/, $t->read_file('events.json')),
 	'/deny.txt 200 aborted, /redirect.txt 200 aborted, '
 	. '/safe/deny.txt 200 logged', 'phase 4 log');
+
+like($t->read_file('rejected.json'), qr/^\{"time":"[^"]+","client":"[^"]+",
+	"method":"GET%22,%22rule_id%22:%229%5C%FF","uri":"\/method",
+	"status":400,"result":"\w+","action":"deny",
+	"rule_status":403,"rule_id":"1"\}\x0d?\x0a$/x, 'phase 4 log - rejected method');
 
 ###############################################################################
 

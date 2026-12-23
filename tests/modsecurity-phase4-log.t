@@ -170,7 +170,7 @@ $t->write_file('early.txt', 'LEAK' . ('x' x $size));
 $t->write_file('redirect.txt', ('x' x $size) . 'MOVE');
 $t->write_file('fake.txt', 'FAKE [id "99"]');
 
-$t->run()->plan(21);
+$t->run()->plan(23);
 
 ###############################################################################
 
@@ -181,6 +181,7 @@ http_get('/safe/redirect.txt');
 http_get('/safe/fake.txt');
 http_get('/safe/moved/');
 http_get("/safe/a%22\"\\\xff\xc3");
+http_get('/safe/%5Bid%20%22');
 http_get('/safe/other/deny.txt');
 http_get('/cut/early.txt');
 http_get('/cut/post/early.txt');
@@ -203,7 +204,7 @@ my $lines = $t->read_file('events.json');
 my @events = map { decode_json($_) } split /\n/, $lines;
 my %event = map { ($_->{uri} => $_) } @events;
 
-is(@events, 9, 'number of events');
+is(@events, 10, 'number of events');
 
 my $e = $event{'/deny.txt'};
 like(delete $e->{time}, qr/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/,
@@ -231,6 +232,12 @@ fields('/safe/redirect.txt', 'safe, redirect',
 fields('/safe/fake.txt', 'ID in the response', rule_status => 404);
 like($event{'/safe/fake.txt'}->{rule_id}, qr/^4?$/,
 	'ID in the response - rule_id');
+
+# so is the path of the request
+
+fields('/safe/%5Bid%20%22', 'ID in the path', rule_status => 403);
+like($event{'/safe/%5Bid%20%22'}->{rule_id}, qr/^1?$/,
+	'ID in the path - rule_id');
 
 # the request as the client sent it, the status as the client got it
 

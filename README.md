@@ -513,8 +513,9 @@ that denies or redirects a response, with what became of the response:
 {"time":"2026-12-22T08:32:30+00:00","client":"192.0.2.1","method":"GET","uri":"/report","status":200,"result":"logged","action":"deny","rule_status":403,"rule_id":"1234"}
 ```
 
-- `uri`: the path of the request as the client sent it, without the
-  arguments. Bytes that are not ASCII are percent-encoded.
+- `method`, `uri`: the method and the path of the request as the client sent
+  them, without the arguments. Quotes, backslashes and bytes that are not
+  printable ASCII are percent-encoded.
 - `status`: the status the client got.
 - `result`: `aborted` if the response was ended where it was, `logged` if the
   client got the rest of it or it had already ended (see
@@ -522,8 +523,11 @@ that denies or redirects a response, with what became of the response:
   the redirect of the rule instead of the response.
 - `action`, `rule_status`: what the rule asked for, `deny` or `redirect`, and
   its status.
-- `rule_id`: the ID of the rule. It is empty if it cannot be told for sure,
-  because the part of the response that the rule matched looks like an ID.
+- `rule_id`: the ID of the rule. With libModSecurity before 3.0.18, it is
+  empty if the decoded path of the request, the `msg` of the rule or the
+  matched part of the response contains `[id "`, because the ID cannot be told
+  for sure then. **A client can cause this** for its own requests, for example
+  with `/%5Bid%20%22`. libModSecurity 3.0.18 and later escape the quotes.
 
 The line has no part of the response body; the audit log has the details. It
 does not depend on `modsecurity_use_error_log`. `SecResponseBodyLimitAction

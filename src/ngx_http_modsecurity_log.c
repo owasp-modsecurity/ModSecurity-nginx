@@ -39,9 +39,11 @@ ngx_http_modsecurity_log(void *log, const void* data)
 
 /*
  * The ID of the rule in the log message of an intervention.  The message is
- * text, and has parts of the request and the response in front of the ID and
- * after it: with more than one [id "..."] in it, one may come from there, and
- * the result is empty.
+ * text, and has parts of the request and the response in front of the ID (the
+ * matched data) and after it (the decoded path in [uri "..."], macros in
+ * [msg "..."]).  libModSecurity before 3.0.18 does not escape the quotes in
+ * them: with more than one [id "..."] in the message, one may come from there,
+ * and the result is empty.
  */
 static ngx_str_t
 ngx_http_modsecurity_rule_id(const char *log)
@@ -81,6 +83,33 @@ ngx_http_modsecurity_rule_id(const char *log)
 
 
 /*
+ * Percent-encodes every byte of the text that is not ASCII, as well as quotes,
+ * backslashes and control characters: JSON has to be valid UTF-8, which
+ * ngx_escape_json() does not check.
+ */
+static ngx_int_t
+ngx_http_modsecurity_ascii(ngx_pool_t *pool, ngx_str_t *text)
+{
+    u_char  *p;
+    size_t   len;
+
+    len = text->len + 2 * ngx_escape_uri(NULL, text->data, text->len,
+                                         NGX_ESCAPE_REFRESH);
+    p = ngx_pnalloc(pool, len);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_escape_uri(p, text->data, text->len, NGX_ESCAPE_REFRESH);
+
+    text->data = p;
+    text->len = len;
+
+    return NGX_OK;
+}
+
+
+/*
  * Writes a line to modsecurity_phase4_log for an intervention of a phase 4
  * rule.  "status" is what ngx_http_modsecurity_process_intervention() returns
  * for it, or 0 if the intervention is only logged.  A line that cannot be
@@ -97,7 +126,7 @@ ngx_http_modsecurity_phase4_event(ngx_http_request_t *r,
     u_char      *line, *last, *args;
     size_t       len;
     ssize_t      n;
-    ngx_str_t    id, path, uri;
+    ngx_str_t    id, method, uri;
     const char  *result;
 
     if (ctx->phase4_log == NULL) {
@@ -122,32 +151,31 @@ ngx_http_modsecurity_phase4_event(ngx_http_request_t *r,
 
     /* the path as the client sent it: an internal redirect changes r->uri */
 
-    path = r->unparsed_uri;
+    uri = r->unparsed_uri;
 
-    args = ngx_strlchr(path.data, path.data + path.len, '?');
+    args = ngx_strlchr(uri.data, uri.data + uri.len, '?');
     if (args != NULL) {
-        path.len = args - path.data;
+        uri.len = args - uri.data;
     }
 
     /*
-     * JSON has to be valid UTF-8, which ngx_escape_json() does not check:
-     * first percent-encode every byte that is not ASCII
+     * nginx keeps a method it has rejected over HTTP/2 and HTTP/3, which can
+     * have any byte, for the error_page of the 400
      */
-    uri.len = path.len + 2 * ngx_escape_uri(NULL, path.data, path.len,
-                                            NGX_ESCAPE_REFRESH);
-    uri.data = ngx_pnalloc(r->pool, uri.len);
-    if (uri.data == NULL) {
+    method = r->method_name;
+
+    if (ngx_http_modsecurity_ascii(r->pool, &uri) != NGX_OK
+        || ngx_http_modsecurity_ascii(r->pool, &method) != NGX_OK)
+    {
         return;
     }
-
-    ngx_escape_uri(uri.data, path.data, path.len, NGX_ESCAPE_REFRESH);
 
     len = sizeof("{\"time\":\"\",\"client\":\"\",\"method\":\"\",\"uri\":\"\","
                  "\"status\":,\"result\":\"replaced\",\"action\":\"redirect\","
                  "\"rule_status\":,\"rule_id\":\"\"}") - 1
           + ngx_cached_http_log_iso8601.len
           + r->connection->addr_text.len
-          + r->method_name.len
+          + method.len + ngx_escape_json(NULL, method.data, method.len)
           + uri.len + ngx_escape_json(NULL, uri.data, uri.len)
           + 2 * NGX_INT_T_LEN
           + id.len
@@ -159,9 +187,13 @@ ngx_http_modsecurity_phase4_event(ngx_http_request_t *r,
     }
 
     last = ngx_sprintf(line, "{\"time\":\"%V\",\"client\":\"%V\","
-                       "\"method\":\"%V\",\"uri\":\"",
+                       "\"method\":\"",
                        &ngx_cached_http_log_iso8601,
-                       &r->connection->addr_text, &r->method_name);
+                       &r->connection->addr_text);
+
+    last = (u_char *) ngx_escape_json(last, method.data, method.len);
+
+    last = ngx_sprintf(last, "\",\"uri\":\"");
 
     last = (u_char *) ngx_escape_json(last, uri.data, uri.len);
 

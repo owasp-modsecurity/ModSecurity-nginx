@@ -22,9 +22,14 @@ fi
 list="$1"
 outcome="$2"
 
-# The sed command that makes the name of an update out of its list line
+# The sed commands that make the name of an update out of its list line, and
+# out of the name what a later proposal for the same thing has in common
 case "$UPDATE" in
-  pinned-versions) name='s/^- \([A-Za-z0-9 ]*\) [0-9.]* → \([0-9.]*\) (https:.*$/\1 \2/p' ;;
+  pinned-versions)
+    name='s/^- \([A-Za-z0-9 ]*\) [0-9.]* → \([0-9.]*\) (https:.*$/\1 \2/p'
+    # two OpenSSL series are pinned
+    topic='s/^\(OpenSSL [0-9]*\)\..*/\1/;t;s/ [0-9.]*$//'
+    ;;
   *) echo "::error::Unknown update ${UPDATE}"; exit 1 ;;
 esac
 withdrawn_marker="<!-- modsecurity-nginx-update:${UPDATE}:withdrawn -->"
@@ -49,6 +54,7 @@ pull_requests() {
 # Prints the names of the updates that the change list or the description of a
 # pull request on standard input holds (GitHub saves an edited one with CRLF).
 updates() { tr -d '\r' | sed -n "$name"; }
+topics() { updates | sed "$topic" | LC_ALL=C sort; }
 
 # Whether pull request $1, in JSON, is an open one of this workflow. Reads the
 # REST author login: gh's GraphQL author can instead be named
@@ -248,10 +254,10 @@ if [[ -n "$pr" ]]; then
     echo "::notice::Pull request #${pr} has commits of others (${commits//$'\n'/, }): leaving it alone"
     exit 0
   fi
-  # an update whose check failed this time is missing in the list
+  # an update whose check failed this time is missing in the list; one with a
+  # newer version is not
   if [[ "$outcome" != success ]]; then
-    missing=$(LC_ALL=C comm -23 <(jq -r '.body // ""' <<< "$info" | updates | LC_ALL=C sort) \
-                                <(updates < "$list" | LC_ALL=C sort))
+    missing=$(LC_ALL=C comm -23 <(jq -r '.body // ""' <<< "$info" | topics) <(topics < "$list"))
     if [[ -n "$missing" ]]; then
       echo "::notice::A check failed, and pull request #${pr} also proposes ${missing//$'\n'/, }: leaving it alone"
       exit 0

@@ -356,6 +356,13 @@ class PinnedAutomationTests(unittest.TestCase):
                 self.assertEqual(self._remote_head() == self.bot_head, kept)
                 self.assertEqual(self._patched() == [], kept)
 
+    def test_unreadable_list_of_rejected_updates_stops_the_update(self):
+        self._git()
+        result = self._run("bash", str(UPDATER), str(self.changes), str(self.rejected), check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot read the rejected updates", result.stdout)
+        self.assertEqual(self._run("git", "diff", "--name-only").stdout, "")
+
     def test_failed_check_tells_the_openssl_series_apart(self):
         for proposed, kept in (("4.99.0", True), ("3.5.98", False)):
             with self.subTest(proposed=proposed):

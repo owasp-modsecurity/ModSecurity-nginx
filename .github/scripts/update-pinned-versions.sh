@@ -12,14 +12,16 @@
 # source archive must also hold the directory the build uses (pcre2-X.Y,
 # zlib-X.Y, openssl-X.Y.Z).
 #
-# Writes one Markdown list item per update to the file given as the only
+# Writes one Markdown list item per update to the file given as the first
 # argument ("- PCRE2 10.48 → 10.49 (<release URL>)"), for the pull request
 # that update-pinned-versions.yml opens; the file is empty when every pin is
 # current. A pin that fails a check keeps its version: the others are still
 # updated, and the script exits 1 at the end. The files are rewritten, and
 # then the list written, only once every pin is checked: a script that stops
 # before leaves the files as they were, and a script that stops while writing
-# them leaves the list empty.
+# them leaves the list empty. The optional second argument is a file with
+# updates to leave out ("PCRE2 10.49"), one per line: those that a maintainer
+# has rejected. A later release is proposed again.
 #
 # Needs gh (GH_TOKEN in CI), curl, tar and sha256sum.
 set -Eeuo pipefail
@@ -27,12 +29,13 @@ set -Eeuo pipefail
 # failing command stops the script, named in an error annotation.
 trap 'echo "::error::update-pinned-versions.sh line ${LINENO}: \"${BASH_COMMAND}\" failed (exit status $?)"' ERR
 
-if [[ "$#" -ne 1 ]]; then
-  echo "usage: $0 <changes file>" >&2
+if [[ "$#" -lt 1 || "$#" -gt 2 ]]; then
+  echo "usage: $0 <changes file> [<rejected file>]" >&2
   exit 1
 fi
 
 changes="$1"
+rejected="${2:-/dev/null}"
 : > "$changes"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 # the pinned files, relative to the repository root
@@ -292,6 +295,10 @@ for entry in "${pin_list[@]}"; do
   if [[ "$latest" == "$current" \
         || "$(printf '%s\n' "$current" "$latest" | sort -V | tail -n 1)" == "$current" ]]; then
     echo "${var}: ${current} is the newest ${name} ${series:+${series}x }release"
+    continue
+  fi
+  if grep -Fxq -- "${name} ${latest}" "$rejected"; then
+    echo "::notice::${var}: ${latest} was rejected in a closed pull request, staying at ${current}"
     continue
   fi
 

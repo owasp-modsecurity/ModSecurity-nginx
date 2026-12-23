@@ -36,6 +36,10 @@ fi
 
 changes="$1"
 rejected="${2:-/dev/null}"
+if [[ ! -r "$rejected" ]]; then
+  echo "::error::cannot read the rejected updates: ${rejected}"
+  exit 1
+fi
 : > "$changes"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 # the pinned files, relative to the repository root

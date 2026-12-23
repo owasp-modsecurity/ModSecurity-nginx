@@ -484,6 +484,11 @@ client has already got the original status, and maybe part of the body.
 - `strict`: the response is ended, as with `off`. Set it to ask for this
   explicitly.
 
+`safe` can also send a response that the client would not get at all
+otherwise. Over HTTP/1.x, nginx holds the header of a response it passes on in
+one piece, such as a small static file, until the body follows: `off` and
+`strict` then send nothing and close the connection, `safe` sends all of it.
+
 `off` does not turn off phase 4: the rules run in all modes, and their
 interventions are logged. The mode is the one of the location that sends the
 response. All modes have in common:

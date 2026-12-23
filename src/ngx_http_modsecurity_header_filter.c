@@ -918,6 +918,7 @@ ngx_http_modsecurity_early_hints_filter(ngx_http_request_t *r)
 ngx_int_t
 ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
 {
+    ngx_flag_t response_body;
     ngx_http_modsecurity_ctx_t *ctx;
     ngx_http_modsecurity_conf_t *mcf;
     ngx_list_part_t *part = &r->headers_out.headers.part;
@@ -941,8 +942,21 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
      * response; keep it in memory so that file buffers are inspected too
      */
     if (r != r->main) {
-        if (ngx_http_modsecurity_get_module_ctx(r->main) != NULL) {
-            r->filter_need_in_memory = 1;
+        ctx = ngx_http_modsecurity_get_module_ctx(r->main);
+
+        if (ctx != NULL) {
+            if (ctx->processed) {
+                response_body = ctx->response_body;
+
+            } else {
+                mcf = ngx_http_get_module_loc_conf(r->main,
+                                                   ngx_http_modsecurity_module);
+                response_body = mcf->response_body;
+            }
+
+            if (response_body) {
+                r->filter_need_in_memory = 1;
+            }
         }
 
         return ngx_http_next_header_filter(r);
@@ -974,18 +988,22 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         return ngx_http_modsecurity_next_header_filter_main(r, ctx);
     }
 
-    /*
-     * Lets ask nginx to keep the response body in memory
-     *
-     * FIXME: I don't see a reason to keep it `1' when SecResponseBody is disabled.
-     */
-    encoding = ngx_http_modsecurity_response_encoding(r);
+    mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
+    ctx->response_body = mcf->response_body;
+
+    /* with "modsecurity_response_body off" the coding does not matter */
+    encoding = ctx->response_body ? ngx_http_modsecurity_response_encoding(r)
+                                  : NULL;
 
     if (encoding != NULL) {
         /* the library would only see compressed bytes; leave the body out */
         ctx->response_body_encoded = 1;
 
-    } else {
+    } else if (ctx->response_body) {
+        /*
+         * Ask nginx to keep the response body in memory so that the body
+         * filter can feed it to ModSecurity.
+         */
         r->filter_need_in_memory = 1;
     }
 
@@ -998,7 +1016,6 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
 
     ctx->processed = 1;
 
-    mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
     ctx->use_error_log = mcf->use_error_log;
     /*
      *

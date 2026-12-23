@@ -359,10 +359,11 @@ ngx_http_modsecurity_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     int is_request_processed = 0;
     for (; chain != NULL; chain = chain->next)
     {
-        u_char *data = chain->buf->pos;
         int ret;
 
-        if (!ctx->response_body_encoded) {
+        if (ctx->response_body && !ctx->response_body_encoded) {
+            u_char *data = chain->buf->pos;
+
             /*
              * msc_append_response_body() returns 0 both on a genuine
              * failure and, indistinguishably, on SecResponseBodyLimitAction

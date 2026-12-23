@@ -181,6 +181,11 @@ typedef struct {
      * header filters ran, so a later post_action cannot change it.
      */
     unsigned no_response_body:1;
+    /*
+     * modsecurity_response_body of the location that sent the response, set by
+     * the header filter
+     */
+    unsigned response_body:1;
     unsigned response_body_encoded:1;
     /*
      * Set by ngx_http_modsecurity_rewrite_handler() when the request
@@ -241,6 +246,7 @@ typedef struct {
      */
     ngx_flag_t                 enable_in_location;
     ngx_flag_t                 use_error_log;
+    ngx_flag_t                 response_body;
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     ngx_flag_t                 sanity_checks_enabled;
 #endif

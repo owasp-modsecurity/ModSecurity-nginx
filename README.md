@@ -84,7 +84,8 @@ response.
 
 While ModSecurity is on for a request, the output of its subrequests (SSI
 includes, `slice`) is read into memory instead of being sent with `sendfile`,
-even when its type is not inspected. When the response's type is inspected
+even when its type is not inspected, unless
+[modsecurity_response_body](#modsecurity_response_body) is `off`. When the response's type is inspected
 (its Content-Type is listed in `SecResponseBodyMimeType`), that output counts
 toward `SecResponseBodyLimit`: with `SecResponseBodyLimitAction Reject`, a
 response with large included or sliced content is cut off once it reaches the
@@ -420,14 +421,17 @@ file instead of being read into memory first, and it no longer copies the
 response buffers into ModSecurity.  The setting of the main request's location at
 the time ModSecurity processes the response headers applies to the whole
 response, including subrequests (SSI includes, `add_after_body`,
-`auth_request`) and an `error_page` served after a ModSecurity intervention.
+`auth_request`).  The page that answers a ModSecurity intervention is not
+inspected with either setting.
 
 ModSecurity still runs phase 4 on the last buffer, but against an empty body
-(ModSecurity itself skips phase 4 altogether when `SecResponseBodyAccess` is
-`Off` or the response Content-Type is not listed in
+(libmodsecurity 3.0.17 and earlier skip phase 4 altogether when
+`SecResponseBodyAccess` is `Off` or the response Content-Type is not listed in
 `SecResponseBodyMimeType`):
 
-* `RESPONSE_BODY` is empty and `RESPONSE_CONTENT_LENGTH` is `0`.
+* `RESPONSE_BODY` is empty.  `RESPONSE_CONTENT_LENGTH` is `0`, or not set when
+  ModSecurity would not inspect the body anyway.
+* `SecResponseBodyLimit` and `SecResponseBodyLimitAction` do not apply.
 * Rules that look for content in the response body silently stop matching.
   This includes the OWASP CRS outbound data leakage rules
   (`RESPONSE-95x-*.conf`) that inspect `RESPONSE_BODY`.
@@ -441,10 +445,13 @@ ModSecurity still runs phase 4 on the last buffer, but against an empty body
   `RESPONSE_STATUS` or on variables set in earlier phases, keep working.
 
 Turning it off is recommended for locations serving static files or large
-downloads, and wherever `SecResponseBodyAccess Off` is in use: ModSecurity
-still copies the response bodies of the configured MIME types and the
-connector has no way to query that setting, so this directive is the only
-way to avoid the cost.
+downloads, and wherever `SecResponseBodyAccess Off` is in use: the connector has
+no way to query that setting, so nginx still reads the response into memory, and
+libmodsecurity 3.0.17 and earlier also copy it.
+
+Range requests are not answered with `off` either, as described for
+[modsecurity](#modsecurity): only `modsecurity off` leaves the client's `Range`
+in place.
 
 ```nginx
 server {

@@ -855,6 +855,18 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
             version = 0;
         }
 
+#if defined(nginx_version) && nginx_version >= 1025000
+        /*
+         * Only an HTTP/3 request has r->v3_parse.  Unlike r->http_version it
+         * survives ngx_http_post_action(), and unlike r->http_protocol it is
+         * also there when nginx rejects the request for a missing
+         * pseudo-header.
+         */
+        if (r->v3_parse != NULL) {
+            version = NGX_HTTP_VERSION_30;
+        }
+#endif
+
         const char *http_version;
         switch (version) {
             case NGX_HTTP_VERSION_9 :
@@ -869,6 +881,11 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 #if defined(nginx_version) && nginx_version >= 1009005
             case NGX_HTTP_VERSION_20 :
                 http_version = "2.0";
+                break;
+#endif
+#if defined(nginx_version) && nginx_version >= 1025000
+            case NGX_HTTP_VERSION_30 :
+                http_version = "3.0";
                 break;
 #endif
             default : {
@@ -994,6 +1011,43 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         if (rc != 0) {
             return rc;
         }
+
+#if defined(nginx_version) && nginx_version >= 1025000
+        /**
+         * HTTP/3 carries the authority in the :authority pseudo-header.
+         * ngx_http_v3_process_pseudo_header() keeps the raw value in
+         * r->host_start .. r->host_end and ngx_http_v3_init_pseudo_headers()
+         * validates it into r->headers_in.server, but, unlike HTTP/2, no
+         * "Host" entry is added to r->headers_in.headers, so ModSecurity
+         * would never see REQUEST_HEADERS:Host.
+         *
+         * Per RFC 9114 §4.3.1, an intermediary converting an HTTP/3 request
+         * to HTTP/1.1 must create a Host field from :authority if one is not
+         * present. Do the same here: only when the client sent no Host header
+         * of its own (otherwise the loop below passes it on and ModSecurity
+         * would see two), and with the value exactly as the client sent it
+         * (not the lowercased, port-stripped r->headers_in.server), matching
+         * what ModSecurity sees over HTTP/1.1 and HTTP/2.
+         */
+        if (version == NGX_HTTP_VERSION_30
+            && r->headers_in.host == NULL
+            && r->host_start != NULL
+            && r->host_end > r->host_start)
+        {
+            dd("adding Host header from :authority: %.*s",
+               (int) (r->host_end - r->host_start), r->host_start);
+
+            if (msc_add_n_request_header(ctx->modsec_transaction,
+                (const unsigned char *) "Host", 4,
+                (const unsigned char *) r->host_start,
+                r->host_end - r->host_start) != 1)
+            {
+                ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                    "ModSecurity: failed to add request header \"Host\" "
+                    "for inspection");
+            }
+        }
+#endif
 
         /**
          * Since incoming request headers are already in place, lets send it to ModSecurity

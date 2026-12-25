@@ -36,12 +36,14 @@ The nginx integration tests deliberately cover all supported HTTP versions:
   client. Along with response headers, it covers the request protocol,
   phase-1 and phase-2 decisions, GET/POST handling, request-body
   inspection (with an upstream that echoes the body it received), and
-  redirects. It requires
+  redirects. `modsecurity-h3.t` covers the `Host` header the connector
+  makes from `:authority`, and the protocol of a request that nginx
+  rejected or that runs as a `post_action`. Both require
   nginx built with `http_v3` (and the default proxy and rewrite modules),
   the CryptX Perl module, and the `openssl` command.
 - **Native Windows:** nginx for Windows accepts only TCP connections, so it
   cannot serve a QUIC listener, and the Windows CI builds nginx without
-  `http_v3`. The HTTP/3 suite therefore skips there; the HTTP/1.0,
+  `http_v3`. The HTTP/3 suites therefore skip there; the HTTP/1.0,
   HTTP/1.1 and HTTP/2 tests still run.
   A skip is not evidence that HTTP/3 works on Windows.
 

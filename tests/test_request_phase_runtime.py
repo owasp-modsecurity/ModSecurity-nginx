@@ -99,11 +99,12 @@ struct ngx_http_request_s {
     int internal, discard_body, expect_tested, keepalive, lingering_close, filter_finalize;
     int reading_body;
     ngx_uint_t method;
-    u_char *request_start, *request_end, *method_end;
+    u_char *request_start, *request_end, *method_end, *host_start, *host_end;
+    void *v3_parse;
     ngx_str_t request_line, http_protocol, unparsed_uri, method_name;
     struct {
         ngx_str_t server; ngx_list_t headers;
-        ngx_table_elt_t *transfer_encoding, *content_length;
+        ngx_table_elt_t *host, *transfer_encoding, *content_length;
         ngx_table_elt_t *range, *if_range;
         long long content_length_n; int chunked;
     } headers_in;
@@ -132,6 +133,7 @@ struct ngx_http_request_s {
 #define NGX_HTTP_VERSION_10 1000
 #define NGX_HTTP_VERSION_11 1001
 #define NGX_HTTP_VERSION_20 2000
+#define NGX_HTTP_VERSION_30 3000
 #define ngx_string(str) { sizeof(str) - 1, (u_char *) str }
 #define NGX_HTTP_UNKNOWN 0x00000001
 #define NGX_HTTP_GET 0x00000002
@@ -224,6 +226,7 @@ static size_t expected_body_size = sizeof(REQUEST_BODY) - 1;
 static const char *expected_host = REQUEST_HOST, *expected_version = REQUEST_VERSION;
 static const char *expected_uri = REQUEST_URI, *expected_method = REQUEST_METHOD;
 static int logged_only;
+static int refused_header = -1;
 static int hostnames_set;
 static char error_log_message[256];
 
@@ -358,12 +361,14 @@ static int msc_add_n_request_header(Transaction *t, const u_char *key, size_t ke
     const u_char *value, size_t value_len)
 {
     ngx_table_elt_t *header = &headers[headers_added++];
-    if (t != &transaction || key != header->key.data || key_len != header->key.len
+    /* the name by content: the connector names the Host of an HTTP/3 request */
+    if (t != &transaction || key_len != header->key.len
+        || memcmp(key, header->key.data, key_len) != 0
         || value != header->value.data || value_len != header->value.len)
     {
         bad_arguments = 1;
     }
-    return 1;
+    return header - headers != refused_header;
 }
 static int msc_process_request_headers(Transaction *t)
 {
@@ -761,6 +766,39 @@ int main(int argc, char **argv)
     else if (strcmp(state, "http2") == 0) {
         request.http_version = NGX_HTTP_VERSION_20; expected_version = "2.0";
     }
+    else if (strcmp(state, "http10-absolute-uri") == 0) {
+        /* nginx sets r->host_start .. r->host_end from the request line too:
+         * no Host is made from it */
+        request.http_version = NGX_HTTP_VERSION_10; expected_version = "1.0";
+        request.host_start = (u_char *)REQUEST_HOST;
+        request.host_end = request.host_start + sizeof(REQUEST_HOST) - 1;
+    }
+    else if (strstr(state, "http3") != NULL) {
+        /* nginx keeps the raw :authority in r->host_start .. r->host_end and
+         * adds no Host to the header list: headers[0] is what the connector
+         * adds, not the normalized r->headers_in.server */
+        request.http_version = NGX_HTTP_VERSION_30; expected_version = "3.0";
+        request.v3_parse = &request;
+        request.http_protocol.data = (u_char *)"HTTP/3.0"; request.http_protocol.len = 8;
+        headers[0].value.data = (u_char *)"LocalHost:8080"; headers[0].value.len = 14;
+        request.host_start = headers[0].value.data;
+        request.host_end = headers[0].value.data + headers[0].value.len;
+        if (strcmp(state, "http3-host") == 0) {
+            /* the client sent Host too: only the one of the list */
+            request.headers_in.host = &headers[0];
+        } else {
+            request.headers_in.headers.part.elts = headers + 1;
+            request.headers_in.headers.part.nelts = 1;
+        }
+        if (strcmp(state, "http3-host-refused") == 0) refused_header = 0;
+        if (strncmp(state, "post-action", 11) == 0) {
+            request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
+        }
+        if (strcmp(state, "post-action-http3-rejected") == 0) {
+            /* a missing pseudo-header: nginx has not set the protocol yet */
+            request.http_protocol.len = 0;
+        }
+    }
     else if (strcmp(state, "post-action-http10") == 0) {
         request.post_action = 1; request.http_version = NGX_HTTP_VERSION_9;
         request.http_major = 1; request.http_minor = 1;
@@ -903,7 +941,16 @@ int main(int argc, char **argv)
          * a rule's verdict there is only logged. */
         CHECK(logged_only == (intervened ? 1 : 0));
         CHECK(result == NGX_DECLINED && outcome == SERVED);
-        CHECK(finalize_calls == 0 && error_log_calls == 0 && status_updates == 0);
+        CHECK(finalize_calls == 0 && status_updates == 0);
+        if (refused_header < 0) {
+            CHECK(error_log_calls == 0);
+        } else {
+            /* the library did not take the Host made from :authority: a
+             * warning, and the request goes on */
+            CHECK(error_log_calls == 1 && error_log_level == NGX_LOG_WARN);
+            CHECK(strcmp(error_log_message, "ModSecurity: failed to add request "
+                         "header \"Host\" for inspection") == 0);
+        }
         CHECK(!created.intervention_triggered && created.request_body_processed);
         for (later = CONNECTION; later < REQUEST_BODY_PHASE; ++later) {
             CHECK(native_calls[later] == 1 && intervention_calls[later] == 1);
@@ -1140,7 +1187,9 @@ class RequestPhaseRuntimeTests(unittest.TestCase):
 
     def test_allowed_request_runs_every_phase_once(self):
         for state in ("none", "no-headers", "empty-header-value", "empty-body",
-                      "no-host", "http2", "post-action", "post-action-spaces", "post-action-http2",
+                      "no-host", "http2", "http3", "http3-host", "http3-host-refused",
+                      "http10-absolute-uri", "post-action-http3", "post-action-http3-rejected",
+                      "post-action", "post-action-spaces", "post-action-http2",
                       "post-action-http09", "post-action-http10", "post-action-http102",
                       "post-action-rejected-line"):
             for satisfy in SATISFY:

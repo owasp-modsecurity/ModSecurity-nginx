@@ -1007,12 +1007,15 @@ ngx_http_modsecurity_header_filter(ngx_http_request_t *r)
         r->filter_need_in_memory = 1;
     }
 
-    /*
-     * Do not advertise Accept-Ranges for a response the library inspects.
-     * The macro also clears r->allow_ranges, so the range filter leaves the
-     * response alone even if the client's range is still set.
-     */
-    ngx_http_clear_accept_ranges(r);
+    if (ctx->response_body) {
+        /*
+         * Do not advertise Accept-Ranges for a response the library
+         * inspects.  The macro also clears r->allow_ranges, so the range
+         * filter leaves the response alone even if the client's range is
+         * still set.
+         */
+        ngx_http_clear_accept_ranges(r);
+    }
 
     ctx->processed = 1;
 

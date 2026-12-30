@@ -89,7 +89,7 @@ typedef struct {
     ngx_int_t intervention_status;
 } ngx_http_modsecurity_ctx_t;
 typedef struct {
-    int enable, enable_in_location; void *rules_origin;
+    int enable, enable_in_location; void *rules_origin; int response_body;
 } ngx_http_modsecurity_conf_t;
 typedef struct { ngx_uint_t satisfy; } ngx_http_core_loc_conf_t;
 typedef struct { ngx_str_t server_name; } ngx_http_core_srv_conf_t;
@@ -698,7 +698,7 @@ int main(int argc, char **argv)
 {
     ngx_pool_t pool = {0};
     ngx_connection_t connection = {0};
-    ngx_http_modsecurity_conf_t modsecurity_conf = {1, 0, NULL};
+    ngx_http_modsecurity_conf_t modsecurity_conf = {1, 0, NULL, 1};
     ngx_http_core_loc_conf_t core_conf = {NGX_HTTP_SATISFY_ALL};
     ngx_http_core_srv_conf_t core_srv_conf = {{sizeof(SERVER_NAME) - 1, (u_char *)SERVER_NAME}};
     u_char bytes[] = REQUEST_BODY;

@@ -193,14 +193,16 @@ with a body: 400, 405, 501), the body is not read on the error page, and,
 when the module is on where the error page is served, it does not reach the
 error page's target either; the phase 2 rules run without it.
 
-With `modsecurity on`, nginx does not answer range requests. Once the request
-headers have been inspected, the connector removes the client's `Range` and
-`If-Range`, so static files, cached responses and the slice module send the
-complete response that the library inspects, and no `Accept-Ranges` header is
-sent. The connector cannot see `SecResponseBodyAccess` or
-`SecResponseBodyMimeType`, so this also applies to responses whose body the
+With `modsecurity on`, nginx does not answer range requests, unless
+[modsecurity_response_body](#modsecurity_response_body) is `off`. The connector
+removes the client's `Range` and `If-Range`, so static files, cached responses
+and the slice module send the complete response that the library inspects, and no
+`Accept-Ranges` header is sent. The connector cannot see `SecResponseBodyAccess`
+or `SecResponseBodyMimeType`, so this also applies to responses whose body the
 library does not inspect: clients that rely on ranges (video seeking, download
-resume) get the whole response.
+resume) get the whole response. Set `modsecurity_response_body off` where
+`SecResponseBodyAccess` is `Off`, or where ranges matter more than the inspection
+of the response body.
 
 Upstream modules still forward the client's `Range` and `If-Range`, and the
 backend may answer `206` itself: an uncached `proxy_pass`, `fastcgi_pass`,
@@ -449,9 +451,12 @@ downloads, and wherever `SecResponseBodyAccess Off` is in use: the connector has
 no way to query that setting, so nginx still reads the response into memory, and
 libmodsecurity 3.0.17 and earlier also copy it.
 
-Range requests are not answered with `off` either, as described for
-[modsecurity](#modsecurity): only `modsecurity off` leaves the client's `Range`
-in place.
+With `off`, nginx also answers range requests again, and `Accept-Ranges` is
+sent, as without ModSecurity: there is no inspected body that a range could cut
+(see [modsecurity](#modsecurity)). The phase 3 rules and the audit log still see
+the status and the length of the complete response when nginx applies the range
+itself, while the client gets a `206`. A request that an internal redirect
+brings from a location with `on` has already lost its range.
 
 ```nginx
 server {

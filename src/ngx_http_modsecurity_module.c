@@ -1026,6 +1026,14 @@ static ngx_command_t ngx_http_modsecurity_commands[] =  {
     NULL
   },
   {
+    ngx_string("modsecurity_response_body"),
+    NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_MAIN_CONF|NGX_CONF_FLAG,
+    ngx_conf_set_flag_slot,
+    NGX_HTTP_LOC_CONF_OFFSET,
+    offsetof(ngx_http_modsecurity_conf_t, response_body),
+    NULL
+  },
+  {
     ngx_string("modsecurity_early_hints"),
     NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
     ngx_conf_set_enum_slot,
@@ -1356,6 +1364,7 @@ ngx_http_modsecurity_create_conf(ngx_conf_t *cf)
     conf->log_thread_pool = NGX_CONF_UNSET_PTR;
     conf->log_max_pending = NGX_CONF_UNSET_UINT;
 #endif
+    conf->response_body = NGX_CONF_UNSET;
     conf->early_hints = NGX_CONF_UNSET_UINT;
 #if defined(MODSECURITY_SANITY_CHECKS) && (MODSECURITY_SANITY_CHECKS)
     conf->sanity_checks_enabled = NGX_CONF_UNSET;
@@ -1460,6 +1469,7 @@ ngx_http_modsecurity_merge_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_ptr_value(c->log_thread_pool, p->log_thread_pool, NULL);
     ngx_conf_merge_uint_value(c->log_max_pending, p->log_max_pending, 0);
 #endif
+    ngx_conf_merge_value(c->response_body, p->response_body, 1);
 
     /*
      * the http{} level is never merged itself: an unset value there is the

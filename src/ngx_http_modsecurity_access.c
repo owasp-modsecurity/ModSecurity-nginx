@@ -636,6 +636,26 @@ ngx_http_modsecurity_served_again(ngx_http_request_t *r,
 
 
 /*
+ * Drop the client's range where the response body is inspected, so that the
+ * range filter, slice and the cache all answer with the complete response.
+ * The rules still see the Range header, which is passed on from
+ * r->headers_in.headers.  Called on every pass, not only when the transaction
+ * is created: an internal redirect can bring a request that kept its range in
+ * a location with "modsecurity_response_body off" into one that inspects the
+ * body.
+ */
+static void
+ngx_http_modsecurity_drop_range(ngx_http_request_t *r,
+    ngx_http_modsecurity_conf_t *mcf)
+{
+    if (mcf->response_body) {
+        r->headers_in.range = NULL;
+        r->headers_in.if_range = NULL;
+    }
+}
+
+
+/*
  * Runs the request phases, 1 and 2, of the transaction.  It is entered
  * again after an NGX_DONE, from the phase it returned it in: when the
  * request body arrives, ngx_http_modsecurity_request_read() resumes the
@@ -686,19 +706,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
     dd("catching a new _access_ phase handler");
 
-    if (mcf->response_body) {
-        /*
-         * Drop the client's range, so that the range filter, slice and the
-         * cache all answer with the complete response the library inspects.
-         * The rules still see the Range header, which is passed on from
-         * r->headers_in.headers.  This runs on every pass: an internal
-         * redirect can bring a request that kept its range in a location
-         * with "modsecurity_response_body off" into one that inspects the
-         * body.
-         */
-        r->headers_in.range = NULL;
-        r->headers_in.if_range = NULL;
-    }
+    ngx_http_modsecurity_drop_range(r, mcf);
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
 
@@ -1484,6 +1492,11 @@ ngx_http_modsecurity_precontent_handler(ngx_http_request_t *r)
 
     if (ctx != NULL && !ctx->access_fallback) {
         mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
+
+        if (mcf != NULL && mcf->enable == 1) {
+            /* the access phase may have ended before its handler ran */
+            ngx_http_modsecurity_drop_range(r, mcf);
+        }
 
         if (ctx->intervention_status > 0) {
             /*

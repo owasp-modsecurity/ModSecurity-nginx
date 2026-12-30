@@ -1104,6 +1104,7 @@ def program(access: str) -> str:
         ("ngx_http_modsecurity_drop_unread_body", "static void"),
         ("ngx_http_modsecurity_off_in_location", "static ngx_uint_t"),
         ("ngx_http_modsecurity_served_again", "static ngx_int_t"),
+        ("ngx_http_modsecurity_drop_range", "static void"),
         ("ngx_http_modsecurity_request_phases", "static ngx_int_t"),
         ("ngx_http_modsecurity_access_handler", "ngx_int_t"),
         ("ngx_http_modsecurity_precontent_handler", "ngx_int_t"),

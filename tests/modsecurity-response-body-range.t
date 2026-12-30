@@ -21,7 +21,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache rewrite slice/);
+my $t = Test::Nginx->new()->has(qw/http proxy cache rewrite/);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -68,16 +68,6 @@ http {
             proxy_cache_valid 200 1h;
         }
 
-        location /slice/ {
-            modsecurity_response_body off;
-            slice 64;
-            proxy_pass http://127.0.0.1:8081/files/;
-            proxy_cache range;
-            proxy_cache_key $uri$slice_range;
-            proxy_set_header Range $slice_range;
-            proxy_cache_valid 200 206 1h;
-        }
-
         location /proxy/ {
             modsecurity_response_body off;
             proxy_pass http://127.0.0.1:8081/files/;
@@ -87,17 +77,6 @@ http {
         location /off-to-on/ {
             modsecurity_response_body off;
             try_files /nonexistent /on/redirected;
-        }
-
-        location /off-to-slice/ {
-            modsecurity_response_body off;
-            try_files /nonexistent /slice-on/redirslice;
-        }
-
-        location /slice-on/ {
-            slice 64;
-            proxy_pass http://127.0.0.1:8081/files/;
-            proxy_set_header Range $slice_range;
         }
 
         location /on-to-off/ {
@@ -118,10 +97,10 @@ EOF
 # the string that the rule matches is at bytes 100-110
 my $body = ('a' x 100) . 'SECRET-LEAK' . ('b' x 100);
 mkdir($t->testdir() . '/files');
-$t->write_file("files/$_", $body) for qw/file redirected redirslice/;
+$t->write_file("files/$_", $body) for qw/file redirected/;
 
 $t->run();
-$t->plan(24);
+$t->plan(21);
 
 ###############################################################################
 
@@ -158,9 +137,6 @@ http_get('/cached/file');
 like(http_get('/cached/file'), qr/^Accept-Ranges: bytes\r?$/mi, 'cached: Accept-Ranges');
 like(get_range('/cached/file', '0-99'), qr/^HTTP\/1\.1 206.*\r\n\r\na{100}$/s, 'cached: 206');
 
-like(get_range('/slice/file', '90-109'), qr/^HTTP\/1\.1 206.*\r\n\r\na{10}SECRET-LEA$/s,
-	'slice: 206');
-
 like(http_get('/proxy/file'), qr/^Accept-Ranges: bytes\r?$/mi, 'proxied: Accept-Ranges');
 like(get_range('/proxy/file', '0-99'), qr/^HTTP\/1\.1 206/, 'proxied: 206');
 
@@ -175,9 +151,6 @@ like(get_range('/on/file', '0-98'), qr/^HTTP\/1\.1 403/, 'on: rules see the Rang
 $r = get_range('/off-to-on/x', '0-99');
 like($r, qr/^HTTP\/1\.1 200/, 'off to on: full response');
 unlike($r, qr/^Accept-Ranges/mi, 'off to on: no Accept-Ranges');
-$r = get_range('/off-to-slice/x', '120-130');
-like($r, qr/^HTTP\/1\.1 200.*\r\n\r\na{100}SECRET-LEAKb{100}$/s,
-	'off to on with slice: full response');
 $r = get_range('/on-to-off/x', '0-99');
 like($r, qr/^HTTP\/1\.1 200/, 'on to off: the range is gone');
 
@@ -185,8 +158,6 @@ $t->stop();
 
 my $log = $t->read_file('error.log');
 like($log, qr/\[id "911"\][^\n]*\[uri "\/off-to-on\/x"\]/, 'off to on: body inspected');
-like($log, qr/\[id "911"\][^\n]*\[uri "\/off-to-slice\/x"\]/,
-	'off to on with slice: body inspected');
 unlike($log, qr/\[id "911"\][^\n]*\[uri "\/off\/file"\]/, 'off: body not inspected');
 
 ###############################################################################

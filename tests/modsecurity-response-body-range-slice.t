@@ -95,6 +95,26 @@ http {
             try_files /nonexistent /on/file;
         }
 
+        # the transaction is kept in a location with "modsecurity off", and the
+        # response is inspected there
+
+        location /off-to-msoff/ {
+            modsecurity_response_body off;
+            try_files /nonexistent /msoff/file;
+        }
+
+        location /msoff/ {
+            modsecurity off;
+            proxy_pass http://127.0.0.1:8081/files/;
+        }
+
+        # without a transaction nothing is inspected
+
+        location /untouched/ {
+            modsecurity off;
+            proxy_pass http://127.0.0.1:8081/files/;
+        }
+
         # the test access module ends the access phase of /granted/ before the
         # handler of this module runs there
 
@@ -126,7 +146,7 @@ mkdir($t->testdir() . '/files');
 $t->write_file('files/file', $body);
 
 $t->run();
-$t->plan(6);
+$t->plan(9);
 
 ###############################################################################
 
@@ -146,6 +166,11 @@ like(get_range('/off/file', '90-109'),
 	qr/^HTTP\/1\.1 206.*\r\n\r\na{10}SECRET-LEA$/s, 'off: 206');
 like(get_range('/on/file', '120-130'), $full, 'on: full response');
 like(get_range('/off-to-on/x', '120-130'), $full, 'off to on: full response');
+like(get_range('/off-to-msoff/x', '120-130'), $full,
+	'off to "modsecurity off": full response');
+like(get_range('/untouched/file', '90-109'),
+	qr/^HTTP\/1\.1 206.*\r\n\r\na{10}SECRET-LEA$/s,
+	'"modsecurity off" without a transaction: 206');
 
 SKIP: {
 skip "no test access module ($module)", 1 unless $access;
@@ -159,6 +184,8 @@ $t->stop();
 
 my $log = $t->read_file('error.log');
 like($log, qr/\[id "911"\][^\n]*\[uri "\/off-to-on\/x"\]/, 'off to on: body inspected');
+like($log, qr/\[id "911"\][^\n]*\[uri "\/off-to-msoff\/x"\]/,
+	'off to "modsecurity off": body inspected');
 
 SKIP: {
 skip "no test access module ($module)", 1 unless $access;

@@ -96,6 +96,7 @@ With `satisfy any`, an access module whose handler runs before the connector's c
 ModSecurity then inspects the request in the precontent phase, before `try_files` and `mirror`, unless another module loaded with `load_module` ends that phase or the request in its own precontent handler first.
 nginx versions older than 1.13.4 have no precontent phase: there, under `satisfy any`, ModSecurity does not inspect the request in a location where such a module admits the client.
 A request that has not been inspected yet then goes uninspected, and one that an internal redirect (such as `try_files` or `error_page`) brought there from a location with other ModSecurity rules is inspected only with the rules of that earlier location.
+If that earlier location has [modsecurity_response_body](#modsecurity_response_body) `off`, the request also keeps its range, which the slice module then applies to the response that is inspected.
 
 When nginx fails to read a request body that is already being read (an
 invalid chunk, or a chunked or HTTP/2 body that goes over

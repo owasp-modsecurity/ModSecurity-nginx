@@ -688,7 +688,14 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         }
 
         ctx = ngx_http_modsecurity_get_module_ctx(r);
-        if (ctx == NULL || ctx->intervention_status <= 0) {
+        if (ctx == NULL) {
+            return NGX_DECLINED;
+        }
+
+        /* the response is inspected in the transaction of the request */
+        ngx_http_modsecurity_drop_range(r, mcf);
+
+        if (ctx->intervention_status <= 0) {
             return NGX_DECLINED;
         }
 
@@ -1489,15 +1496,17 @@ ngx_http_modsecurity_precontent_handler(ngx_http_request_t *r)
     }
 
     ctx = ngx_http_modsecurity_get_module_ctx(r);
+    mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
+
+    if (ctx != NULL && mcf != NULL) {
+        /*
+         * The access phase may have ended before its handler ran.  With
+         * ModSecurity off here the response is inspected all the same.
+         */
+        ngx_http_modsecurity_drop_range(r, mcf);
+    }
 
     if (ctx != NULL && !ctx->access_fallback) {
-        mcf = ngx_http_get_module_loc_conf(r, ngx_http_modsecurity_module);
-
-        if (mcf != NULL && mcf->enable == 1) {
-            /* the access phase may have ended before its handler ran */
-            ngx_http_modsecurity_drop_range(r, mcf);
-        }
-
         if (ctx->intervention_status > 0) {
             /*
              * nginx runs the phases again for a request this module has

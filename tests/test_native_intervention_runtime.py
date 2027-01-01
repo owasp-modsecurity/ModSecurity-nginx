@@ -130,6 +130,7 @@ struct ngx_http_request_s {
 #define ngx_inline inline
 #define ngx_http_modsecurity_module 0
 #define ngx_http_get_module_ctx(r, module) ((r)->ctx)
+#define ngx_http_set_ctx(r, c, module) ((r)->ctx = (c))
 #define ngx_http_get_module_loc_conf(r, module) ((r)->conf)
 #define ngx_memzero(buf, n) (void) memset(buf, 0, n)
 #define ngx_memcpy(dst, src, n) (void) memcpy(dst, src, n)

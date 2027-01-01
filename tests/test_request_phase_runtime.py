@@ -266,8 +266,12 @@ static ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_get_module_ctx(ngx_http_
 {
     return r->ctx;
 }
+#define ngx_http_set_ctx(r, c, module) ((r)->ctx = (c))
+static int create_fails;
 static ngx_http_modsecurity_ctx_t *ngx_http_modsecurity_create_ctx(ngx_http_request_t *r)
 {
+    /* the module's sets r->ctx last, once nothing can fail any more */
+    if (create_fails) return NULL;
     memset(&created, 0, sizeof(created));
     created.r = r; created.modsec_transaction = &transaction;
     created.rules_origin = r->modsecurity_conf->rules_origin;
@@ -688,6 +692,27 @@ static int precontent_cases(ngx_http_request_t *request)
     intervention_results[REQUEST_HEADERS] = 0;
     CHECK(result == NGX_DONE && finalize_calls == 1 && finalized_with == NGX_HTTP_FORBIDDEN);
     CHECK(created.intervention_triggered && body_reads == 0);
+
+    /* The new transaction cannot be created: the request ends with a 500,
+     * and the freed one is not left in r->ctx, where the filters and the log
+     * handler would use it. */
+    request->ctx = NULL;
+    request->modsecurity_conf->rules_origin = &first_rules;
+    reset_counters();
+    CHECK(ngx_http_modsecurity_access_handler(request) == NGX_DECLINED);
+    CHECK(request->ctx == &created);
+    request->modsecurity_conf->rules_origin = &other_rules;
+    reset_counters();
+    cleanup.handler = count_cleanup; cleanup.data = &created; cleanup.next = NULL;
+    request->pool->cleanup = &cleanup;
+    log_calls = cleanup_calls = 0;
+    create_fails = 1;
+    result = ngx_http_modsecurity_access_handler(request);
+    create_fails = 0;
+    request->pool->cleanup = NULL;
+    CHECK(result == NGX_HTTP_INTERNAL_SERVER_ERROR && processing_count() == 0);
+    CHECK(log_calls == 1 && cleanup_calls == 1 && cleanup.handler == NULL);
+    CHECK(request->ctx == NULL);
 
     request->modsecurity_conf->rules_origin = NULL;
     request->core_conf->satisfy = NGX_HTTP_SATISFY_ALL;

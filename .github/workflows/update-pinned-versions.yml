@@ -1,0 +1,72 @@
+name: Update pinned versions
+
+# Weekly checks, each with a pull request of its own:
+#  * pinned-versions: newer pinned library and Windows tool releases (PCRE2,
+#    zlib, OpenSSL, Git for Windows, Conan, Strawberry Perl and MSYS2). The
+#    workflow verifies asset digests and archives before proposing updates.
+#  * test-matrix: new nginx release series, and the Ubuntu images that GitHub
+#    adds or deprecates, in .github/test-matrix.yml, the matrix of test.yml
+# Dependabot separately updates the GitHub Actions themselves.
+#
+# An open automation-owned PR is withdrawn after a successful check with no
+# changes, and stays as it is once it has a commit of someone else. A PR that a
+# maintainer closes without merging rejects each update that its description
+# lists: that version is not proposed again, a later one is. Automatically
+# withdrawn proposals may be recreated. The updater never edits workflow files.
+# Creating PRs requires "Allow GitHub Actions to create and approve pull
+# requests" in Settings > Actions > General. PR checks may need maintainer
+# approval via "Approve workflows to run".
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"  # Mondays, 04:23 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  update:
+    name: ${{ matrix.name }}
+    if: >-
+      github.ref_type == 'branch' &&
+      (github.repository == 'owasp-modsecurity/ModSecurity-nginx' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - update: pinned-versions
+            name: Update the pinned library and tool versions
+          - update: test-matrix
+            name: Update the nginx versions and Ubuntu images of the test matrix
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      UPDATE: ${{ matrix.update }}
+      BASE: ${{ github.ref_name }}
+      BRANCH: bot/update-${{ matrix.update }}/${{ github.ref_name }}
+    steps:
+      - name: Get ModSecurity-nginx source code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+          fetch-depth: 1
+      - name: Look up the rejected updates
+        run: bash .github/scripts/update-pinned-versions-pr.sh "${RUNNER_TEMP}/rejected.txt" rejected
+      - name: Look for updates
+        id: update
+        run: bash ".github/scripts/update-${UPDATE}.sh" "${RUNNER_TEMP}/changes.md" "${RUNNER_TEMP}/rejected.txt"
+      - name: Open, update or withdraw the pull request
+        # A failed check may publish validated partial changes but cannot
+        # automatically withdraw an existing proposal.
+        if: ${{ !cancelled() && steps.update.outcome != 'skipped' }}
+        env:
+          UPDATE_OUTCOME: ${{ steps.update.outcome }}
+        run: bash .github/scripts/update-pinned-versions-pr.sh "${RUNNER_TEMP}/changes.md" "$UPDATE_OUTCOME"

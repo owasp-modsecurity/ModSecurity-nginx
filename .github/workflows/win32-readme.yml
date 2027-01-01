@@ -50,9 +50,25 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
+      # The Conan version is pinned in the README and updated by the
+      # pinned-version bot. Use that link rather than hard-coding it here.
+      - name: "Prerequisites: win32/README.md"
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          path: readme
+          sparse-checkout: win32/README.md
+          sparse-checkout-cone-mode: false
       - name: "Prerequisites: Conan"
-        shell: cmd
-        run: pip3 install conan==2.35.0
+        shell: bash
+        run: |
+          version=$(sed -n 's/^ \* \[Conan package manager \([0-9.]*\)\](.*$/\1/p' readme/win32/README.md)
+          if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "::error file=win32/README.md::no single \"Conan package manager X.Y.Z\" link: ${version}"
+            exit 1
+          fi
+          pip3 install "conan==${version}"
       - name: "Prerequisites: Retry rate-limited Conan downloads"
         shell: pwsh
         run: |

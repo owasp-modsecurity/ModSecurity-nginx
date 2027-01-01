@@ -21,6 +21,8 @@
 
 Install these once:
 
+<!-- update-pinned-versions.yml rewrites the Conan, Git for Windows and Strawberry Perl links below to the versions of docker/Dockerfile, and win32-readme.yml installs the Conan version of its link: keep their text. -->
+
  * [Build Tools for Visual Studio 2022](https://aka.ms/vs/17/release/vs_buildtools.exe)
    * Install *Desktop development with C++* workload, which includes:
      * MSVC C++ compiler

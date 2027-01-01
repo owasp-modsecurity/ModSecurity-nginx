@@ -35,6 +35,10 @@ RUN C:\TEMP\InstallBuildTools.cmd C:\TEMP\vs_buildtools.exe --quiet --wait --nor
     --includeRecommended `
     --installPath C:\BuildTools
 
+# update-pinned-versions.yml proposes newer Git for Windows, Conan, Strawberry
+# Perl and MSYS2 releases once a week and rewrites their ARG lines below (and
+# the installer links in win32/README.md): keep the ARG NAME=value format.
+
 # download & install git
 # (the installer of a .windows.N release with N > 1 is named Git-<version>.N-64-bit.exe)
 ARG GIT_TAG=v2.56.1.windows.2

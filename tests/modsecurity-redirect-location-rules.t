@@ -329,7 +329,8 @@ is(scalar @once, 1, 'same rules: one evaluation');
 
 like(http_post('/ep/x', 'attack'), qr/^HTTP.* 403 .*CUSTOM 403/s,
 	'phase 2 deny, error_page into a location with rules');
-my @audit = $t->read_file('audit.log') =~ /\[id "51"\]/g;
+my $block = qr/\[id "51"\]/;
+my @audit = wait_log($t, 'audit.log', $block) =~ /$block/g;
 is(scalar @audit, 1, 'phase 2 deny, error_page: block in audit log');
 
 # a phase 3 deny keeps its transaction on the error_page pass into a location
@@ -350,6 +351,20 @@ unlike($t->read_file('error.log'), qr/ERRLOC-REDIRECT/,
 	'phase 3 redirect, error_page: no new transaction');
 
 ###############################################################################
+
+# nginx writes the audit log after it has sent the response: wait for the entry
+
+sub wait_log {
+	my ($t, $file, $re) = @_;
+
+	for (1 .. 50) {
+		my $log = $t->read_file($file);
+		return $log if $log =~ $re;
+		select undef, undef, undef, 0.1;
+	}
+
+	return $t->read_file($file);
+}
 
 sub http_post {
 	my ($uri, $body) = @_;

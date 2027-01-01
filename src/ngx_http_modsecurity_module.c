@@ -1131,7 +1131,7 @@ ngx_http_modsecurity_create_main_conf(ngx_conf_t *cf)
 
     if (conf == NULL)
     {
-        return NGX_CONF_ERROR;
+        return NULL;
     }
 
     /*
@@ -1149,11 +1149,8 @@ ngx_http_modsecurity_create_main_conf(ngx_conf_t *cf)
 
     cln = ngx_pool_cleanup_add(cf->pool, 0);
     if (cln == NULL) {
-        return NGX_CONF_ERROR;
+        return NULL;
     }
-
-    cln->handler = ngx_http_modsecurity_cleanup_instance;
-    cln->data = conf;
 
     conf->pool = cf->pool;
 
@@ -1162,8 +1159,11 @@ ngx_http_modsecurity_create_main_conf(ngx_conf_t *cf)
     if (conf->modsec == NULL)
     {
         dd("failed to create the ModSecurity instance");
-        return NGX_CONF_ERROR;
+        return NULL;
     }
+
+    cln->handler = ngx_http_modsecurity_cleanup_instance;
+    cln->data = conf;
 
     /* Provide our connector information to LibModSecurity */
     msc_set_connector_info(conf->modsec, MODSECURITY_NGINX_WHOAMI);
@@ -1205,7 +1205,7 @@ ngx_http_modsecurity_create_conf(ngx_conf_t *cf)
     if (conf == NULL)
     {
         dd("Failed to allocate space for ModSecurity configuration");
-        return NGX_CONF_ERROR;
+        return NULL;
     }
 
     /*
@@ -1222,7 +1222,6 @@ ngx_http_modsecurity_create_conf(ngx_conf_t *cf)
 
     conf->enable = NGX_CONF_UNSET;
     conf->enable_in_location = NGX_CONF_UNSET;
-    conf->rules_set = msc_create_rules_set();
     conf->pool = cf->pool;
     conf->transaction_id = NGX_CONF_UNSET_PTR;
     conf->use_error_log = NGX_CONF_UNSET;
@@ -1235,7 +1234,13 @@ ngx_http_modsecurity_create_conf(ngx_conf_t *cf)
     cln = ngx_pool_cleanup_add(cf->pool, 0);
     if (cln == NULL) {
         dd("failed to create the ModSecurity configuration cleanup");
-        return NGX_CONF_ERROR;
+        return NULL;
+    }
+
+    conf->rules_set = msc_create_rules_set();
+    if (conf->rules_set == NULL) {
+        dd("failed to create the ModSecurity rules set");
+        return NULL;
     }
 
     cln->handler = ngx_http_modsecurity_cleanup_rules;

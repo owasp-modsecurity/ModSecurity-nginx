@@ -210,8 +210,7 @@ is(h3_status('/keep-alive'), 200, 'Keep-Alive not seen over HTTP/3');
 
 is(h3_status('/protocol'), 403, 'response protocol over HTTP/3');
 
-# HTTP/3 takes the default branch of the connector's version switch, which
-# takes the version from r->http_protocol.
+# HTTP/3 has its own case in the connector's version switch.
 
 is(h3_status('/request-protocol'), 403, 'request protocol over HTTP/3');
 

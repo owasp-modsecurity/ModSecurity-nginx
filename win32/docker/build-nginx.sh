@@ -30,9 +30,12 @@ export PATH="/c/Strawberry/perl/bin:$PATH"
 # avoid perl 'Setting locale failed.' warnings
 export LC_ALL=C
 
-export MODSECURITY_INC=objs/lib/ModSecurity/headers
-export MODSECURITY_LIB=objs/lib/ModSecurity/build/win32/build/Release
+# the prebuilt libModSecurity package that the Dockerfile unpacked
+export MODSECURITY_INC=objs/lib/ModSecurity/include
+export MODSECURITY_LIB=objs/lib/ModSecurity/lib
 
+# The OpenSSL options of the Windows jobs of test.yml: no-tests skips OpenSSL's
+# own test programs and no-makedepend its dependency scan.
 auto/configure \
     --with-cc=cl \
     --with-debug \
@@ -51,7 +54,7 @@ auto/configure \
     "--with-pcre=objs/lib/pcre2-${PCRE2_VERSION}" \
     "--with-zlib=objs/lib/zlib-${ZLIB_VERSION}" \
     "--with-openssl=objs/lib/openssl-${OPENSSL_VERSION}" \
-    --with-openssl-opt=no-asm \
+    "--with-openssl-opt=no-asm no-tests no-makedepend" \
     --with-http_ssl_module \
     --with-http_v2_module \
     --with-http_auth_request_module \

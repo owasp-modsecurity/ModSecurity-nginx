@@ -148,6 +148,12 @@ typedef struct {
      */
     unsigned response_replaced:1;
     /*
+     * Set by the header filter when an error_page that answers a phase 3
+     * intervention waits for the content handler of the replaced response
+     * to return.
+     */
+    unsigned error_page_posted:1;
+    /*
      * msc_process_response_body() ran: the response-body phase is a one-shot
      * finalize, so later body filter invocations for the same transaction
      * must not append to or re-process it.  They come when a page sent by
